@@ -1,13 +1,9 @@
-import { useAccountVerification } from './account-verification.js'
-import { isNonRetryableControlError } from './control-result.js'
 import { mountAccountEntry } from './account-entry.js'
 import { watchFooterLane, type FooterForm } from './footer-lane.js'
 import { createHostPairingPanel } from './pairing.js'
 import { createServerNotice } from './server-notice.js'
 import { renderBodyPortal } from './portal.js'
-import QRCode from 'qrcode'
 import type { Translate } from '../client-locale.js'
-import type { OAuthProviderInfo } from '../server-api.js'
 import type { StatusFeed } from '../status-stream.js'
 import { compareVersions } from '../version-compare.js'
 import { deepSeekWorkspaceIcon, gptWorkspaceIcon } from './icons.js'
@@ -19,10 +15,6 @@ import type {
   ClientReact,
   CodexWorkspaceView,
   CursorWorkspaceView,
-  LoginMethod,
-  OAuthProvider,
-  OAuthQrPollResult,
-  OAuthQrSession,
   RemoteConnectionProgress,
   RemoteDevice,
   RemoteDirectoryListing,
@@ -35,6 +27,9 @@ import type {
 } from './types.js'
 
 const hostedServerUrl = 'https://dsh.r2049.cn'
+
+/** The one Server capability this UI asks about: can a new machine pair? */
+type PairingCapability = { devicePairing?: boolean }
 
 export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalRenderer) {
   const ServerNotice = createServerNotice(React)
@@ -92,7 +87,6 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
     control: <T>(endpoint: string, payload?: unknown) => Promise<T>
     statusFeed: StatusFeed<RemoteStatus>
     subscribeOpen: (listener: () => void) => () => void
-    preferredQrProvider: OAuthProvider
     sidebarEntry: SidebarEntryPreference
     portal?: PortalRenderer
     t: Translate
@@ -172,33 +166,22 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
     const [busy, setBusy] = React.useState(false)
     const [refreshingHosts, setRefreshingHosts] = React.useState(false)
     // Remain undecided until local credentials or an explicit auth rejection
-    // establish that login is required. Network failures are not sign-outs.
+    // establish that device onboarding is required. Network failures are not
+    // sign-outs.
     const [needsAuthorization, setNeedsAuthorization] = React.useState<boolean | undefined>(undefined)
-    const [email, setEmail] = React.useState('')
-    const [password, setPassword] = React.useState('')
+    // The Server address editor is onboarding state, not account state: it is
+    // how a machine learns which Remote Server to pair with.
     const [loginServerUrl, setLoginServerUrl] = React.useState(hostedServerUrl)
     const [editingServer, setEditingServer] = React.useState(false)
     const [savingServer, setSavingServer] = React.useState(false)
     const serverDirty = loginServerUrl.trim() !== (status?.serverUrl ?? '')
-    const [loginMethod, setLoginMethod] = React.useState<LoginMethod | 'device_pairing'>('password')
-    const loginMethodManuallySelected = React.useRef(false)
-    const [oauthProviders, setOAuthProviders] = React.useState<OAuthProviderInfo[]>([])
-    const [providersLoading, setProvidersLoading] = React.useState(false)
-    const [providersFailed, setProvidersFailed] = React.useState(false)
     const [pairingServerUrl, setPairingServerUrl] = React.useState<string | undefined>(undefined)
     const pairingAvailable = pairingServerUrl !== undefined && pairingServerUrl === status?.serverUrl
-    const [providerReload, setProviderReload] = React.useState(0)
+    // Guards the pairing-capability probe against out-of-order responses.
     const providerRequestRun = React.useRef(0)
-    const [qrSession, setQrSession] = React.useState<OAuthQrSession | undefined>(undefined)
-    const [qrImage, setQrImage] = React.useState<string | undefined>(undefined)
-    const [qrExpired, setQrExpired] = React.useState(false)
-    const [qrFailed, setQrFailed] = React.useState(false)
-    const [hostEmail, setHostEmail] = React.useState('')
-    const [hostPassword, setHostPassword] = React.useState('')
     const [hostRegistrationCode, setHostRegistrationCode] = React.useState('')
     const [progress, setProgress] = React.useState<RemoteConnectionProgress | undefined>(undefined)
     const progressRun = React.useRef(0)
-    const qrFlowRun = React.useRef(0)
     const pageRef = React.useRef<HTMLElement | null>(null)
     const [notice, setNotice] = React.useState<string | undefined>(undefined)
     const [error, setError] = React.useState<string | undefined>(undefined)
@@ -219,11 +202,6 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
     React.useEffect(() => {
       if (!open) {
         setDevicesOpen(false)
-        qrFlowRun.current += 1
-        setQrSession(undefined)
-        setQrImage(undefined)
-        setQrExpired(false)
-        setQrFailed(false)
         setBusy(false)
       }
     }, [open])
@@ -274,7 +252,6 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
         setLoginServerUrl(status.serverUrl)
       }
       setPairingServerUrl(undefined)
-      setLoginMethod(current => current === 'device_pairing' ? 'password' : current)
     }, [status?.serverUrl])
 
     React.useEffect(() => {
@@ -285,176 +262,25 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
       }
     }, [status?.mode])
 
-    const startQrLogin = async (provider: OAuthProvider): Promise<void> => {
-      const run = ++qrFlowRun.current
-      setBusy(true)
-      setError(undefined)
-      setQrExpired(false)
-      setQrFailed(false)
-      try {
-        const session = await props.control<OAuthQrSession>('client.account.qr.start', { provider })
-        const image = await QRCode.toDataURL(session.scanUrl, {
-          width: 184,
-          margin: 1,
-          errorCorrectionLevel: 'L',
-        })
-        if (run !== qrFlowRun.current) return
-        setQrSession(session)
-        setQrImage(image)
-      } catch (reason) {
-        if (run === qrFlowRun.current) {
-          setQrFailed(true)
-          setError(messageOf(reason, t))
-        }
-      } finally {
-        if (run === qrFlowRun.current) setBusy(false)
-      }
-    }
-
+    // Device onboarding asks ONE question about the Server: does it support
+    // pairing? Account sign-in (password, OAuth, QR) is not a plugin concern any
+    // more — the embedding application owns the SDKWork IAM session and hands
+    // this runtime an already-authorized device.
     React.useEffect(() => {
       if (!open || !needsAuthorization || savingServer || serverDirty) return
       let active = true
       const run = ++providerRequestRun.current
-      qrFlowRun.current += 1
       setBusy(false)
-      setQrSession(undefined)
-      setQrImage(undefined)
-      setQrExpired(false)
-      setQrFailed(false)
-      setOAuthProviders([])
-      setProvidersLoading(true)
-      setProvidersFailed(false)
-      void props.control<OAuthProviderInfo[]>('client.account.providers').then(items => {
+      setPairingServerUrl(undefined)
+      void props.control<PairingCapability[]>('client.pairing.capabilities').then(items => {
         if (!active || run !== providerRequestRun.current) return
-        const pairingSupported = items.some(item => item.devicePairing === true)
-        setPairingServerUrl(pairingSupported ? status?.serverUrl : undefined)
-        const available = items.filter(item => item.qrStartUrl != null)
-        setOAuthProviders(available)
-        setLoginMethod(current => {
-          if (loginMethodManuallySelected.current && (current === 'password' || current === 'device_pairing' && pairingSupported
-            || available.some(item => `oauth:${item.id}` === current))) return current
-          const preferred = available.find(item => item.id === props.preferredQrProvider) ?? available[0]
-          return preferred === undefined ? 'password' : `oauth:${preferred.id}`
-        })
+        if (items.some(item => item.devicePairing === true)) setPairingServerUrl(status?.serverUrl)
       }).catch(() => {
         if (!active || run !== providerRequestRun.current) return
-        setProvidersFailed(true)
-        setLoginMethod(current => loginMethodManuallySelected.current && current === 'device_pairing' ? current : 'password')
-      }).finally(() => {
-        if (active && run === providerRequestRun.current) setProvidersLoading(false)
+        setPairingServerUrl(undefined)
       })
       return () => { active = false }
-    }, [open, needsAuthorization, status?.serverUrl, props.preferredQrProvider, providerReload, savingServer, serverDirty])
-
-    React.useEffect(() => {
-      if (!open || !needsAuthorization || savingServer || serverDirty || providersLoading || !loginMethod.startsWith('oauth:')
-        || !oauthProviders.some(item => `oauth:${item.id}` === loginMethod) || qrSession !== undefined || qrExpired || qrFailed) return
-      void startQrLogin(loginMethod.slice(6))
-    }, [open, needsAuthorization, providersLoading, oauthProviders, loginMethod, qrSession, qrExpired, qrFailed, savingServer, serverDirty])
-
-    React.useEffect(() => {
-      if (!open || !needsAuthorization || savingServer || serverDirty || !loginMethod.startsWith('oauth:') || qrSession === undefined) return
-      let active = true
-      let polling = false
-      let settled = false
-      const run = qrFlowRun.current
-      let timer: number | undefined
-      const poll = (): void => {
-        if (polling || settled) return
-        polling = true
-        void props.control<OAuthQrPollResult>('client.account.qr.poll', { qrId: qrSession.qrId }).then(async result => {
-          if (!active || settled || run !== qrFlowRun.current) return
-          if (result.status === 'complete') {
-            settled = true
-            if (timer !== undefined) window.clearInterval(timer)
-            setBusy(true)
-            setError(undefined)
-            setQrExpired(false)
-            setQrFailed(false)
-            setNeedsAuthorization(false)
-            try {
-              const [statusResult, devicesResult] = await Promise.allSettled([
-                props.control<RemoteStatus>('status'),
-                props.control<RemoteDevice[]>('devices'),
-              ])
-              if (active && run === qrFlowRun.current) {
-                if (statusResult.status === 'fulfilled') setStatus(statusResult.value)
-                if (devicesResult.status === 'fulfilled') {
-                  setDevices(devicesResult.value)
-                  setDiscoveryUnavailable(false)
-                } else {
-                  const reason = devicesResult.reason
-                  const code = typeof reason === 'object' && reason !== null && 'code' in reason
-                    ? String((reason as { code: unknown }).code) : ''
-                  if (code === 'CONNECTION_FAILED' || messageOf(reason, t) === t('serverUnavailableError')) {
-                    setDiscoveryUnavailable(true)
-                  } else {
-                    setError(connectionErrorMessageFor(reason, t))
-                  }
-                }
-              }
-            } finally {
-              if (run === qrFlowRun.current) {
-                setQrSession(undefined)
-                setQrImage(undefined)
-                setBusy(false)
-              }
-            }
-          } else if (result.status === 'expired') {
-            settled = true
-            if (timer !== undefined) window.clearInterval(timer)
-            setQrExpired(true)
-            setQrSession(undefined)
-            setQrImage(undefined)
-          }
-        }).catch(reason => {
-          if (!active || settled || run !== qrFlowRun.current) return
-          if (isNonRetryableControlError(reason)) {
-            settled = true
-            if (timer !== undefined) window.clearInterval(timer)
-            setQrFailed(true)
-            setQrSession(undefined)
-            setQrImage(undefined)
-          }
-          setError(messageOf(reason, t))
-        }).finally(() => {
-          polling = false
-        })
-      }
-      poll()
-      timer = window.setInterval(poll, 1_500)
-      return () => {
-        active = false
-        if (timer !== undefined) window.clearInterval(timer)
-      }
-    }, [open, loginMethod, qrSession, savingServer, serverDirty])
-
-    const selectLoginMethod = (method: LoginMethod | 'device_pairing'): void => {
-      loginMethodManuallySelected.current = true
-      if (method === loginMethod) return
-      qrFlowRun.current += 1
-      setLoginMethod(method)
-      setQrSession(undefined)
-      setQrImage(undefined)
-      setQrExpired(false)
-      setQrFailed(false)
-      setError(undefined)
-    }
-
-    const orderedQrProviders = [...oauthProviders].sort((a, b) =>
-      Number(b.id === props.preferredQrProvider) - Number(a.id === props.preferredQrProvider))
-    const selectedProvider = oauthProviders.find(item => `oauth:${item.id}` === loginMethod)
-    const scanLabel = t('scanWithProvider', { provider: selectedProvider?.displayName ?? '' })
-    const passwordVisible = !savingServer && !serverDirty && loginMethod === 'password' && (
-      loginMethodManuallySelected.current || (!providersLoading && oauthProviders.length === 0)
-    )
-
-    const qrLoginTab = (provider: OAuthProviderInfo): unknown => React.createElement('button', {
-      key: provider.id, type: 'button', role: 'tab', id: `dsh-remote-oauth:${provider.id}-tab`,
-      'aria-selected': loginMethod === `oauth:${provider.id}`, 'aria-controls': `dsh-remote-oauth:${provider.id}-panel`,
-      className: loginMethod === `oauth:${provider.id}` ? 'isActive' : '', disabled: busy,
-      onClick: () => selectLoginMethod(`oauth:${provider.id}`),
-    }, t('providerLogin', { provider: provider.displayName }))
+    }, [open, needsAuthorization, status?.serverUrl, savingServer, serverDirty])
 
     const selectHost = async (host: RemoteDevice): Promise<void> => {
       setBusy(true)
@@ -945,18 +771,7 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
 
     const resetLoginFlow = (): void => {
       providerRequestRun.current += 1
-      qrFlowRun.current += 1
-      setQrSession(undefined)
-      setQrImage(undefined)
-      setQrExpired(false)
-      setQrFailed(false)
-      setOAuthProviders([])
       setPairingServerUrl(undefined)
-      setProvidersFailed(false)
-      setProvidersLoading(false)
-      setLoginMethod('password')
-      loginMethodManuallySelected.current = false
-      setPassword('')
       setError(undefined)
       setNotice(undefined)
     }
@@ -977,7 +792,6 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
         setStatus(nextStatus)
         setLoginServerUrl(nextStatus.serverUrl ?? loginServerUrl.trim())
         setEditingServer(false)
-        setProviderReload(value => value + 1)
       } catch (reason) {
         setError(messageOf(reason, t))
       } finally {
@@ -986,56 +800,18 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
       }
     }
 
-    const clientVerification = useAccountVerification(React, open && loginMethod === 'password' ? loginServerUrl : undefined)
-    const hostVerification = useAccountVerification(React, open ? status?.serverUrl : undefined)
-
-    const signInClient = async (): Promise<void> => {
-      if (serverDirty || savingServer || loginServerUrl.trim() === '' || (clientVerification.pending ? !clientVerification.ready : email.trim() === '' || password === '')) return
+    // The only credential this surface still accepts is a DEVICE registration
+    // code, the same onboarding a fresh machine uses. There is no account form.
+    const submitHostRegistrationCode = async (): Promise<void> => {
+      if (hostRegistrationCode.trim() === '') return
       setBusy(true)
       setError(undefined)
       try {
-        if (status?.clientAuthRequired) {
-          await props.control('client.account.login', { email: email.trim(), password, verification: clientVerification.verification })
-        } else {
-          await props.control('settings.configure', {
-            role: 'client',
-            serverUrl: loginServerUrl.trim(),
-            email: email.trim(),
-            password,
-            verification: clientVerification.verification,
-          })
-        }
-        clientVerification.clear()
-        setDevices(await props.control<RemoteDevice[]>('devices'))
-        setStatus(await props.control<RemoteStatus>('status'))
-        setNeedsAuthorization(false)
-        setPassword('')
-      } catch (reason) {
-        if (clientVerification.handle(reason)) setPassword('')
-        else setError(connectionErrorMessageFor(reason, t))
-      } finally {
-        setBusy(false)
-      }
-    }
-
-    const authorizeHost = async (kind: 'account' | 'code'): Promise<void> => {
-      if (kind === 'account' && (hostVerification.pending ? !hostVerification.ready : hostEmail.trim() === '' || hostPassword === '')) return
-      if (kind === 'code' && hostRegistrationCode.trim() === '') return
-      setBusy(true)
-      setError(undefined)
-      try {
-        if (kind === 'account') {
-          await props.control('host.account.login', { email: hostEmail.trim(), password: hostPassword, verification: hostVerification.verification })
-          hostVerification.clear()
-          setHostPassword('')
-        } else {
-          await props.control('host.registration-code.submit', { code: hostRegistrationCode.trim() })
-          setHostRegistrationCode('')
-        }
+        await props.control('host.registration-code.submit', { code: hostRegistrationCode.trim() })
+        setHostRegistrationCode('')
         setStatus(await props.control<RemoteStatus>('status'))
       } catch (reason) {
-        if (kind === 'account' && hostVerification.handle(reason)) setHostPassword('')
-        else setError(connectionErrorMessageFor(reason, t))
+        setError(connectionErrorMessageFor(reason, t))
       } finally {
         setBusy(false)
       }
@@ -1066,7 +842,6 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
     }
 
     const logoutRemote = async (): Promise<void> => {
-      qrFlowRun.current += 1
       progressRun.current += 1
       setBusy(true)
       setError(undefined)
@@ -1086,13 +861,8 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
         setKimiWorkspaces([])
         setDirectory(undefined)
         setPath('')
-        setPassword('')
         setProgress(undefined)
         setNeedsAuthorization(true)
-        setQrSession(undefined)
-        setQrImage(undefined)
-        setQrExpired(false)
-        setQrFailed(false)
         setStatus(await props.control<RemoteStatus>('status'))
       } catch (reason) {
         setError(messageOf(reason, t))
@@ -1462,93 +1232,16 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
                 },
                   React.createElement('strong', { className: 'dshRemoteLoginTitle' }, t('signInClient')),
                   React.createElement('span', null, t('signInClientDescription')))),
-              React.createElement('div', { className: 'dshRemoteLoginTabs', role: 'tablist' },
-                pairingAvailable && status?.hostAuthorizationAvailable ? React.createElement('button', {
-                  type: 'button', role: 'tab', id: 'dsh-remote-pairing-tab',
-                  'aria-selected': loginMethod === 'device_pairing', 'aria-controls': 'dsh-remote-pairing-panel',
-                  className: loginMethod === 'device_pairing' ? 'isActive' : '', disabled: busy || savingServer,
-                  onClick: () => selectLoginMethod('device_pairing'),
-                }, t('pairingLoginTab')) : null,
-                ...orderedQrProviders.map(qrLoginTab),
-                React.createElement('button', {
-                  type: 'button', role: 'tab', id: 'dsh-remote-password-tab',
-                  'aria-selected': passwordVisible, 'aria-controls': 'dsh-remote-password-panel',
-                  className: passwordVisible ? 'isActive' : '', disabled: busy || savingServer || serverDirty,
-                  onClick: () => selectLoginMethod('password'),
-                }, t('accountPasswordLogin'))),
-              React.createElement('div', { className: 'dshRemoteLoginContent' },
-              providersLoading && loginMethod !== 'device_pairing' ? React.createElement('p', { role: 'status' }, t('loadingLoginProviders')) : null,
-              providersFailed ? React.createElement('p', { role: 'status' },
-                t('noLoginProviders'), ' ', React.createElement('button', {
-                  type: 'button', disabled: busy || savingServer || serverDirty,
-                  onClick: () => setProviderReload(value => value + 1),
-                }, t('retryLoginProviders'))) : null,
-              !savingServer && !serverDirty && !providersLoading && !providersFailed && oauthProviders.length === 0 && loginMethod !== 'device_pairing'
-                ? React.createElement('p', { role: 'status' }, t('noLoginProviders')) : null,
-              loginMethod === 'device_pairing' && pairingAvailable && status?.hostAuthorizationAvailable
-                ? React.createElement('div', { role: 'tabpanel', id: 'dsh-remote-pairing-panel', 'aria-labelledby': 'dsh-remote-pairing-tab', className: 'dshRemotePanelPairing' },
+              // Device onboarding is the ONLY authorization this surface offers.
+              // There is no account form: the embedding application owns the
+              // user's SDKWork IAM session and hands this runtime an
+              // already-authorized device.
+              pairingAvailable && status?.hostAuthorizationAvailable
+                ? React.createElement('div', { id: 'dsh-remote-pairing-panel', className: 'dshRemotePanelPairing' },
                   React.createElement(HostPairingPanel, { key: status.serverUrl ?? '', control: props.control,
                     serverUrl: status.serverUrl ?? '', disabled: busy || savingServer || serverDirty, t,
                     onComplete: () => refreshRemote() }))
-                : passwordVisible
-                ? React.createElement('div', {
-                  className: 'dshRemoteClientLogin', role: 'tabpanel', id: 'dsh-remote-password-panel',
-                  'aria-labelledby': 'dsh-remote-password-tab',
-                },
-                  clientVerification.fields(t, busy, React.createElement('input', {
-                    type: 'email', value: email, disabled: busy, autoComplete: 'username', placeholder: t('account'),
-                    'aria-label': t('account'), onChange: (event: Event) => setEmail((event.target as HTMLInputElement).value),
-                  }),
-                  React.createElement('input', {
-                    type: 'password', value: password, disabled: busy, autoComplete: 'current-password', placeholder: t('password'),
-                    'aria-label': t('password'), onChange: (event: Event) => setPassword((event.target as HTMLInputElement).value),
-                  })),
-                  React.createElement('button', { type: 'button', disabled: busy || savingServer || serverDirty || loginServerUrl.trim() === '' || (clientVerification.pending ? !clientVerification.ready : email.trim() === '' || password === ''), onClick: () => void signInClient() }, t(busy ? 'signingIn' : 'startSignIn')),
-                  React.createElement('p', { className: 'dshRemotePasswordHint' }, t('passwordHint')))
-                : selectedProvider !== undefined
-                  ? React.createElement('div', {
-                    className: 'dshRemoteQrLogin', role: 'tabpanel', id: `dsh-remote-${loginMethod}-panel`,
-                    'aria-labelledby': `dsh-remote-${loginMethod}-tab`,
-                  },
-                    qrFailed
-                      ? React.createElement('div', { className: 'dshRemoteInlineSignInQrState' },
-                        React.createElement('p', null, t('retryLoginProviders')),
-                        React.createElement('button', {
-                          type: 'button', className: 'dshRemoteReconnect', disabled: busy,
-                          onClick: () => {
-                            setError(undefined)
-                            setQrFailed(false)
-                            setQrExpired(false)
-                            setQrSession(undefined)
-                            setQrImage(undefined)
-                          },
-                        }, t('retryLoginProviders')))
-                      : qrImage === undefined
-                        ? React.createElement('div', { className: 'dshRemoteQrPlaceholder', 'aria-busy': busy },
-                          qrExpired ? React.createElement('p', null, t('qrLoginExpired')) : React.createElement('span', null, t('checkingConnection')))
-                        : qrSession !== undefined
-                          ? React.createElement('a', {
-                            className: 'dshRemoteQrOpen', href: qrSession.scanUrl,
-                            target: '_blank', rel: 'noopener noreferrer',
-                            'aria-label': t('openInBrowser'),
-                          },
-                            React.createElement('img', {
-                              src: qrImage, width: 184, height: 184,
-                              alt: scanLabel,
-                            }),
-                            React.createElement('span', null, t('openInBrowser'), ' ↗'))
-                          : null,
-                    React.createElement('strong', null, scanLabel),
-                    React.createElement('p', null, t('scanLoginHint')),
-                    !qrFailed && !qrExpired && (busy || qrSession !== undefined) ? React.createElement('div', {
-                      className: 'dshRemoteLoginProgress', role: 'status', 'aria-live': 'polite',
-                    }, React.createElement('span', { className: 'dshRemoteLoginSpinner', 'aria-hidden': true }),
-                    t(busy && qrSession !== undefined ? 'loginLoadingDevices' : 'loginWaitingAuthorization')) : null,
-                    qrExpired ? React.createElement('button', {
-                      type: 'button', disabled: busy, onClick: () => setQrExpired(false),
-                    }, t('refreshQrCode')) : null)
-                  : null,
-              ),
+                : React.createElement('p', { className: 'dshRemoteHint', role: 'status' }, t('pairingUnavailable')),
               React.createElement('div', { className: 'dshRemoteServiceAddress' },
                 React.createElement('span', null, t('currentServiceAddress')),
                 editingServer
@@ -1600,11 +1293,8 @@ export function createRemoteWorkspaceAction(React: ClientReact, portal?: PortalR
                     React.createElement('strong', null, t('thisMachineHost')),
                     React.createElement('p', null, t('hostSignInHint')),
                     React.createElement('div', { className: 'dshRemoteLogin' },
-                      hostVerification.fields(t, busy, React.createElement('input', { type: 'email', value: hostEmail, disabled: busy, autoComplete: 'username', placeholder: t('serverAccountEmail'), 'aria-label': t('serverAccountEmail'), onChange: (event: Event) => setHostEmail((event.target as HTMLInputElement).value) }),
-                      React.createElement('input', { type: 'password', value: hostPassword, disabled: busy, autoComplete: 'current-password', placeholder: t('serverAccountPassword'), 'aria-label': t('serverAccountPassword'), onChange: (event: Event) => setHostPassword((event.target as HTMLInputElement).value) })),
-                      React.createElement('button', { type: 'button', disabled: busy || (hostVerification.pending ? !hostVerification.ready : hostEmail.trim() === '' || hostPassword === ''), onClick: () => void authorizeHost('account') }, t(busy ? 'signingIn' : 'signInRegisterHost')),
                       React.createElement('input', { value: hostRegistrationCode, disabled: busy, autoComplete: 'one-time-code', placeholder: t('hostRegistrationCode'), 'aria-label': t('hostRegistrationCode'), onChange: (event: Event) => setHostRegistrationCode((event.target as HTMLInputElement).value) }),
-                      React.createElement('button', { type: 'button', disabled: busy || hostRegistrationCode.trim() === '', onClick: () => void authorizeHost('code') }, t(busy ? 'registering' : 'useRegistrationCode'))))
+                      React.createElement('button', { type: 'button', disabled: busy || hostRegistrationCode.trim() === '', onClick: () => void submitHostRegistrationCode() }, t(busy ? 'registering' : 'useRegistrationCode'))))
                   : null,
                 React.createElement('div', { className: 'dshRemoteSectionHeading' },
                   React.createElement('div', { className: 'dshRemoteSectionTitle' },

@@ -168,7 +168,6 @@ export interface HostAuthorizationControl {
   clearHostAuthorization(): Promise<void>
   localHarnessVersion?(): string | undefined
   authorizeHostAsOwned(accessToken: string, account?: string, source?: OwnedRoleSource): Promise<unknown>
-  authorizeHostWithAccount(email: string, password: string, verification?: AccountVerification): Promise<unknown>
   authorizeHostWithCode(code: string): Promise<unknown>
   codexStatus?(): { available: boolean }
   codexCall?(input: unknown, signal?: AbortSignal): Promise<unknown>

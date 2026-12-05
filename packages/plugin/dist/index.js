@@ -74309,7 +74309,7 @@ async function readPrivateJson(path) {
 // packages/plugin/src/config.ts
 import { hostname as hostname3 } from "node:os";
 
-// node_modules/@deepseek-ai/cosmokit/lib/index.js
+// ../../../../vendor/cosmokit/lib/index.js
 function isNullable(value) {
   return value === null || value === void 0;
 }
@@ -87706,14 +87706,6 @@ var ClientControl = class {
       if (endpoint === "codex.stream.open") return ok(await this.context.openCodexStream(payload, signal));
       if (endpoint === "codex.stream.next") return ok(await this.context.nextCodexFrames(payload, signal));
       if (endpoint === "codex.stream.close") return ok(await this.context.closeCodexStream(payload));
-      if (endpoint === "host.account.login") {
-        if (this.context.host === void 0) throw new ClientModeError("METHOD_NOT_ALLOWED", "This plugin is not running as a Host.");
-        const value = record3(payload);
-        if (typeof value.email !== "string" || typeof value.password !== "string") {
-          throw new ClientModeError("INVALID_MESSAGE", "Email and password are required.");
-        }
-        return ok(await this.context.host.authorizeHostWithAccount(value.email, value.password, readAccountVerification(value.verification)));
-      }
       if (endpoint === "host.authorization.set") {
         const value = record3(payload);
         if (typeof value.enabled !== "boolean") {
@@ -115079,21 +115071,6 @@ var PluginControlRuntime = class {
         const base = this.client !== void 0 ? await this.client.handleControl(endpoint, payload, signal) : ok3(this.hostOnlyStatus());
         return withUpdate(base, this.updates?.snapshot());
       }
-      if (endpoint === "host.account.login") {
-        if (this.client !== void 0) {
-          const result = await this.client.handleControl(endpoint, payload, signal);
-          if (result.ok) await this.persistHostControlEnabled(true, { onlyIfChanged: true });
-          return result;
-        }
-        if (this.host === void 0) throw new ClientModeError("METHOD_NOT_ALLOWED", "This plugin is not running as a Host.");
-        const value = record11(payload);
-        if (typeof value.email !== "string" || typeof value.password !== "string") {
-          throw new ClientModeError("INVALID_MESSAGE", "Email and password are required.");
-        }
-        const authorization = await this.host.authorizeHostWithAccount(value.email, value.password, readAccountVerification(value.verification));
-        await this.persistHostControlEnabled(true, { onlyIfChanged: true });
-        return ok3(authorization);
-      }
       if (endpoint === "host.registration-code.submit") {
         if (this.client !== void 0) {
           const result = await this.client.handleControl(endpoint, payload, signal);
@@ -123180,15 +123157,6 @@ var HostPluginRuntime = class {
     const result = await this.serverApi.authorizeOwnedRole(this.currentIdentity(), accessToken, account, source);
     this.serverConnection?.resume();
     this.logger.info("Host authorized as an owned device");
-    return result;
-  }
-  async authorizeHostWithAccount(email3, password, verification) {
-    if (this.serverApi === void 0) {
-      throw new ServerApiError("SERVER_NOT_CONFIGURED", "Configure serverUrl before signing in.", false);
-    }
-    const result = await this.serverApi.authorizeWithAccount(this.currentIdentity(), email3, password, (reset) => this.recoverHostIdentity(reset), verification);
-    this.serverConnection?.resume();
-    this.logger.info("Host account authorized");
     return result;
   }
   async authorizeHostWithCode(code) {

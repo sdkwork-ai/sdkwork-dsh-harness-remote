@@ -103,8 +103,8 @@ DSH 0.2.2 起，npm 安装支持在插件页检查版本和一键更新；热更
 ## 快速开始
 
 1. 从 DeepSeek Harness 侧边栏打开 **Remote** 入口。
-2. 按需选择登录方式：「知乎」、「Github」、[Google ] 授权登录均已支持
-3. 在另一台设备上使用 DeepSeek Harness安装同样插件，根据1、2完成同样方式的登录。也可以按需使用Remote Web、iOS、Android、DSH Go等客户端，即开即用，无需安装任何插件。
+2. 本机设备会向 Remote Server 自动注册；需要在 Server 上授权本机时，使用「连接码」，或在已授权设备上生成配对码后在本机输入。插件本身**不提供账号登录或注册**：用户身份由宿主应用的 SDKWork IAM 会话提供。
+3. 在另一台设备上使用 DeepSeek Harness 安装同样插件后选择在线 Host；也可按需使用 Remote Web、iOS、Android、DSH Go 等客户端，即开即用，无需安装任何插件。
 4. 选择在线 Host，再选择已有 Workspace 或浏览远端目录后打开。
 
 默认使用本项目提供的 [https://dsh.r2049.cn](https://dsh.r2049.cn) 托管 Remote Server。
@@ -227,7 +227,7 @@ WebRTC 不可用或连接失败时，会降级到加密的 WebSocket Relay。
 
 **哪台机器可以当 Host？**
 
-装了 Remote 插件并已登录的 Harness 实例，无论是Windows还是MacOS、Linux，甚至于DSH-Go 都可以作为Harness Remote Host实例。
+装了 Remote 插件并在 Server 上完成设备注册的 Harness 实例，无论是Windows还是MacOS、Linux，甚至于DSH-Go 都可以作为Harness Remote Host实例。
 
 **可以几台设备同时连同一个 Host？**
 

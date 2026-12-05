@@ -28,7 +28,6 @@ import { RpcRouter } from './rpc-router.js'
 import {
   HostServerApi,
   ServerApiError,
-  type AccountVerification,
   type DeviceAuthorization,
   type OwnedRoleSource,
   type OAuthProvider,
@@ -581,16 +580,6 @@ export class HostPluginRuntime {
     const result = await this.serverApi.authorizeOwnedRole(this.currentIdentity(), accessToken, account, source)
     this.serverConnection?.resume()
     this.logger.info('Host authorized as an owned device')
-    return result
-  }
-
-  async authorizeHostWithAccount(email: string, password: string, verification?: AccountVerification): Promise<DeviceAuthorization> {
-    if (this.serverApi === undefined) {
-      throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Configure serverUrl before signing in.', false)
-    }
-    const result = await this.serverApi.authorizeWithAccount(this.currentIdentity(), email, password, reset => this.recoverHostIdentity(reset), verification)
-    this.serverConnection?.resume()
-    this.logger.info('Host account authorized')
     return result
   }
 

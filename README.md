@@ -103,8 +103,8 @@ After installing the ds-harness-remote plugin in DSH Go on your phone, you can a
 ## Quick start
 
 1. Open **Remote** from the DeepSeek Harness sidebar.
-2. Sign in with Zhihu, GitHub, or Google.
-3. On another device, install the same plugin in DeepSeek Harness and sign in as described in steps 1–2. Alternatively, use Remote Web, iOS, Android, or DSH Go directly without installing a plugin.
+2. This machine registers itself with the Remote Server. To authorize it on the Server, use a registration code, or generate a pairing code on a device that is already authorized and enter it here. The plugin ships **no account sign-in or registration**: the user identity comes from the embedding application's SDKWork IAM session.
+3. On another device, install the same plugin in DeepSeek Harness and select an online Host. Alternatively, use Remote Web, iOS, Android, or DSH Go directly without installing a plugin.
 4. Select an online Host, then choose an existing workspace or browse remote directories to open one.
 
 By default, Remote uses this project's hosted Server at [https://dsh.r2049.cn](https://dsh.r2049.cn).

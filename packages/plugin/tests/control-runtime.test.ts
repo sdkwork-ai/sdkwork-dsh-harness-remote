@@ -426,7 +426,6 @@ describe('PluginControlRuntime settings setup', () => {
       reconnectHost,
       clearHostAuthorization: vi.fn(),
       authorizeHostAsOwned: vi.fn(),
-      authorizeHostWithAccount: vi.fn(),
       authorizeHostWithCode: vi.fn(),
     } satisfies HostAuthorizationControl
     const handler = register(new PluginControlRuntime(
@@ -726,7 +725,6 @@ describe('PluginControlRuntime settings setup', () => {
           reconnectHost: vi.fn(),
           clearHostAuthorization: vi.fn(),
           authorizeHostAsOwned: vi.fn(),
-          authorizeHostWithAccount: vi.fn(),
           authorizeHostWithCode: vi.fn(),
         } satisfies HostAuthorizationControl,
       }
@@ -917,7 +915,6 @@ describe('PluginControlRuntime local log endpoints', () => {
         reconnectHost: vi.fn(),
         clearHostAuthorization: vi.fn(),
         authorizeHostAsOwned: vi.fn(),
-        authorizeHostWithAccount: vi.fn(),
         authorizeHostWithCode: vi.fn(),
       } satisfies HostAuthorizationControl,
       client: undefined,
@@ -945,11 +942,6 @@ describe('PluginControlRuntime local log endpoints', () => {
       { name: 'host.pairing.status localSaved=true restores hostControl', kind: 'pairing-status-saved' },
       { name: 'host.pairing.confirm localSaved=false keeps hostControl disabled', kind: 'pairing-unsaved' },
       { name: 'host.pairing.confirm localSaved=true skips write when already enabled', kind: 'pairing-already-enabled' },
-      { name: 'host.account.login with client success restores hostControl', kind: 'login-with-client-ok' },
-      { name: 'host.account.login with client failure preserves retryable and disabled hostControl', kind: 'login-with-client-fail' },
-      { name: 'host.account.login with client skips write when already enabled', kind: 'login-with-client-already-enabled' },
-      { name: 'host.account.login without client success restores hostControl', kind: 'login-no-client-ok' },
-      { name: 'host.account.login without client failure keeps hostControl disabled', kind: 'login-no-client-fail' },
       { name: 'host.registration-code.submit with client success restores hostControl', kind: 'code-with-client-ok' },
       { name: 'host.registration-code.submit with client failure preserves retryable and disabled hostControl', kind: 'code-with-client-fail' },
       { name: 'host.registration-code.submit without client success restores hostControl', kind: 'code-no-client-ok' },
@@ -961,7 +953,7 @@ describe('PluginControlRuntime local log endpoints', () => {
       name: scenario.name,
       run: async () => {
         const directory = await temporaryDirectory()
-        const initialEnabled = scenario.kind === 'pairing-already-enabled' || scenario.kind === 'login-with-client-already-enabled'
+        const initialEnabled = scenario.kind === 'pairing-already-enabled'
         const settings = settingsBinding({
           serverUrl: 'https://dsh.r2049.cn',
           role: 'host',
@@ -1005,18 +997,13 @@ describe('PluginControlRuntime local log endpoints', () => {
           return
         }
 
-        if (scenario.kind.startsWith('login-') || scenario.kind.startsWith('code-')) {
-          const isCode = scenario.kind.startsWith('code-')
+        if (scenario.kind.startsWith('code-')) {
           const withClient = scenario.kind.includes('with-client')
           const shouldFail = scenario.kind.endsWith('-fail')
           const retryableError = Object.assign(new Error('transient upstream error'), { code: 'SERVER_UNAVAILABLE', retryable: true })
           const clientHandleControl = vi.fn(async () => shouldFail
             ? { ok: false as const, error: { code: 'internal' as const, message: 'transient upstream error', details: { remoteCode: 'SERVER_UNAVAILABLE', retryable: true } } }
-            : { ok: true as const, value: { method: isCode ? 'host_registration_code' : 'account' } })
-          const authorizeHostWithAccount = vi.fn(async () => {
-            if (shouldFail) throw retryableError
-            return { method: 'account' }
-          })
+            : { ok: true as const, value: { method: 'host_registration_code' } })
           const authorizeHostWithCode = vi.fn(async () => {
             if (shouldFail) throw retryableError
             return { method: 'host_registration_code' }
@@ -1025,12 +1012,11 @@ describe('PluginControlRuntime local log endpoints', () => {
             ? { handleControl: clientHandleControl, setHostControlEnabled } as unknown as ClientModeRuntime
             : undefined
           const host = {
-            authorizeHostWithAccount,
             authorizeHostWithCode,
           } as unknown as HostAuthorizationControl
           const handler = register(new PluginControlRuntime(resolveConfig(settings.get()), directory, settings, client, host))
-          const endpoint = isCode ? 'host.registration-code.submit' : 'host.account.login'
-          const payload = isCode ? { code: 'ABCD-EFGH' } : { email: 'host@example.com', password: 'secret' }
+          const endpoint = 'host.registration-code.submit'
+          const payload = { code: 'ABCD-EFGH' }
           const res = await handler(endpoint, payload, signal())
           if (shouldFail) {
             expect(res).toMatchObject({ ok: false, error: { details: { remoteCode: 'SERVER_UNAVAILABLE' } } })
@@ -1045,10 +1031,9 @@ describe('PluginControlRuntime local log endpoints', () => {
               expect(clientHandleControl).toHaveBeenCalledWith(endpoint, payload, expect.any(AbortSignal))
               expect(setHostControlEnabled).toHaveBeenCalledWith(true)
             } else {
-              expect(isCode ? authorizeHostWithCode : authorizeHostWithAccount).toHaveBeenCalledOnce()
+              expect(authorizeHostWithCode).toHaveBeenCalledOnce()
             }
-            if (scenario.kind === 'login-with-client-already-enabled') expect(replaceSpy).not.toHaveBeenCalled()
-            else expect(replaceSpy).toHaveBeenCalledOnce()
+            expect(replaceSpy).toHaveBeenCalledOnce()
           }
           return
         }
@@ -1358,7 +1343,6 @@ describe('PluginControlRuntime local log endpoints', () => {
             reconnectHost: vi.fn(),
             clearHostAuthorization: vi.fn(),
             authorizeHostAsOwned: vi.fn(),
-            authorizeHostWithAccount: vi.fn(),
             authorizeHostWithCode: vi.fn(),
           } satisfies HostAuthorizationControl,
           client: undefined,

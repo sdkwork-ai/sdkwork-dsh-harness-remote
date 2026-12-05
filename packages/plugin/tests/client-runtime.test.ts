@@ -771,7 +771,6 @@ describe('ClientModeRuntime Host account control', () => {
               reconnectHost: vi.fn(),
               clearHostAuthorization: vi.fn(async () => undefined),
               authorizeHostAsOwned: vi.fn(async () => undefined),
-              authorizeHostWithAccount: vi.fn(async () => undefined),
               authorizeHostWithCode: vi.fn(async () => undefined),
               codexStatus: () => ({ available: true }),
               codexCall: vi.fn(async () => ({})),
@@ -1293,7 +1292,6 @@ describe('ClientModeRuntime Host account control', () => {
       reconnectHost: vi.fn(),
       clearHostAuthorization: vi.fn(),
       authorizeHostAsOwned: vi.fn(),
-      authorizeHostWithAccount: vi.fn(async (email: string) => ({ account: email, expiresAt: Date.now() + 60_000, isAdmin: false })),
       authorizeHostWithCode: vi.fn(async () => ({ method: 'host_registration_code' })),
     } satisfies HostAuthorizationControl
     const hasStoredAuthorization = vi.fn(async () => false)
@@ -1343,15 +1341,11 @@ describe('ClientModeRuntime Host account control', () => {
       ok: true,
       value: { host: { accountRequired: true, error: 'ACCOUNT_AUTH_REQUIRED' } },
     })
+    // Account sign-in is not a plugin capability any more: the endpoint is gone,
+    // so the control surface answers an unknown method instead of authenticating.
     await expect(handler?.('host.account.login', {
       email: 'host@example.com', password: 'correct horse battery staple',
-    }, signal)).resolves.toMatchObject({ ok: true, value: { account: 'host@example.com' } })
-    expect(host.authorizeHostWithAccount).toHaveBeenLastCalledWith('host@example.com', 'correct horse battery staple', undefined)
-    const verification = { challenge: 'a'.repeat(43), code: '123456', serverUrl: 'https://server.example' }
-    await expect(handler?.('host.account.login', {
-      email: 'host@example.com', password: 'correct horse battery staple', verification,
-    }, signal)).resolves.toMatchObject({ ok: true })
-    expect(host.authorizeHostWithAccount).toHaveBeenLastCalledWith('host@example.com', 'correct horse battery staple', verification)
+    }, signal)).resolves.toMatchObject({ ok: false })
     await expect(handler?.('host.authorization.set', { enabled: true }, signal)).resolves.toMatchObject({ ok: true })
     expect(host.authorizeHostAsOwned).toHaveBeenCalledWith('client-access-token', 'owner@example.com', expect.objectContaining({ refresh: expect.any(Function) }))
     await expect(handler?.('host.authorization.set', { enabled: false }, signal)).resolves.toMatchObject({ ok: true })

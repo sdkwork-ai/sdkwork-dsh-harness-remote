@@ -2,6 +2,16 @@
 
 版本条目保留发布时的功能和验证范围；当前使用方式与限制见[文档入口](README.md)和[版本兼容](compatibility.zh.md)。
 
+## 未发布 / Unreleased
+
+### 中文
+
+- **身份与登录** · 插件不再提供账号登录、注册、二次验证与 OAuth 登录：侧边栏 Remote 面板与模式切换对话框中的密码表单、扫码面板和 Host 账号表单均已移除，`client.account.*` 与 `host.account.login` 接口一并移除。用户身份由宿主应用的 SDKWork IAM 会话提供，插件只保留设备侧能力：配对、设备注册码、设备令牌轮换与路由。需要在 Server 上授权本机时，使用连接码或在已授权设备上生成配对码。
+
+### English
+
+- **Identity and sign-in** · The plugin no longer offers account sign-in, registration, 2FA, or OAuth: the password form, QR panel, and Host account form are gone from the Remote sidebar panel and the mode-switch dialog, together with the `client.account.*` and `host.account.login` endpoints. The user identity comes from the embedding application's SDKWork IAM session; the plugin keeps only device-side capabilities — pairing, device registration codes, device token rotation, and routing. To authorize this machine on the Server, use a registration code or a pairing code generated on an already-authorized device.
+
 ## 0.6.9 — 2026-12-01
 
 Android versionCode **77** · iOS buildNumber floor **77** · HarmonyOS versionCode **1000228**

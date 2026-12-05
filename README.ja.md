@@ -101,8 +101,8 @@ DSH 0.2.2 以降では、npm からインストールしたプラグインのバ
 ## クイックスタート
 
 1. DeepSeek Harness のサイドバーから **Remote** を開きます。
-2. 知乎、GitHub、Google のいずれかでログインします。
-3. 別のデバイスの DeepSeek Harness に同じプラグインをインストールし、手順 1〜2 と同じ方法でログインします。Remote Web、iOS、Android、DSH Go のクライアントなら、プラグインのインストールなしですぐに利用できます。
+2. このマシンは Remote Server に自動登録されます。Server 上での認可が必要な場合は、登録コードを使うか、認可済みのデバイスでペアリングコードを生成してここに入力します。プラグイン自体は**アカウントのログイン・登録を提供しません**。ユーザーのアイデンティティはホストアプリの SDKWork IAM セッションが提供します。
+3. 別のデバイスの DeepSeek Harness に同じプラグインをインストールしてオンライン Host を選択します。Remote Web、iOS、Android、DSH Go のクライアントなら、プラグインのインストールなしですぐに利用できます。
 4. オンラインの Host を選び、既存のワークスペースを選択するか、リモートのディレクトリを参照して開きます。
 
 デフォルトでは、本プロジェクトが運営する Server [https://dsh.r2049.cn](https://dsh.r2049.cn) を使用します。
@@ -223,7 +223,7 @@ Host の環境変数に `DSH_REMOTE_WEBRTC_BACKEND=werift` を設定するとす
 
 **どのマシンを Host にできますか？**
 
-Remote プラグインをインストールしてログインした Harness インスタンスなら、Windows、macOS、Linux、さらには DSH Go でも Harness Remote Host として利用できます。
+Remote プラグインをインストールし Server 上でデバイス登録を済ませた Harness インスタンスなら、Windows、macOS、Linux、さらには DSH Go でも Harness Remote Host として利用できます。
 
 **複数のデバイスから同じ Host に同時接続できますか？**
 

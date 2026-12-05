@@ -230,21 +230,6 @@ export class PluginControlRuntime {
           : ok(this.hostOnlyStatus())
         return withUpdate(base, this.updates?.snapshot())
       }
-      if (endpoint === 'host.account.login') {
-        if (this.client !== undefined) {
-          const result = await this.client.handleControl(endpoint, payload, signal)
-          if (result.ok) await this.persistHostControlEnabled(true, { onlyIfChanged: true })
-          return result
-        }
-        if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
-        const value = record(payload)
-        if (typeof value.email !== 'string' || typeof value.password !== 'string') {
-          throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required.')
-        }
-        const authorization = await this.host.authorizeHostWithAccount(value.email, value.password, readAccountVerification(value.verification))
-        await this.persistHostControlEnabled(true, { onlyIfChanged: true })
-        return ok(authorization)
-      }
       if (endpoint === 'host.registration-code.submit') {
         if (this.client !== undefined) {
           const result = await this.client.handleControl(endpoint, payload, signal)

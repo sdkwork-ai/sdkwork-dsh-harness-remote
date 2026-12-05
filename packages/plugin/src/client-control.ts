@@ -13,7 +13,7 @@ import type {
   RemoteWorkspaceSelection,
   RemoteWorkspaceView,
 } from './client-runtime-contract.js'
-import { ClientModeError, fail, isRecord, ok, readAccountVerification, record } from './client-runtime-contract.js'
+import { ClientModeError, fail, isRecord, ok, record } from './client-runtime-contract.js'
 import type { CodexVirtualWorkspaceView } from './codex/virtual-harness.js'
 import { LoopbackPreview } from './loopback-preview.js'
 import { isAllowedPluginRoute } from './plugin-route-bridge.js'
@@ -333,14 +333,6 @@ export class ClientControl {
       if (endpoint === 'codex.stream.open') return ok(await this.context.openCodexStream(payload, signal))
       if (endpoint === 'codex.stream.next') return ok(await this.context.nextCodexFrames(payload, signal))
       if (endpoint === 'codex.stream.close') return ok(await this.context.closeCodexStream(payload))
-      if (endpoint === 'host.account.login') {
-        if (this.context.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
-        const value = record(payload)
-        if (typeof value.email !== 'string' || typeof value.password !== 'string') {
-          throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required.')
-        }
-        return ok(await this.context.host.authorizeHostWithAccount(value.email, value.password, readAccountVerification(value.verification)))
-      }
       if (endpoint === 'host.authorization.set') {
         const value = record(payload)
         if (typeof value.enabled !== 'boolean') {

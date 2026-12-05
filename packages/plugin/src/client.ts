@@ -3,7 +3,6 @@ import { renderBodyPortal } from './client/portal.js'
 import type { LocaleKey, Translate } from './client-locale.js'
 import { en, localeNamespace, ru, uk, zh } from './client-locale.js'
 import { createRemoteSessionHeaderAction } from './client/header.js'
-import { useAccountVerification } from './client/account-verification.js'
 import { ControlRouteUnavailableError, unwrapControlResult } from './client/control-result.js'
 import { pendingWorkspaceSelectionKey, storedWorkspaceSelection, workspacesReady } from './client/navigation.js'
 import { connectedProgress, connectionErrorMessage, messageOf } from './client/presentation.js'
@@ -143,9 +142,6 @@ window.__ModuleLoader__.load({
       const [status, setStatus] = React.useState<RemoteStatus | undefined>(undefined)
       const [devices, setDevices] = React.useState<RemoteDevice[]>([])
       const [hostRegistrationCode, setHostRegistrationCode] = React.useState('')
-      const [email, setEmail] = React.useState('')
-      const [password, setPassword] = React.useState('')
-      const hostVerification = useAccountVerification(React, status?.serverUrl)
       const [busy, setBusy] = React.useState(false)
       const [progress, setProgress] = React.useState<RemoteConnectionProgress | undefined>(undefined)
       const progressRun = React.useRef(0)
@@ -202,22 +198,6 @@ window.__ModuleLoader__.load({
           window.location.reload()
         } catch (reason) {
           setError(messageOf(reason, t))
-          setBusy(false)
-        }
-      }
-
-      const loginHost = async (): Promise<void> => {
-        if (hostVerification.pending ? !hostVerification.ready : email.trim() === '' || password === '') return
-        setBusy(true)
-        setError(undefined)
-        try {
-          await props.control('host.account.login', { email: email.trim(), password, verification: hostVerification.verification })
-          hostVerification.clear()
-          await refreshStatus()
-        } catch (reason) {
-          if (!hostVerification.handle(reason)) setError(messageOf(reason, t))
-        } finally {
-          setPassword('')
           setBusy(false)
         }
       }
@@ -286,29 +266,6 @@ window.__ModuleLoader__.load({
                     ? t('checkingHost')
                     : t('hostUnavailable', { error: connectionErrorMessage(status.host.error, t) })),
               status.host.accountRequired ? React.createElement('div', { className: 'dshRemoteLogin' },
-                hostVerification.fields(t, busy, React.createElement('input', {
-                  type: 'email',
-                  value: email,
-                  disabled: busy,
-                  autoComplete: 'username',
-                  placeholder: t('serverAccountEmail'),
-                  'aria-label': t('serverAccountEmail'),
-                  onChange: (event: Event) => setEmail((event.target as HTMLInputElement).value),
-                }),
-                React.createElement('input', {
-                  type: 'password',
-                  value: password,
-                  disabled: busy,
-                  autoComplete: 'current-password',
-                  placeholder: t('password'),
-                  'aria-label': t('serverAccountPassword'),
-                  onChange: (event: Event) => setPassword((event.target as HTMLInputElement).value),
-                })),
-                React.createElement('button', {
-                  type: 'button',
-                  disabled: busy || (hostVerification.pending ? !hostVerification.ready : email.trim() === '' || password === ''),
-                  onClick: () => void loginHost(),
-                }, t(busy ? 'signingIn' : 'signInRegisterHost')),
                 React.createElement('input', {
                   value: hostRegistrationCode,
                   disabled: busy,
@@ -646,7 +603,6 @@ window.__ModuleLoader__.load({
           statusFeed,
           subscribeOpen,
           openSettings: undefined,
-          preferredQrProvider: ctx.locale.getLocale().active === 'zh' ? 'zhihu' : 'github',
           sidebarEntry,
           portal,
         }),
