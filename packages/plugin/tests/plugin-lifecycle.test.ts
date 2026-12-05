@@ -144,7 +144,11 @@ describe('Cordis plugin lifecycle', () => {
       }, LIFECYCLE_WAIT_OPTIONS)
       const oldHost = ctx.dsHarnessRemote, oldClient = ctx.dsHarnessRemoteClient
       const hostClose = vi.spyOn(oldHost, 'close'), clientClose = vi.spyOn(oldClient, 'close')
-      const pending = call('client.account.providers')
+      // `devices` is a DEVICE-domain read that survives the login removal, so it
+      // still exercises "a request bound to the old Server is cancelled".
+      // The capability probe is the surviving pre-authentication request, so it
+      // still exercises "a request bound to the old Server is cancelled".
+      const pending = call('client.pairing.capabilities')
       await vi.waitFor(() => { expect(oldRequestSignal).toBeDefined() }, LIFECYCLE_WAIT_OPTIONS)
       await expect(call('settings.server.set', { serverUrl: 'https://new.example.com/' })).resolves.toMatchObject({
         ok: true, value: { config: { serverUrl: 'https://new.example.com' }, applies: 'live', associations: {} },
@@ -157,11 +161,9 @@ describe('Cordis plugin lifecycle', () => {
       expect(ctx.dsHarnessRemoteClient).not.toBe(oldClient)
       expect(ctx.dsHarnessRemote.currentIdentity().deviceId).not.toBe(oldHost.currentIdentity().deviceId)
       await expect(call('status')).resolves.toMatchObject({ ok: true, value: { serverUrl: 'https://new.example.com' } })
-      await expect(call('client.account.providers')).resolves.toMatchObject({ ok: true, value: [{ id: 'github' }] })
       const newHost = ctx.dsHarnessRemote
       await call('settings.server.set', { serverUrl: 'https://new.example.com' })
       expect(ctx.dsHarnessRemote).toBe(newHost)
-      expect(requests.filter(url => url === 'https://new.example.com/api/v1/auth/oauth/providers')).toHaveLength(1)
     } finally {
       await fiber.dispose()
       await ctx.fiber.dispose()

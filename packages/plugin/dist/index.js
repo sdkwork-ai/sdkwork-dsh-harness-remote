@@ -87445,29 +87445,7 @@ var ClientControl = class {
         return ok({ hasCredentials: await this.context.server.hasStoredAuthorization() });
       }
       if (endpoint === "devices") return ok(await this.context.devices());
-      if (endpoint === "client.account.providers") return ok(await this.context.server.oauthProviders());
-      if (endpoint === "client.account.login") {
-        const value = record3(payload);
-        if (typeof value.email !== "string" || typeof value.password !== "string") {
-          throw new ClientModeError("INVALID_MESSAGE", "Email and password are required.");
-        }
-        return ok(await this.context.authorizeClientWithAccount(value.email, value.password, readAccountVerification(value.verification)));
-      }
-      if (endpoint === "client.account.qr.start") {
-        const value = record3(payload);
-        const provider = value.provider ?? "zhihu";
-        if (typeof provider !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(provider)) {
-          throw new ClientModeError("INVALID_MESSAGE", "An OAuth provider ID is required.");
-        }
-        return ok(await this.context.startClientOAuthQrLogin(provider));
-      }
-      if (endpoint === "client.account.qr.poll") {
-        const value = record3(payload);
-        if (typeof value.qrId !== "string" || value.qrId.length < 20) {
-          throw new ClientModeError("INVALID_MESSAGE", "A QR login session is required.");
-        }
-        return ok(await this.context.pollClientOAuthQrLogin(value.qrId));
-      }
+      if (endpoint === "client.pairing.capabilities") return ok(await this.context.server.oauthProviders());
       if (endpoint === "preview.open") {
         const remote = this.context.activeRemote();
         if (remote === void 0) throw new ClientModeError("TRANSPORT_CLOSED", "Connect to a Remote Host first.");
@@ -94485,9 +94463,6 @@ var ClientModeRuntime = class {
       get server() {
         return owner.server;
       },
-      authorizeClientWithAccount: (...args) => owner.authorizeClientWithAccount(...args),
-      startClientOAuthQrLogin: (...args) => owner.startClientOAuthQrLogin(...args),
-      pollClientOAuthQrLogin: (...args) => owner.pollClientOAuthQrLogin(...args),
       activeRemote: (...args) => owner.activeRemote(...args),
       get preview() {
         return owner.preview;
@@ -94786,41 +94761,18 @@ var ClientModeRuntime = class {
     const message = status2.error === "DEVICE_REVOKED" ? "The local Host was revoked on the Server. Sign out and authorize this Host again." : "The local Host authorization is no longer valid. Sign out and authorize this Host again.";
     throw new ClientModeError(status2.error, message);
   }
-  async authorizeClientWithAccount(email3, password, verification) {
-    const authorization = await this.server.authorizeWithAccount(await this.ensureIdentity(), email3, password, async (authorizationReset) => {
-      this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset });
-      return this.identity;
-    }, verification);
-    this.invalidateHostEnrollment();
-    await this.authorizeHostByDefault();
-    this.clientAuthRequired = false;
-    this.logger.info("Client account authorized");
-    return authorization;
-  }
-  async startClientOAuthQrLogin(provider) {
-    return this.server.startOAuthQrLogin(provider);
-  }
-  async pollClientOAuthQrLogin(qrId) {
-    let result;
-    try {
-      result = await this.server.pollOAuthQrLogin(await this.ensureIdentity(), qrId, async (authorizationReset) => {
-        this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset });
-        this.server.bindIdentity(this.identity);
-        this.logger.info("Rotated revoked Client identity before QR authorization retry");
-        return this.identity;
-      });
-    } catch (error62) {
-      this.logger.warn("Client QR login failed", { code: safeErrorCode(error62) });
-      throw error62;
-    }
-    if (result.status === "complete") this.logger.info("Client account authorized with QR login");
-    if (result.status === "complete") {
-      this.invalidateHostEnrollment();
-      this.clientAuthRequired = false;
-      await this.authorizeHostByDefault();
-    }
-    return result;
-  }
+  /**
+   * There is no client-side account sign-in.
+   *
+   * User authentication belongs to the embedding application: it owns the
+   * sdkwork-iam session (authToken + accessToken behind one TokenManager) and
+   * hands this runtime an already-authorized device. Providing login methods
+   * here would create a second credential entry point, so they were removed
+   * with the account endpoints on the Server.
+   *
+   * `clearClientAuthorization` below still exists: signing out of the DEVICE is
+   * a Remote capability and is independent of how the user signed in.
+   */
   async clearClientAuthorization() {
     this.invalidateHostEnrollment();
     const cleanup = this.leaveRemote();

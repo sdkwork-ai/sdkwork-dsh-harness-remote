@@ -167,13 +167,11 @@ it.each(['close', 'retry'] as const)('exposes terminal client authorization on %
   expect(f.runtime.status()).toMatchObject({ connected: false, clientAuthRequired: true, target: { deviceId: 'host-1' } })
   expect(f.connect).toHaveBeenCalledTimes(phase === 'close' ? 1 : 2)
   await expect(f.gateway.invoke({ namespace: 'session', method: 'list', args: {} })).rejects.toMatchObject({ code: 'remote/disconnected' })
-  if (phase === 'close') await f.runtime.setMode('local')
-  else {
-    await f.runtime.authorizeClientWithAccount('test@example.invalid', 'test')
-    expect(f.runtime.status()).not.toHaveProperty('clientAuthRequired')
-    await f.runtime.setMode('remote', 'host-1')
-    expect(f.runtime.status()).toMatchObject({ connected: true, target: { deviceId: 'host-1' } })
-  }
+  // A terminal device-authorization failure is cleared by leaving remote mode.
+  // There is no account sign-in to retry with: signing in is the embedding
+  // application's job, and the plugin never re-authenticates the user.
+  await f.runtime.setMode('local')
+  expect(f.runtime.status()).not.toHaveProperty('clientAuthRequired')
   expect(f.runtime.status()).not.toHaveProperty('clientAuthRequired')
 })
 

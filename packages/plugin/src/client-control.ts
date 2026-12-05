@@ -17,16 +17,13 @@ import { ClientModeError, fail, isRecord, ok, readAccountVerification, record } 
 import type { CodexVirtualWorkspaceView } from './codex/virtual-harness.js'
 import { LoopbackPreview } from './loopback-preview.js'
 import { isAllowedPluginRoute } from './plugin-route-bridge.js'
-import type { AccountVerification, ClientServerApi, OAuthProvider } from './server-api.js'
+import type { AccountVerification, ClientServerApi } from './server-api.js'
 
 /** Collaborates with one ClientModeRuntime; never creates a second session or connection state. */
 export interface ClientControlContext {
   readonly detailedStatus: () => Promise<Record<string, unknown>>
   readonly devices: () => Promise<RemoteDeviceView[]>
   readonly server: ClientServerApi
-  readonly authorizeClientWithAccount: (email: string, password: string, verification?: AccountVerification) => Promise<unknown>
-  readonly startClientOAuthQrLogin: (provider: OAuthProvider) => Promise<unknown>
-  readonly pollClientOAuthQrLogin: (qrId: string) => Promise<unknown>
   readonly activeRemote: () => ConnectedRemote | undefined
   preview: LoopbackPreview | undefined
   readonly listRemoteDirectory: (targetDeviceId: string, path?: string, signal?: AbortSignal) => Promise<RemoteDirectoryListing>
@@ -61,29 +58,20 @@ export class ClientControl {
         return ok({ hasCredentials: await this.context.server.hasStoredAuthorization() })
       }
       if (endpoint === 'devices') return ok(await this.context.devices())
-      if (endpoint === 'client.account.providers') return ok(await this.context.server.oauthProviders())
-      if (endpoint === 'client.account.login') {
-        const value = record(payload)
-        if (typeof value.email !== 'string' || typeof value.password !== 'string') {
-          throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required.')
-        }
-        return ok(await this.context.authorizeClientWithAccount(value.email, value.password, readAccountVerification(value.verification)))
-      }
-      if (endpoint === 'client.account.qr.start') {
-        const value = record(payload)
-        const provider = value.provider ?? 'zhihu'
-        if (typeof provider !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(provider)) {
-          throw new ClientModeError('INVALID_MESSAGE', 'An OAuth provider ID is required.')
-        }
-        return ok(await this.context.startClientOAuthQrLogin(provider))
-      }
-      if (endpoint === 'client.account.qr.poll') {
-        const value = record(payload)
-        if (typeof value.qrId !== 'string' || value.qrId.length < 20) {
-          throw new ClientModeError('INVALID_MESSAGE', 'A QR login session is required.')
-        }
-        return ok(await this.context.pollClientOAuthQrLogin(value.qrId))
-      }
+      // No `client.account.*` endpoints.
+      //
+      // The plugin does not authenticate users. Login, registration, 2FA and
+      // OAuth live in the embedding application (sdkwork-iam behind its global
+      // TokenManager); the Remote Host receives the resulting device
+      // authorization from that application, never from a form rendered here.
+      // Keeping these endpoints would put a second login entry point in the
+      // product, which is exactly what the host-owned identity model removes.
+      //
+      // `client.pairing.capabilities` survives because it asks a DEVICE question,
+      // not an account one: does this Server support onboarding a new machine by
+      // pairing? It is also the only pre-authentication probe the settings card
+      // still needs.
+      if (endpoint === 'client.pairing.capabilities') return ok(await this.context.server.oauthProviders())
       if (endpoint === 'preview.open') {
         const remote = this.context.activeRemote()
         if (remote === undefined) throw new ClientModeError('TRANSPORT_CLOSED', 'Connect to a Remote Host first.')

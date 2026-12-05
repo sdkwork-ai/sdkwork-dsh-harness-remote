@@ -1105,7 +1105,7 @@ describe('PluginControlRuntime local log endpoints', () => {
     })))
   })
 
-  it('allows OAuth QR sign-in in the same session after logging out from a DSH Go paired Host', async () => {
+  it('exposes the device-pairing capability in the same session after logging out from a DSH Go paired Host', async () => {
     const directory = await temporaryDirectory()
     const serverUrl = 'https://dsh.r2049.cn'
     const settings = settingsBinding({
@@ -1175,13 +1175,11 @@ describe('PluginControlRuntime local log endpoints', () => {
       expect(client.status().identityReady).toBe(true)
       await expect(stat(join(hostDir, 'pairing-host-only.json'))).rejects.toMatchObject({ code: 'ENOENT' })
 
-      await expect(handler('client.account.qr.start', { provider: 'github' }, signal())).resolves.toMatchObject({
+      // Account sign-in is gone, so the only surviving pre-auth probe is the
+      // device-pairing capability question. It must still work in this session.
+      await expect(handler('client.pairing.capabilities', {}, signal())).resolves.toMatchObject({
         ok: true,
-        value: { qrId: 'qr-session-after-logout-1234' },
-      })
-      await expect(handler('client.account.qr.poll', { qrId: 'qr-session-after-logout-1234' }, signal())).resolves.toMatchObject({
-        ok: true,
-        value: { status: 'complete', authorization: { method: 'account', account: 'oauth@example.com' } },
+        value: [expect.objectContaining({ id: 'github' })],
       })
     } finally {
       await client.close()

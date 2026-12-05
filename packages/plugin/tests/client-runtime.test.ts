@@ -47,53 +47,10 @@ describe('ClientModeRuntime Host account control', () => {
     try {
       expect(create).not.toHaveBeenCalled()
       await expect(runtime.devices()).rejects.toMatchObject({ code: 'DEVICE_SCOPE_REQUIRED' })
-      await expect(runtime.authorizeClientWithAccount('test@example.test', 'password')).rejects.toMatchObject({ code: 'DEVICE_SCOPE_REQUIRED' })
       await runtime.clearClientAuthorization()
       expect(create).not.toHaveBeenCalled()
       expect(server.authenticate).not.toHaveBeenCalled()
     } finally { await runtime.close() }
-  })
-
-  it('logs the real error code instead of INTERNAL_ERROR when pollClientOAuthQrLogin fails', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'remote-qr-login-log-'))
-    directories.push(directory)
-    const log = logger()
-    const hostOnlyRuntime = new ClientModeRuntime(
-      config(),
-      new IdentityStore({ directory }),
-      { bindIdentity: vi.fn(), pollOAuthQrLogin: vi.fn() } as unknown as ClientServerApi,
-      gatewayWithCarrier(),
-      log,
-      { hostStatus: () => ({ pairingHostOnly: true }) } as HostAuthorizationControl,
-    )
-    await hostOnlyRuntime.start()
-    try {
-      await expect(hostOnlyRuntime.pollClientOAuthQrLogin('qr-session-123456789012')).rejects.toMatchObject({
-        code: 'DEVICE_SCOPE_REQUIRED',
-      })
-      expect(log.warn).toHaveBeenCalledWith('Client QR login failed', { code: 'DEVICE_SCOPE_REQUIRED' })
-    } finally { await hostOnlyRuntime.close() }
-
-    const serverDirectory = await mkdtemp(join(tmpdir(), 'remote-qr-login-server-'))
-    directories.push(serverDirectory)
-    const serverErrorLog = logger()
-    const pollOAuthQrLogin = vi.fn(async () => {
-      throw new ServerApiError('OAUTH_PROVIDER_UNAVAILABLE', 'unavailable', false)
-    })
-    const serverErrorRuntime = new ClientModeRuntime(
-      config(),
-      new IdentityStore({ directory: serverDirectory }),
-      { bindIdentity: vi.fn(), pollOAuthQrLogin } as unknown as ClientServerApi,
-      gatewayWithCarrier(),
-      serverErrorLog,
-    )
-    await serverErrorRuntime.start()
-    try {
-      await expect(serverErrorRuntime.pollClientOAuthQrLogin('qr-session-123456789012')).rejects.toMatchObject({
-        code: 'OAUTH_PROVIDER_UNAVAILABLE',
-      })
-      expect(serverErrorLog.warn).toHaveBeenCalledWith('Client QR login failed', { code: 'OAUTH_PROVIDER_UNAVAILABLE' })
-    } finally { await serverErrorRuntime.close() }
   })
 
   it('reuses the prepared device connection for tools without replacing or closing it', async () => {
@@ -468,49 +425,6 @@ describe('ClientModeRuntime Host account control', () => {
         await cleanupScenario1()
       },
     )
-  })
-
-  it('forwards opaque QR provider IDs and rejects malformed control input', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-client-qr-provider-'))
-    directories.push(directory)
-    const startOAuthQrLogin = vi.fn(async (provider: string) => ({
-      qrId: `${provider}-qr-session-1234567890`,
-      scanUrl: `https://dsh.r2049.cn/api/v1/auth/q/${provider}-qr-session-1234567890`,
-      expiresIn: 600,
-    }))
-    const runtime = new ClientModeRuntime(
-      config(),
-      new IdentityStore({ directory }),
-      { bindIdentity: vi.fn(), startOAuthQrLogin } as unknown as ClientServerApi,
-      gateway(),
-      logger(),
-    )
-    await runtime.start()
-    const signal = new AbortController().signal
-
-    await expect(runtime.handleControl(
-      'client.account.qr.start',
-      { provider: 'github' },
-      signal,
-    )).resolves.toMatchObject({ ok: true, value: { expiresIn: 600 } })
-    expect(startOAuthQrLogin).toHaveBeenCalledWith('github')
-
-    await expect(runtime.handleControl(
-      'client.account.qr.start',
-      { provider: 'future-provider' },
-      signal,
-    )).resolves.toMatchObject({ ok: true })
-    expect(startOAuthQrLogin).toHaveBeenCalledWith('future-provider')
-    await expect(runtime.handleControl(
-      'client.account.qr.start',
-      { provider: { id: 'github' } },
-      signal,
-    )).resolves.toMatchObject({
-      ok: false,
-      error: { code: 'internal', details: { remoteCode: 'INVALID_MESSAGE' } },
-    })
-    expect(startOAuthQrLogin).toHaveBeenCalledTimes(2)
-    await runtime.close()
   })
 
   it('keeps the selected remote Workspace until the browser opens it', async () => {
@@ -1502,92 +1416,6 @@ describe('ClientModeRuntime Host account control', () => {
     }
   })
 
-  it('re-authorizes a Host whose stored credential the Server no longer accepts', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-client-host-repair-'))
-    directories.push(directory)
-    // A Server rejection takes precedence over the cached and on-disk Host authorization.
-    const host = {
-      hostStatus: vi.fn(() => ({
-        configured: true,
-        online: false,
-        reconnecting: false,
-        error: 'AUTH_INVALID',
-        authorized: true,
-        accountRequired: true,
-      })),
-      hasStoredAuthorization: vi.fn(async () => true),
-      reconnectHost: vi.fn(),
-      clearHostAuthorization: vi.fn(),
-      authorizeHostAsOwned: vi.fn(),
-      authorizeHostWithAccount: vi.fn(),
-      authorizeHostWithCode: vi.fn(),
-    } satisfies HostAuthorizationControl
-    const authenticate = vi.fn(async () => ({ accessToken: 'fresh-access-token', account: 'owner@example.com' }))
-    const runtime = new ClientModeRuntime(
-      config(),
-      new IdentityStore({ directory }),
-      {
-        bindIdentity: vi.fn(),
-        hasStoredAuthorization: vi.fn(async () => true),
-        authenticate,
-        pollOAuthQrLogin: vi.fn(async () => ({ status: 'complete' })),
-      } as unknown as ClientServerApi,
-      gateway(),
-      logger(),
-      host,
-    )
-    await runtime.start()
-    expect(host.authorizeHostAsOwned).toHaveBeenCalledOnce()
-    host.authorizeHostAsOwned.mockClear()
-    authenticate.mockClear()
-
-    await runtime.pollClientOAuthQrLogin('qr-session-identifier-0001')
-
-    expect(authenticate).toHaveBeenCalledOnce()
-    expect(host.authorizeHostAsOwned).toHaveBeenCalledWith('fresh-access-token', 'owner@example.com', expect.objectContaining({ refresh: expect.any(Function) }))
-    await runtime.close()
-  })
-
-  it('leaves a working Host authorization untouched after signing in', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-client-host-keep-'))
-    directories.push(directory)
-    const host = {
-      hostStatus: vi.fn(() => ({
-        configured: true,
-        online: true,
-        reconnecting: false,
-        authorized: true,
-        accountRequired: false,
-      })),
-      hasStoredAuthorization: vi.fn(async () => true),
-      reconnectHost: vi.fn(),
-      clearHostAuthorization: vi.fn(),
-      authorizeHostAsOwned: vi.fn(),
-      authorizeHostWithAccount: vi.fn(),
-      authorizeHostWithCode: vi.fn(),
-    } satisfies HostAuthorizationControl
-    const authenticate = vi.fn(async () => ({ accessToken: 'fresh-access-token', account: 'owner@example.com' }))
-    const runtime = new ClientModeRuntime(
-      config(),
-      new IdentityStore({ directory }),
-      {
-        bindIdentity: vi.fn(),
-        hasStoredAuthorization: vi.fn(async () => true),
-        authenticate,
-        pollOAuthQrLogin: vi.fn(async () => ({ status: 'complete' })),
-      } as unknown as ClientServerApi,
-      gateway(),
-      logger(),
-      host,
-    )
-    await runtime.start()
-
-    await runtime.pollClientOAuthQrLogin('qr-session-identifier-0002')
-
-    expect(authenticate).not.toHaveBeenCalled()
-    expect(host.authorizeHostAsOwned).not.toHaveBeenCalled()
-    await runtime.close()
-  })
 
   it('requires local Host authorization before listing devices', async () => {
     const rows = ['ACCOUNT_AUTH_REQUIRED', 'DEVICE_OWNERSHIP_REQUIRED', 'DEVICE_REVOKED', 'AUTH_INVALID', 'TOKEN_EXPIRED'] as const

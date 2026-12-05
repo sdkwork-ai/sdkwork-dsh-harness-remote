@@ -1629,7 +1629,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
   var require_browser = __commonJS({
     "node_modules/qrcode/lib/browser.js"(exports) {
       init_page_globals();
-      var canPromise = require_can_promise(), QRCode4 = require_qrcode(), CanvasRenderer = require_canvas(), SvgRenderer = require_svg_tag();
+      var canPromise = require_can_promise(), QRCode3 = require_qrcode(), CanvasRenderer = require_canvas(), SvgRenderer = require_svg_tag();
       function renderCanvas(renderFunc, canvas, text, opts, cb) {
         let args = [].slice.call(arguments, 1), argsNum = args.length, isLastArgCb = typeof args[argsNum - 1] == "function";
         if (!isLastArgCb && !canPromise())
@@ -1643,7 +1643,7 @@ Minimum version required to store current data is: ` + bestVersion + `.
             throw new Error2("Too few arguments provided");
           return argsNum === 1 ? (text = canvas, canvas = opts = void 0) : argsNum === 2 && !canvas.getContext && (opts = text, text = canvas, canvas = void 0), new Promise(function(resolve, reject) {
             try {
-              let data = QRCode4.create(text, opts);
+              let data = QRCode3.create(text, opts);
               resolve(renderFunc(data, canvas, opts));
             } catch (e) {
               reject(e);
@@ -1651,13 +1651,13 @@ Minimum version required to store current data is: ` + bestVersion + `.
           });
         }
         try {
-          let data = QRCode4.create(text, opts);
+          let data = QRCode3.create(text, opts);
           cb(null, renderFunc(data, canvas, opts));
         } catch (e) {
           cb(e);
         }
       }
-      exports.create = QRCode4.create;
+      exports.create = QRCode3.create;
       exports.toCanvas = renderCanvas.bind(null, CanvasRenderer.render);
       exports.toDataURL = renderCanvas.bind(null, CanvasRenderer.renderToDataURL);
       exports.toString = renderCanvas.bind(null, function(data, _, opts) {
@@ -4215,7 +4215,6 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
   }
 
   // packages/plugin/src/client/settings.ts
-  var import_qrcode2 = __toESM(require_browser(), 1);
   var sidebarEntryChoices = [
     { value: "standard", label: "sidebarEntryStandard" },
     { value: "compact", label: "sidebarEntryCompact" }
@@ -4240,13 +4239,13 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         getStatusSnapshot
       ), [open, setOpen] = React.useState(props.view === "page"), [serverUrl, setServerUrl] = React.useState(""), [savingServer, setSavingServer] = React.useState(!1), [editingServer, setEditingServer] = React.useState(!1), serverDraftEdited = React.useRef(!1), [remoteToolsBusy, setRemoteToolsBusy] = React.useState(!1), [remoteToolsEnabled, setRemoteToolsEnabled] = React.useState(!0), [associations, setAssociations] = React.useState({}), [loaded, setLoaded] = React.useState(!1), [writable, setWritable] = React.useState(!1), [busy, setBusy] = React.useState(!1), [terminalEnabled, setTerminalEnabled] = React.useState(!1), [debugBusy, setDebugBusy] = React.useState(!1), [debugLogging, setDebugLogging] = React.useState(!1), [logsOpen, setLogsOpen] = React.useState(!1), [logsFilter, setLogsFilter] = React.useState("all"), [logsLoading, setLogsLoading] = React.useState(!1), [logsClearing, setLogsClearing] = React.useState(!1), [logsSnapshot, setLogsSnapshot] = React.useState(void 0), [logsError, setLogsError] = React.useState(void 0), [logsCopyState, setLogsCopyState] = React.useState("idle"), logsRequestRun = React.useRef(0), logsCopyTimer = React.useRef(void 0), logsViewportRef = React.useRef(null), [resetBusy, setResetBusy] = React.useState(!1), [retryStartupBusy, setRetryStartupBusy] = React.useState(!1), [terminalBusy, setTerminalBusy] = React.useState(!1), [sidebarEntry, setSidebarEntry] = React.useState(() => props.sidebarEntry?.read?.() ?? "standard"), [sidebarEntryBusy, setSidebarEntryBusy] = React.useState(!1), [acpBackends, setAcpBackends] = React.useState([]), [acpAvailability, setAcpAvailability] = React.useState({}), [acpDiagnostics, setAcpDiagnostics] = React.useState({}), [acpChecking, setAcpChecking] = React.useState({}), [acpInstalling, setAcpInstalling] = React.useState({}), [acpCheckResults, setAcpCheckResults] = React.useState({}), [newAcpId, setNewAcpId] = React.useState(""), [newAcpCommand, setNewAcpCommand] = React.useState(""), [newAcpArgs, setNewAcpArgs] = React.useState("acp"), [addingAcp, setAddingAcp] = React.useState(!1), [addAcpFormOpen, setAddAcpFormOpen] = React.useState(!1), [reconnectBusy, setReconnectBusy] = React.useState(!1), [hostStatus, setHostStatus] = React.useState(void 0), [hostName, setHostName] = React.useState(""), [hostDeviceId, setHostDeviceId] = React.useState(""), [notice, setNotice] = React.useState(void 0), [failure, setError] = React.useState(void 0), error = failure instanceof ControlRouteUnavailableError ? t("remoteControlUnavailable") : failure, reportError = (reason) => {
         setError(reason instanceof ControlRouteUnavailableError ? reason : messageOf(reason, t));
-      }, [settingsView, setSettingsView] = React.useState(void 0), [signInOpen, setSignInOpen] = React.useState(!1), [loginEmail, setLoginEmail] = React.useState(""), [loginPassword, setLoginPassword] = React.useState(""), [loginMethod, setLoginMethod] = React.useState("password"), [oauthProviders, setOAuthProviders] = React.useState([]), [providersLoading, setProvidersLoading] = React.useState(!1), [providersFailed, setProvidersFailed] = React.useState(!1), [pairingServerUrl, setPairingServerUrl] = React.useState(void 0), [qrSession, setQrSession] = React.useState(void 0), [qrImage, setQrImage] = React.useState(void 0), [qrExpired, setQrExpired] = React.useState(!1), [qrFailed, setQrFailed] = React.useState(!1), [qrBusy, setQrBusy] = React.useState(!1), [qrCompleted, setQrCompleted] = React.useState(!1), [providerReload, setProviderReload] = React.useState(0), [completionReload, setCompletionReload] = React.useState(0), qrFlowRun = React.useRef(0), providerRequestRun = React.useRef(0), loginMethodManuallySelected = React.useRef(!1), associationReadRun = React.useRef(0), association = associations.client ?? associations.host;
+      }, [settingsView, setSettingsView] = React.useState(void 0), [signInOpen, setSignInOpen] = React.useState(!1), [pairingServerUrl, setPairingServerUrl] = React.useState(void 0), associationReadRun = React.useRef(0), association = associations.client ?? associations.host;
       React.useEffect(() => {
         association !== void 0 && setSignInOpen(!1);
       }, [association]);
-      let savedServerUrl = settingsView?.config.serverUrl, pairingAvailable = pairingServerUrl !== void 0 && pairingServerUrl === savedServerUrl, serverDirty = savedServerUrl === void 0 || serverUrl.trim() !== savedServerUrl;
+      let savedServerUrl = settingsView?.config.serverUrl, pairingAvailable = pairingServerUrl !== void 0 && pairingServerUrl === savedServerUrl, serverDirty = savedServerUrl === void 0 || serverUrl.trim() !== savedServerUrl, providerRequestRun = React.useRef(0);
       React.useEffect(() => {
-        setPairingServerUrl(void 0), setLoginMethod((current) => current === "device_pairing" ? "password" : current);
+        setPairingServerUrl(void 0);
       }, [savedServerUrl]);
       let applyAssociations = (view) => {
         setAssociations(view.associations ?? (view.association === void 0 ? {} : { host: view.association }));
@@ -4311,99 +4310,29 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
       }, [props.statusFeed]), React.useEffect(() => {
         if (!signInOpen || savingServer || serverDirty) return;
         let active = !0, run = ++providerRequestRun.current;
-        return qrFlowRun.current += 1, setQrSession(void 0), setQrImage(void 0), setQrExpired(!1), setQrFailed(!1), setQrBusy(!1), setQrCompleted(!1), setOAuthProviders([]), setProvidersLoading(!0), setProvidersFailed(!1), props.control("client.account.providers").then((items) => {
+        return props.control("client.pairing.capabilities").then((items) => {
           if (!active || run !== providerRequestRun.current) return;
           let pairingSupported = items.some((item) => item.devicePairing === !0);
           setPairingServerUrl(pairingSupported ? savedServerUrl : void 0);
-          let available = items.filter((item) => item.qrStartUrl != null);
-          setOAuthProviders(available), setLoginMethod((current) => {
-            if (loginMethodManuallySelected.current && (current === "password" || current === "device_pairing" && pairingSupported || available.some((item) => `oauth:${item.id}` === current))) return current;
-            let preferred = available.find((item) => item.id === props.preferredQrProvider) ?? available[0];
-            return preferred === void 0 ? "password" : `oauth:${preferred.id}`;
-          });
         }).catch(() => {
-          !active || run !== providerRequestRun.current || (setProvidersFailed(!0), setLoginMethod((current) => loginMethodManuallySelected.current && current === "device_pairing" ? current : "password"));
-        }).finally(() => {
-          active && run === providerRequestRun.current && setProvidersLoading(!1);
+          !active || run !== providerRequestRun.current || setPairingServerUrl(void 0);
         }), () => {
           active = !1;
         };
-      }, [signInOpen, props.preferredQrProvider, providerReload, savingServer, serverDirty, savedServerUrl]), React.useEffect(() => {
-        if (!signInOpen || savingServer || serverDirty || providersLoading || !loginMethod.startsWith("oauth:") || !oauthProviders.some((item) => `oauth:${item.id}` === loginMethod) || qrSession !== void 0 || qrExpired || qrFailed || qrCompleted) return;
-        let active = !0, run = ++qrFlowRun.current;
-        return setQrBusy(!0), setQrFailed(!1), setError(void 0), setQrExpired(!1), props.control("client.account.qr.start", { provider: loginMethod.slice(6) }).then(async (session) => {
-          if (!active || run !== qrFlowRun.current) return;
-          let image = await import_qrcode2.default.toDataURL(session.scanUrl, {
-            width: 184,
-            margin: 1,
-            errorCorrectionLevel: "L"
-          });
-          !active || run !== qrFlowRun.current || (setQrSession(session), setQrImage(image));
-        }).catch((reason) => {
-          !active || run !== qrFlowRun.current || (setQrFailed(!0), reportError(reason));
-        }).finally(() => {
-          active && run === qrFlowRun.current && setQrBusy(!1);
-        }), () => {
-          active = !1;
-        };
-      }, [signInOpen, providersLoading, oauthProviders, loginMethod, qrSession, qrExpired, qrFailed, providerReload, savingServer, serverDirty]), React.useEffect(() => {
-        if (!signInOpen || savingServer || serverDirty || !loginMethod.startsWith("oauth:") || qrSession === void 0) return;
-        let active = !0, polling = !1, settled = !1, run = qrFlowRun.current, timer, poll = () => {
-          polling || settled || !active || run !== qrFlowRun.current || (polling = !0, props.control("client.account.qr.poll", { qrId: qrSession.qrId }).then((result) => {
-            !active || settled || run !== qrFlowRun.current || (result.status === "complete" ? (settled = !0, timer !== void 0 && clearInterval(timer), setError(void 0), setQrExpired(!1), setQrCompleted(!0), setQrSession(void 0), setQrImage(void 0), setQrBusy(!1)) : result.status === "expired" && (settled = !0, timer !== void 0 && clearInterval(timer), setQrExpired(!0), setQrSession(void 0), setQrImage(void 0), setQrBusy(!1)));
-          }).catch((reason) => {
-            !active || settled || run !== qrFlowRun.current || (isNonRetryableControlError(reason) && (settled = !0, timer !== void 0 && clearInterval(timer), setQrFailed(!0), setQrSession(void 0), setQrImage(void 0), setQrBusy(!1)), reportError(reason));
-          }).finally(() => {
-            polling = !1;
-          }));
-        };
-        return poll(), timer = setInterval(poll, 1500), () => {
-          active = !1, settled = !0, timer !== void 0 && clearInterval(timer);
-        };
-      }, [signInOpen, loginMethod, qrSession, savingServer, serverDirty]), React.useEffect(() => {
-        if (!signInOpen || savingServer || serverDirty || !qrCompleted) return;
-        let active = !0;
-        return setError(void 0), props.control("settings.get").then((view) => {
-          active && (applyView(view), setSignInOpen(!1), setQrCompleted(!1), setLoginPassword(""), setNotice({ key: "authorizationComplete" }));
-        }).catch((reason) => {
-          active && reportError(reason);
-        }), () => {
-          active = !1;
-        };
-      }, [signInOpen, qrCompleted, completionReload, savingServer, serverDirty]);
+      }, [signInOpen, savingServer, serverDirty, savedServerUrl]);
       let saveLoginServer = async (serverUrlOverride) => {
         let nextServerUrl = (serverUrlOverride ?? serverUrl).trim();
         if (!(busy || savingServer || !writable || nextServerUrl === "" || serverUrlOverride === void 0 && !serverDirty)) {
-          setSavingServer(!0), setBusy(!0), setError(void 0), setNotice(void 0), qrFlowRun.current += 1, providerRequestRun.current += 1, setQrSession(void 0), setQrImage(void 0), setQrCompleted(!1), setQrFailed(!1), setQrExpired(!1), setQrBusy(!1);
+          setSavingServer(!0), setBusy(!0), setError(void 0), setNotice(void 0), providerRequestRun.current += 1;
           try {
             let view = await props.control("settings.server.set", { serverUrl: nextServerUrl });
-            serverDraftEdited.current = !1, setEditingServer(!1), applyView(view), setLoginPassword(""), setLoginEmail(""), setHostStatus(void 0), setProviderReload((value) => value + 1), setNotice({ key: view.applies === "live" ? "serverSavedLive" : "serverSaved" });
+            serverDraftEdited.current = !1, setEditingServer(!1), applyView(view), setHostStatus(void 0), setNotice({ key: view.applies === "live" ? "serverSavedLive" : "serverSaved" });
           } catch (reason) {
             reportError(reason);
           } finally {
             setSavingServer(!1), setBusy(!1);
           }
         }
-      }, verification = useAccountVerification(React, signInOpen && loginMethod === "password" ? serverUrl : void 0), signInClient = async () => {
-        if (!(savingServer || serverDirty || (verification.pending ? !verification.ready : loginEmail.trim() === "" || loginPassword === ""))) {
-          setBusy(!0), setError(void 0);
-          try {
-            let result = await props.control("settings.configure", {
-              role: "client",
-              serverUrl: serverUrl.trim() || "https://dsh.r2049.cn",
-              email: loginEmail.trim(),
-              password: loginPassword,
-              verification: verification.verification
-            });
-            verification.clear(), applyView(result.settings), setSignInOpen(!1), setLoginPassword(""), setNotice({ key: "authorizationComplete" });
-          } catch (reason) {
-            verification.handle(reason) ? setLoginPassword("") : reportError(reason);
-          } finally {
-            setBusy(!1);
-          }
-        }
-      }, selectLoginMethod = (method) => {
-        loginMethodManuallySelected.current = !0, method !== loginMethod && (qrFlowRun.current += 1, setLoginMethod(method), setQrSession(void 0), setQrImage(void 0), setQrExpired(!1), setQrFailed(!1), setQrBusy(!1), setQrCompleted(!1), setError(void 0));
       }, logout = async () => {
         let run = ++associationReadRun.current;
         setBusy(!0), setError(void 0), setNotice(void 0);
@@ -5013,185 +4942,23 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         }, `+ ${t("addCustomAcp")}`) : null
       );
       if (props.view === "summary") return React.createElement("span", null, t("pluginDescription"));
-      let orderedQrProviders = [...oauthProviders].sort((a, b) => +(b.id === props.preferredQrProvider) - +(a.id === props.preferredQrProvider)), selectedProvider = oauthProviders.find((item) => `oauth:${item.id}` === loginMethod), scanLabel = t("scanWithProvider", { provider: selectedProvider?.displayName ?? "" }), passwordVisible = !savingServer && !serverDirty && loginMethod === "password" && (loginMethodManuallySelected.current || !providersLoading && oauthProviders.length === 0), qrLoginTab = (provider) => React.createElement("button", {
-        key: provider.id,
-        type: "button",
-        role: "tab",
-        id: `dsh-remote-settings-oauth:${provider.id}-tab`,
-        "aria-selected": loginMethod === `oauth:${provider.id}`,
-        "aria-controls": `dsh-remote-settings-oauth:${provider.id}-panel`,
-        className: loginMethod === `oauth:${provider.id}` ? "isActive" : "",
-        disabled: busy,
-        onClick: () => selectLoginMethod(`oauth:${provider.id}`)
-      }, provider.displayName), inlineSignIn = !signInOpen || association !== void 0 ? null : React.createElement(
+      let inlineSignIn = !signInOpen || association !== void 0 || !pairingAvailable ? null : React.createElement(
         "div",
-        {
-          id: "dsh-remote-inline-signin",
-          className: "dshRemoteInlineSignIn"
-        },
-        serverDirty && loginMethod !== "device_pairing" ? React.createElement("p", { className: "dshRemoteSettingsState", role: "status" }, t("saveServerBeforeLogin")) : null,
+        { id: "dsh-remote-inline-signin", className: "dshRemoteInlineSignIn" },
         React.createElement(
           "div",
-          { className: "dshRemoteLoginTabs", role: "tablist", "aria-label": t("signInAccount") },
-          pairingAvailable ? React.createElement("button", {
-            type: "button",
-            role: "tab",
-            id: "dsh-remote-settings-device-pairing-tab",
-            "aria-selected": loginMethod === "device_pairing",
-            "aria-controls": "dsh-remote-settings-device-pairing-panel",
-            className: loginMethod === "device_pairing" ? "isActive" : "",
-            disabled: busy,
-            onClick: () => selectLoginMethod("device_pairing")
-          }, t("pairingLoginTab")) : null,
-          ...orderedQrProviders.map(qrLoginTab),
-          React.createElement("button", {
-            type: "button",
-            role: "tab",
-            id: "dsh-remote-settings-password-tab",
-            "aria-selected": passwordVisible,
-            "aria-controls": "dsh-remote-settings-password-panel",
-            className: passwordVisible ? "isActive" : "",
-            disabled: busy,
-            onClick: () => selectLoginMethod("password")
-          }, t("accountPasswordLogin"))
-        ),
-        React.createElement(
-          "div",
-          { className: "dshRemoteLoginContent" },
-          providersLoading && loginMethod !== "device_pairing" ? React.createElement("p", { className: "dshRemoteSettingsState", role: "status" }, t("loadingLoginProviders")) : null,
-          providersFailed ? React.createElement(
-            "p",
-            { className: "dshRemoteSettingsState", role: "status" },
-            t("noLoginProviders"),
-            " ",
-            React.createElement("button", {
-              type: "button",
-              disabled: busy || savingServer || serverDirty,
-              onClick: () => setProviderReload((value) => value + 1)
-            }, t("retryLoginProviders"))
-          ) : null,
-          loginMethod === "device_pairing" && pairingAvailable ? React.createElement(
-            "div",
-            { role: "tabpanel", id: "dsh-remote-settings-device-pairing-panel", "aria-labelledby": "dsh-remote-settings-device-pairing-tab" },
-            React.createElement(HostPairingPanel, { key: settingsView?.config.serverUrl ?? "", control: props.control, serverUrl: settingsView?.config.serverUrl ?? "", disabled: busy || !writable || serverDirty, t, onComplete: async () => {
+          { role: "tabpanel", id: "dsh-remote-settings-device-pairing-panel" },
+          React.createElement(HostPairingPanel, {
+            key: settingsView?.config.serverUrl ?? "",
+            control: props.control,
+            serverUrl: settingsView?.config.serverUrl ?? "",
+            disabled: busy || !writable || serverDirty,
+            t,
+            onComplete: async () => {
               let view = await props.control("settings.get");
               applyView(view), setSignInOpen(!1), props.onSignIn?.();
-            } })
-          ) : passwordVisible ? React.createElement(
-            "div",
-            {
-              className: "dshRemoteClientLogin",
-              role: "tabpanel",
-              id: "dsh-remote-settings-password-panel",
-              "aria-labelledby": "dsh-remote-settings-password-tab"
-            },
-            verification.fields(
-              t,
-              busy,
-              React.createElement("input", {
-                type: "email",
-                value: loginEmail,
-                disabled: busy,
-                autoComplete: "username",
-                placeholder: t("account"),
-                "aria-label": t("account"),
-                onChange: (event) => setLoginEmail(event.target.value)
-              }),
-              React.createElement("input", {
-                type: "password",
-                value: loginPassword,
-                disabled: busy,
-                autoComplete: "current-password",
-                placeholder: t("password"),
-                "aria-label": t("password"),
-                onChange: (event) => setLoginPassword(event.target.value)
-              })
-            ),
-            React.createElement("button", {
-              type: "button",
-              disabled: busy || (verification.pending ? !verification.ready : loginEmail.trim() === "" || loginPassword === ""),
-              onClick: () => void signInClient()
-            }, t(busy ? "signingIn" : "startSignIn")),
-            React.createElement("p", { className: "dshRemotePasswordHint" }, t("passwordHint"))
-          ) : !savingServer && !serverDirty && selectedProvider !== void 0 ? React.createElement(
-            "div",
-            {
-              className: "dshRemoteQrLogin",
-              role: "tabpanel",
-              id: `dsh-remote-settings-${loginMethod}-panel`,
-              "aria-labelledby": `dsh-remote-settings-${loginMethod}-tab`
-            },
-            qrCompleted ? React.createElement(
-              "div",
-              { className: "dshRemoteInlineSignInQrState" },
-              React.createElement(
-                "div",
-                { className: "dshRemoteLoginProgress", role: "status", "aria-live": "polite" },
-                React.createElement("span", { className: "dshRemoteLoginSpinner", "aria-hidden": !0 }),
-                t("loginLoadingSettings")
-              ),
-              React.createElement("button", {
-                type: "button",
-                className: "dshRemoteReconnect",
-                disabled: busy,
-                onClick: () => {
-                  setError(void 0), setCompletionReload((v) => v + 1);
-                }
-              }, t("retryLoginProviders"))
-            ) : qrFailed ? React.createElement(
-              "div",
-              { className: "dshRemoteInlineSignInQrState" },
-              React.createElement("p", null, t("retryLoginProviders")),
-              React.createElement("button", {
-                type: "button",
-                className: "dshRemoteReconnect",
-                disabled: qrBusy,
-                onClick: () => {
-                  setQrFailed(!1), setQrExpired(!1), setQrSession(void 0), setQrImage(void 0);
-                }
-              }, t("retryLoginProviders"))
-            ) : qrExpired ? React.createElement(
-              "div",
-              { className: "dshRemoteInlineSignInQrState" },
-              React.createElement("p", null, t("qrLoginExpired")),
-              React.createElement("button", {
-                type: "button",
-                className: "dshRemoteReconnect",
-                disabled: qrBusy,
-                onClick: () => {
-                  setQrExpired(!1), setQrFailed(!1), setQrSession(void 0), setQrImage(void 0);
-                }
-              }, t("refreshQrCode"))
-            ) : qrImage === void 0 ? React.createElement(
-              "div",
-              { className: "dshRemoteQrPlaceholder", "aria-busy": qrBusy },
-              React.createElement("span", null, t("checkingConnection"))
-            ) : qrSession !== void 0 ? React.createElement(
-              "a",
-              {
-                className: "dshRemoteQrOpen",
-                href: qrSession.scanUrl,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                "aria-label": t("openInBrowser")
-              },
-              React.createElement("img", {
-                src: qrImage,
-                width: 184,
-                height: 184,
-                alt: scanLabel
-              }),
-              React.createElement("span", null, t("openInBrowser"), " \u2197")
-            ) : null,
-            React.createElement("strong", null, scanLabel),
-            React.createElement("p", null, t("scanLoginHint")),
-            !qrCompleted && !qrFailed && !qrExpired && (qrBusy || qrSession !== void 0) ? React.createElement(
-              "div",
-              { className: "dshRemoteLoginProgress", role: "status", "aria-live": "polite" },
-              React.createElement("span", { className: "dshRemoteLoginSpinner", "aria-hidden": !0 }),
-              t("loginWaitingAuthorization")
-            ) : null
-          ) : null
+            }
+          })
         ),
         React.createElement(
           "div",
@@ -5730,7 +5497,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
   }
 
   // packages/plugin/src/client/workspaces.ts
-  var import_qrcode3 = __toESM(require_browser(), 1);
+  var import_qrcode2 = __toESM(require_browser(), 1);
 
   // packages/plugin/src/version-compare.ts
   init_page_globals();
@@ -5876,7 +5643,7 @@ DSH Go \u626B\u7801\u6682\u4E0D\u652F\u6301\u591A\u53F0\u8BBE\u5907\u63A7\u5236\
         let run = ++qrFlowRun.current;
         setBusy(!0), setError(void 0), setQrExpired(!1), setQrFailed(!1);
         try {
-          let session = await props.control("client.account.qr.start", { provider }), image = await import_qrcode3.default.toDataURL(session.scanUrl, {
+          let session = await props.control("client.account.qr.start", { provider }), image = await import_qrcode2.default.toDataURL(session.scanUrl, {
             width: 184,
             margin: 1,
             errorCorrectionLevel: "L"
