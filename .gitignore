@@ -26,3 +26,19 @@ artifacts/
 
 # Minimal self-hosted Server credentials and local state
 apps/server/data/
+
+# ---- auto-audited: local artifacts that must never be committed ----
+*.key
+*.pem
+*.p12
+*.pfx
+*.keystore
+tmp/
+temp/
+*.tmp
+*.temp
+.cache/
+.next/
+coverage/
+build/
+target/
