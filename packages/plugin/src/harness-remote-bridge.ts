@@ -1,3 +1,4 @@
+import { tmpFileRoot } from './tmp-file-root.js'
 import { WorkspaceDownloadPeer } from './workspace-download-peer.js'
 import { workspaceUploadMaxBytes } from './workspace-transfer-limits.js'
 import { compactHistory } from './compact-history.js'
@@ -40,7 +41,6 @@ import type { LocalTypertGateway, TypertRpcResult } from './typert-gateway-contr
 import { isMessageFilePath, MessageFileAttachments, type MessageFileAttachment } from './message-file-attachment.js'
 import { CodexWorkspaceBridge } from './codex-workspace-bridge.js'
 import { BOT_REMOTE_OPERATION_SET, sanitizeBotRequestBody, sanitizeBotResponseJson } from './plugin-route-bridge.js'
-import { compareVersions } from './version-compare.js'
 import { createTransferSchemas, PeerTransferStore } from './virtual-peer-transfer.js'
 import { extractSessionIdFromGatewayPayload } from './session-history-cache.js'
 import {
@@ -264,6 +264,7 @@ export const WORKSPACE_FILE_READ_ENDPOINTS = new Set([
   'workspaceFiles/read',
   'workspaceFiles/readBytes',
   'workspaceFiles/readAll',
+  'workspaceFiles/readRelated',
   'workspaceFiles/stat',
 ])
 
@@ -386,6 +387,7 @@ export class HarnessRemoteBridge {
     private readonly sessionListCache?: HostSessionListCache,
     private readonly turnDiff?: TurnDiffLifecycleObserver,
     private readonly workspaceReadTransport?: { mode?: () => string | undefined; member?: () => boolean },
+    private readonly fullAccessPresetEnabled?: () => boolean,
   ) {
     this.terminalCarrier = usesDuplexTerminal(harnessVersion) ? new TerminalCarrierCompat(gateway) : undefined
   }
@@ -501,7 +503,7 @@ export class HarnessRemoteBridge {
         nativePayload = await this.resolveMessageFilePayload(nativePayload, params.endpoint, signal)
       } else if (this.resolveWorkspaceRoot !== undefined
         && (WORKSPACE_FILE_READ_ENDPOINTS.has(params.endpoint) || OFFICE_RENDER_ENDPOINTS.has(params.endpoint)
-          || (params.endpoint === 'workspaceFiles/list' && this.requiresWorkspaceTreeContainment()))) {
+          || params.endpoint === 'workspaceFiles/list')) {
         nativePayload = await this.assertNativeWorkspaceFileCall(params.endpoint, nativePayload, signal)
       }
       if (params.endpoint === 'session/prompt') {
@@ -807,37 +809,40 @@ export class HarnessRemoteBridge {
     if (this.streams.size >= MAX_ACTIVE_STREAMS) {
       throw new RpcError('RATE_LIMITED', 'Too many Harness Remote streams are open.', undefined, true)
     }
+    this.lifetime.signal.throwIfAborted()
     const controller = new AbortController()
+    const signal = AbortSignal.any([this.lifetime.signal, controller.signal])
     this.streams.set(params.streamId, { controller })
     let source: AsyncIterable<unknown>
     try {
       let payload = normalizeWorkspaceChangesPayload(params.endpoint, params.payload, this.harnessVersion)
       const messageFileWatch = params.endpoint === 'workspaceFiles/changes' && isMessageFilePath(requestArgs(params.payload).path)
       if (messageFileWatch) {
-        payload = await this.resolveMessageFilePayload(params.payload, params.endpoint, controller.signal)
+        payload = await this.resolveMessageFilePayload(params.payload, params.endpoint, signal)
       }
-      const virtualSource = await this.codexWorkspace?.open(params.endpoint, params.payload, controller.signal)
+      const virtualSource = await this.codexWorkspace?.open(params.endpoint, params.payload, signal)
       if (virtualSource === undefined && params.endpoint === 'workspaceFiles/changes' && !messageFileWatch
-        && this.resolveWorkspaceRoot !== undefined && this.requiresWorkspaceTreeContainment()) {
-        payload = await this.assertNativeWorkspaceFileCall(params.endpoint, payload, controller.signal)
+        && this.resolveWorkspaceRoot !== undefined) {
+        payload = await this.assertNativeWorkspaceFileCall(params.endpoint, payload, signal)
       }
+      signal.throwIfAborted()
       source = virtualSource ?? await (params.endpoint === 'terminal/follow' && this.terminalCarrier !== undefined
-          ? this.terminalCarrier.open(params.payload, controller.signal)
-          : this.gateway.open(params.endpoint, payload, controller.signal))
-      controller.signal.throwIfAborted()
+          ? this.terminalCarrier.open(params.payload, signal)
+          : this.gateway.open(params.endpoint, payload, signal))
+      signal.throwIfAborted()
     } catch (error) {
       this.streams.delete(params.streamId)
       controller.abort()
       throw error
     }
-    if (params.endpoint === '$events') source = this.remoteEventsWithFallback(source, controller.signal)
+    if (params.endpoint === '$events') source = this.remoteEventsWithFallback(source, signal)
     if (params.endpoint === 'terminal/watch') source = this.terminal.watch(params.payload, source)
     const historyFollow = params.endpoint === 'session/follow'
     const sessionId = historyFollow ? journalSessionId(params.payload) : undefined
     void this.pump(
       params.streamId,
       source,
-      controller.signal,
+      signal,
       historyFollow,
       params.transferFrames,
       params.endpoint === '$events',
@@ -1153,8 +1158,11 @@ export class HarnessRemoteBridge {
     signal: AbortSignal,
   ): Promise<unknown> {
     const rootPayload = isRecord(payload) ? payload : {}
-    const args = requestArgs(payload)
-    if ((endpoint === 'workspaceFiles/list' || endpoint === 'workspaceFiles/changes') && typeof args.path !== 'string') {
+    const args = typertArgsEnvelope(rootPayload)
+    const legacyPathlessChanges = endpoint === 'workspaceFiles/changes'
+      && !requiresWorkspaceChangePath(this.harnessVersion)
+      && !Object.hasOwn(args, 'path')
+    if (!legacyPathlessChanges && (endpoint === 'workspaceFiles/list' || endpoint === 'workspaceFiles/changes') && typeof args.path !== 'string') {
       throw new RpcError('INVALID_MESSAGE', 'A workspace path is required.')
     }
     const sessionId = typeof args.workspaceFileScopeId === 'string'
@@ -1170,6 +1178,9 @@ export class HarnessRemoteBridge {
     const sessionWorkspace = await this.resolveWorkspaceRootForSession(sessionId, signal)
     if (!sessionWorkspace) {
       throw workspaceFileFailure('WORKSPACE_UNAVAILABLE', 'The workspace is unavailable.', 'authority-unavailable')
+    }
+    if (legacyPathlessChanges) {
+      return payload
     }
 
     const options = isRecord(args.options) ? args.options : undefined
@@ -1191,6 +1202,18 @@ export class HarnessRemoteBridge {
       && isDshV022OrNewer(this.harnessVersion)
       && isCompleteWorkspaceRead(args)
 
+    const inputPath = rawBaseFile ?? args.path
+    const fileRead = WORKSPACE_FILE_READ_ENDPOINTS.has(endpoint) || OFFICE_RENDER_ENDPOINTS.has(endpoint)
+    let external = typeof inputPath === 'string' && fileRead
+      ? await tmpFileRoot(inputPath, sessionWorkspace.root, sessionWorkspace.cwd) : undefined
+    if (!external && fileRead && typeof inputPath === 'string' && isAbsolute(inputPath)
+      && (process.platform !== 'win32' || /^[a-z]:[/\\][^:]*$/iu.test(inputPath))
+      && isPathOutside(relative(sessionWorkspace.root, inputPath)) && isPathOutside(relative(sessionWorkspace.cwd, inputPath))
+      && args.workspaceFileScopeId === sessionId && await this.sessionHasFullAccess(sessionId, signal)) {
+      external = { root: parse(inputPath).root, path: inputPath }
+    }
+    const root = external?.root ?? sessionWorkspace.root
+    const cwd = external?.root ?? sessionWorkspace.cwd
     let safeRel: string
     if (rawBaseFile !== undefined) {
       const path = typeof args.path === 'string' ? args.path : ''
@@ -1202,23 +1225,24 @@ export class HarnessRemoteBridge {
       if (baseSegments.some(segment => segment === '..')) {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
       }
-      const safeBaseRel = await this.verifyWorkspacePathContainment(sessionWorkspace.root, rawBaseFile, endpoint, sessionWorkspace.cwd)
-      const baseCandidate = resolve(sessionWorkspace.root, safeBaseRel)
+      const safeBaseRel = await this.verifyWorkspacePathContainment(root, external?.path ?? rawBaseFile, endpoint, cwd)
+      const baseCandidate = resolve(root, safeBaseRel)
       const baseDir = dirname(baseCandidate)
       const targetCandidate = resolve(baseDir, path)
-      safeRel = await this.verifyWorkspacePathContainment(sessionWorkspace.root, targetCandidate, endpoint, sessionWorkspace.cwd, completeByteRead)
+      safeRel = await this.verifyWorkspacePathContainment(root, targetCandidate, endpoint, cwd, completeByteRead)
     } else {
       const path = typeof args.path === 'string' ? args.path : '.'
       const pathSegments = process.platform === 'win32' ? path.replaceAll('\\', '/').split('/') : path.split('/')
       if (pathSegments.some(segment => segment === '..')) {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
       }
-      safeRel = await this.verifyWorkspacePathContainment(sessionWorkspace.root, path, endpoint, sessionWorkspace.cwd, completeByteRead)
+      safeRel = await this.verifyWorkspacePathContainment(root, external?.path ?? path, endpoint, cwd, completeByteRead)
     }
 
+    const verifiedPath = external ? resolve(root, safeRel) : safeRel
     let finalArgs: Record<string, unknown> = isRecord(rootPayload.args)
-      ? { ...rootPayload.args, path: safeRel }
-      : { ...rootPayload, path: safeRel }
+      ? { ...rootPayload.args, path: verifiedPath }
+      : { ...rootPayload, path: verifiedPath }
 
     if (isRecord(finalArgs.options)) {
       const { baseFile: _baseFile, ...restOptions } = finalArgs.options
@@ -1246,6 +1270,21 @@ export class HarnessRemoteBridge {
       }
     }
     return isRecord(rootPayload.args) ? { ...rootPayload, args: finalArgs } : finalArgs
+  }
+
+  private async sessionHasFullAccess(sessionId: string, signal: AbortSignal): Promise<boolean> {
+    try {
+      if (!this.fullAccessPresetEnabled?.()) return false
+      const snapshot = await this.gateway.dispatch('session/projections', { args: { request: { sessionId } } }, signal)
+      if (!snapshot.ok || !isRecord(snapshot.value)) return false
+      const { kind, asOfSeq, values } = snapshot.value
+      // Older Harness versions omit kind on exact, sequenced snapshots.
+      return (kind === undefined || kind === 'sequenced') && Number.isSafeInteger(asOfSeq)
+        && isRecord(values) && isRecord(values.permissions) && values.permissions.currentValue === 'danger-full-access'
+    } catch {
+      signal.throwIfAborted()
+      return false
+    }
   }
 
   private async resolveWorkspaceRootForSession(
@@ -1310,14 +1349,8 @@ export class HarnessRemoteBridge {
         throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The workspace root is invalid or a symlink.', 'root-invalid')
       }
 
-      // Alpha.3's native tree follows workspace links outside the root. For
-      // Remote listings and watches, dispatch only the verified in-root path.
       if (endpoint === 'workspaceFiles/list' || endpoint === 'workspaceFiles/changes') {
-        const canonicalRel = relative(root, await realpath(candidate))
-        if (isPathOutside(canonicalRel)) {
-          throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
-        }
-        return canonicalRel === '' ? '.' : process.platform === 'win32' ? canonicalRel.replaceAll('\\', '/') : canonicalRel
+        return await resolveCanonicalWorkspaceTreePath(root, candidate)
       }
 
       const rel = relative(root, candidate)
@@ -1382,10 +1415,6 @@ export class HarnessRemoteBridge {
       const reason = (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'not-found' as const : 'io' as const
       throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is unavailable.', reason)
     }
-  }
-
-  private requiresWorkspaceTreeContainment(): boolean {
-    return compareVersions(this.harnessVersion?.trim().replace(/^dsh-/, '') ?? '', '0.2.3-alpha.3') >= 0
   }
 
 }
@@ -1619,8 +1648,10 @@ function isDshV02OrNewer(version: string | undefined): boolean {
 function requiresWorkspaceChangePath(version: string | undefined): boolean {
   const match = /^(?:dsh-)?v?(\d+)\.(\d+)\.(\d+)(?:-|$)/u.exec(version?.trim() ?? '')
   if (match === null) return false
-  return Number(match[1]) === 0
-    && ((Number(match[2]) === 1 && Number(match[3]) >= 7) || Number(match[2]) === 2)
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  return major > 0 || (major === 0 && (minor > 1 || (minor === 1 && patch >= 7)))
 }
 
 export async function dispatchCommandForHost(
@@ -1721,6 +1752,29 @@ function filterRemotePluginInventory(endpoint: string, result: TypertRpcResult):
     return { ...result, value: { ...result.value, entries: filterEntries(result.value.entries) } }
   }
   return result
+}
+
+function typertArgsEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(payload.args) ? payload.args : payload
+}
+
+async function canonicalRelativeInRoot(root: string, target: string): Promise<string> {
+  const canonical = await realpath(target)
+  if (process.platform === 'win32' && parse(root).root.toLowerCase() !== parse(canonical).root.toLowerCase()) {
+    throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
+  }
+  const canonicalRel = relative(root, canonical)
+  if (isPathOutside(canonicalRel)) {
+    throw workspaceFileFailure('WORKSPACE_PATH_DENIED', 'The requested workspace path is outside the workspace.', 'outside-root')
+  }
+  return canonicalRel
+}
+
+async function resolveCanonicalWorkspaceTreePath(root: string, candidate: string): Promise<string> {
+  const canonicalRel = await canonicalRelativeInRoot(root, candidate)
+  const safeRel = canonicalRel === '' ? '.' : (process.platform === 'win32' ? canonicalRel.replaceAll('\\', '/') : canonicalRel)
+  await canonicalRelativeInRoot(root, resolve(root, safeRel))
+  return safeRel
 }
 
 function requestArgs(payload: unknown): Record<string, unknown> {

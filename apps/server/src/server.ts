@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { isIP } from 'node:net'
 import { z } from 'zod'
-import { MAX_DEVICE_NAME_LENGTH, deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson } from '@dsh-remote/protocol'
+import { MAX_DEVICE_NAME_LENGTH, deviceRegistrationRequestSchema, deviceRefreshRequestSchema, parseWireJson, registerOwnedRoleRequestSchema } from '@dsh-remote/protocol'
 import { ApiError, Store, equal, hash, secret } from './store.js'
 import { Gateway } from './gateway.js'
 import { AttentionWebhookDispatcher, type AttentionWebhookOptions } from './attention-webhook.js'
@@ -33,6 +33,7 @@ export interface Config {
   publicUrl: string
   trustedProxyIps?: readonly string[]
   helloTimeoutMs?: number
+  webrtcFallbackTimeoutMs?: number
   heartbeatIntervalMs?: number
   heartbeatDisconnectMs?: number
   forceTerminateGraceMs?: number
@@ -226,6 +227,7 @@ export function createRemoteServer(config: Config) {
   })
   const gateway = new Gateway(server, store, url.origin, {
     ...timing,
+    webrtcFallbackTimeoutMs: config.webrtcFallbackTimeoutMs,
     maxFramesPerSec: normalizeMaxFramesPerSec(config.maxFramesPerSec),
     logLevel: config.logLevel,
     logger: logger.child('gateway'),
@@ -307,11 +309,16 @@ export function createRemoteServer(config: Config) {
       json(res, 200, { status: 'revoked' }); return
     }
     if (method === 'POST' && (path === '/api/v1/devices/register' || path === '/api/v1/devices/register-owned-role')) {
-      const source = path.endsWith('register-owned-role') ? deviceAuth(req) : undefined
+      const isOwnedRole = path === '/api/v1/devices/register-owned-role'
+      if (isOwnedRole) deviceAuth(req)
+      else accountAuth(req)
+      const { device } = (isOwnedRole ? registerOwnedRoleRequestSchema : deviceRegistrationRequestSchema).parse(await body(req))
+      const source = isOwnedRole ? deviceAuth(req) : undefined
       if (!source) accountAuth(req)
-      const { device } = deviceRegistrationRequestSchema.parse(await body(req))
-      if (source && (source.descriptor.deviceId === device.deviceId || source.descriptor.role === device.role)) throw new ApiError('INVALID_MESSAGE', 409)
-      json(res, 200, store.register(device)); return
+      if (source && (source.descriptor.deviceId === device.deviceId || source.descriptor.role === device.role || source.descriptor.identityKey === device.identityKey)) {
+        throw new ApiError('INVALID_MESSAGE', 409)
+      }
+      json(res, 200, store.register(device, { allowExisting: !source })); return
     }
     if (method === 'POST' && path === '/api/v1/auth/refresh') {
       const data = deviceRefreshRequestSchema.parse(await body(req))

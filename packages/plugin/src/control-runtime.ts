@@ -1,6 +1,4 @@
 import { hostname } from 'node:os'
-import { existsSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
 import type { ControlResult } from './control-result.js'
 import { resolveConfig, type Config, type ConfigInput, type ResolvedConfig } from './config.js'
 import {
@@ -26,10 +24,10 @@ import { registerControlRoute, type HostWebServerLike } from './control-route.js
 import { ControlStatusStream } from './control-stream.js'
 import type { PluginUpdateSnapshot } from './update-check.js'
 import type { PluginSelfUpdateResult } from './plugin-self-update.js'
-import { codexBinaryCandidates } from './codex/domain.js'
+import { codexBinaryCandidatesAsync } from './codex/domain.js'
 import { cursorBinaryCandidates } from './acp/gateway.js'
 import { isValidAcpBackendId } from './acp/method-policy.js'
-import { defaultCheckExecutable, installOrConfigureBackend, isBuiltinAcpBackend, lookupSystemPath } from './acp/backend-installer.js'
+import { defaultCheckExecutableAsync, installOrConfigureBackend, isBuiltinAcpBackend, lookupSystemPathAsync } from './acp/backend-installer.js'
 import type { AcpAuthDiagnostic } from '@dsh-remote/protocol'
 import type { HostLogSnapshot, HostLogStore, PluginLogFilter } from './host-log-store.js'
 
@@ -206,7 +204,7 @@ export class PluginControlRuntime {
         if (this.host === undefined) throw new ClientModeError('METHOD_NOT_ALLOWED', 'This plugin is not running as a Host.')
         await this.persistHostControlEnabled(true, { onlyIfChanged: true })
         this.host.reconnectHost()
-        return withUpdate(ok(this.hostOnlyStatus()), this.updates?.snapshot())
+        return this.statusResult(ok(this.hostOnlyStatus()))
       }
       if (endpoint === 'plugin.update') return ok(await this.updatePlugin(payload))
       if (endpoint === 'status') {
@@ -221,14 +219,14 @@ export class PluginControlRuntime {
             startupError,
             hostAuthorizationAvailable: false,
           }
-          return withUpdate(ok(failureStatus), this.updates?.snapshot())
+          return this.statusResult(ok(failureStatus))
         }
         // Both mode paths merge the update snapshot here, so the SSE stream,
         // polling, and the unary call always observe the same payload shape.
         const base = this.client !== undefined
           ? await this.client.handleControl(endpoint, payload, signal)
           : ok(this.hostOnlyStatus())
-        return withUpdate(base, this.updates?.snapshot())
+        return this.statusResult(base)
       }
       if (endpoint === 'host.registration-code.submit') {
         if (this.client !== undefined) {
@@ -249,7 +247,7 @@ export class PluginControlRuntime {
 
       if (endpoint === 'devices') return ok([])
       if (endpoint === 'mode.set' && record(payload).mode === 'local') {
-        return withUpdate(ok(this.hostOnlyStatus()), this.updates?.snapshot())
+        return this.statusResult(ok(this.hostOnlyStatus()))
       }
       if (this.startupFailure instanceof Error) {
         throw this.startupFailure
@@ -822,13 +820,19 @@ export class PluginControlRuntime {
     const role = config.role === 'client' ? 'client' : 'host'
     const association = associations[role]
     const acpDiagnostics = this.host?.acpDiagnostics?.()
+    const acpAvailabilityEntries = await Promise.all(
+      (config.acp?.backends ?? []).map(async item => [
+        item.id,
+        await backendCommandAvailableAsync(item.id, item.command ?? ''),
+      ] as const),
+    )
     return {
       config,
       deviceName: hostname(),
       writable: this.settings !== undefined,
       applies: 'restart',
       associations,
-      acpAvailability: Object.fromEntries((config.acp?.backends ?? []).map(item => [item.id, backendCommandAvailable(item.id, item.command ?? '')])),
+      acpAvailability: Object.fromEntries(acpAvailabilityEntries),
       ...(acpDiagnostics === undefined || Object.keys(acpDiagnostics).length === 0 ? {} : { acpDiagnostics }),
       ...(association === undefined ? {} : { association }),
       ...(this.startupFailure === undefined ? {} : {
@@ -891,6 +895,15 @@ export class PluginControlRuntime {
     return { status: outcome.status }
   }
 
+  private statusResult(result: ControlResult<unknown>): ControlResult<unknown> {
+    const merged = withUpdate(result, this.updates?.snapshot())
+    if (!merged.ok || !isRecord(merged.value)) return merged
+    return ok({
+      ...merged.value,
+      remoteToolsEnabled: this.currentEditableConfig().remoteTools?.enabled !== false,
+    })
+  }
+
   private hostOnlyStatus(): Record<string, unknown> {
     return {
       mode: 'local',
@@ -902,33 +915,21 @@ export class PluginControlRuntime {
   }
 }
 
-function backendCommandAvailable(backend: string, command: string): boolean {
+async function backendCommandAvailableAsync(backend: string, command: string): Promise<boolean> {
   if (!command || typeof command !== 'string' || command.trim().length === 0) return false
   const trimmed = command.trim()
-  if (defaultCheckExecutable(trimmed)) return true
-  const candidates = backend === 'codex' ? codexBinaryCandidates(trimmed)
+  if (await defaultCheckExecutableAsync(trimmed)) return true
+  const candidates = backend === 'codex' ? await codexBinaryCandidatesAsync(trimmed)
     : backend === 'cursor' || backend === 'antigravity' || backend === 'opencode' || backend === 'kimi' ? cursorBinaryCandidates(trimmed) : [trimmed]
-  return candidates.some(candidate => defaultCheckExecutable(candidate) || (!hasPathSeparator(candidate) && commandAvailable(candidate)))
+  for (const candidate of candidates) {
+    if (await defaultCheckExecutableAsync(candidate)) return true
+    if (!hasPathSeparator(candidate) && await lookupSystemPathAsync(candidate) !== undefined) return true
+  }
+  return false
 }
 
 function hasPathSeparator(command: string): boolean {
   return command.includes('/') || command.includes('\\')
-}
-
-function commandAvailable(command: string): boolean {
-  if (process.platform === 'win32') {
-    return lookupSystemPath(command, 'win32') !== undefined
-  }
-  try {
-    execFileSync('which', [command], {
-      stdio: 'ignore',
-      timeout: 5000,
-      windowsHide: true,
-    })
-    return true
-  } catch {
-    return false
-  }
 }
 
 function isStorageUnavailableFailure(error: unknown): boolean {

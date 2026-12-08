@@ -982,6 +982,16 @@ reasoning、工具关联、`source` 模型信息与 `surfaceOp` 仍以最终 `me
 §19 对 `data.stream` 的必需约束针对完整历史，精简投影只发给按连接显式开启该模式的 Client。
 Android / iOS 共享 Client 和 HarmonyOS 支持按连接发送 `remote.history.configure`。Desktop Client 默认接收完整历史。其他 Client 开启精简前，必须先确认自身不依赖 `data.stream`。
 
+CodeX 虚拟 Harness 把 App Server `thread/tokenUsage/updated` 通知归一为两个会话投影 key 随既有 projection 帧与 `session/list`
+摘要下发，与 DSH Harness / ACP 的同名投影同形：`tokenUsage`
+`{ uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }`（互斥四桶，
+CodeX 口径 `input_tokens` 含缓存读/写，未缓存值由差值得出）与 `contextPressure`
+`{ used, size, ratio }`（`used` 取最近一轮总 token，是展示参考值而非计费输入；载荷
+缺最近一轮数据时发 `contextPressure: null` 显式清除旧值——投影合并为 key 级，省略
+会让客户端保留上一次的占用率；此时仅累计用量更新，避免会话累计值被误当单轮窗口占用）。
+解析失败的畸形帧静默忽略，不产生错误或降级。ACP 后端沿用既有 `contextPressure`
+投影与事件级 usage；两 key 均不改变任何 RPC 方法或线格式。
+
 普通工具正文的默认摘要在 512 字符截断；但已识别的 DS Bot 群聊轮次载荷
 （`{"replies":[...],"passed":N}`）属于会话正文而非工具诊断，改为**有界结构化保留**：
 只保留 `replies` 条目的原语字段、原始顺序、每条正文上限、条目上限与单条投影上限，
@@ -1354,9 +1364,11 @@ Android 用户可显式下载工作区原文件到手机（Android 10+ 使用 Me
 
 固定只读 allowlist：`workspaceFiles/list|stat|read|readBytes|readAll|readRelated|changes`，以及
 `officeKit/generation|render`、`officeToPdf/generation|render`。Host 官方 Session lookup、组合文件系统、分页与大小限制继续生效。
-从 Harness 0.2.3-alpha.3 起，上游目录树可以跟随指向工作区外的链接。Remote Host 的 `list` / `changes` 仍以物理工作区为边界，仅转发解析到工作区内的路径。原生 `workspaceFiles/read*`、`stat`
-与非消息附件的 `officeKit/render` / `officeToPdf/render` 严格限制在 Session 工作区根目录（cwd）物理包含范围内，拒绝未授权的工作区外路径与越界符号链接。包含性一律以
-realpath 后的规范根目录计算，避免符号链接父目录或大小写差异造成误拒；边界本身不变。当 Host 尚未迁移或已迁移包名时，桥接层仅在收到 `gateway/invocation-unavailable` 时在 `officeKit/*` 与 `officeToPdf/*` 之间做只读回退。拒绝结果可在
+Remote Host 对所有原生 Harness 版本的 `workspaceFiles/list` / `workspaceFiles/changes` 统一以物理工作区为边界，仅转发解析到工作区内的规范路径（包括 Harness 0.2.3-alpha.3 起上游目录树可跟随外部链接的场景，以及旧版 Host 忽略非目录目标边界的场景）。原生 `workspaceFiles/read*`（含 `readRelated`）、`stat`
+与非消息附件的 `officeKit/render` / `officeToPdf/render` 可读取会话工作区中的普通文件。POSIX Host 还允许按绝对路径读取 `/tmp` 中的文件（macOS 也接受 `/private/tmp`）。
+原生 DSH 会话选用 `danger-full-access` 且 Host 为该预设配置了完整文件访问权限时，预览和下载也接受其他本地目录的绝对文件路径。
+Host 在读取这些文件及处理每个原文件下载块时重新查询会话权限，迁移缓存不能授权。各入口沿用原有大小限制。
+路径包含性以 `realpath` 后的规范根目录计算。当 Host 尚未迁移或已迁移包名时，桥接层仅在收到 `gateway/invocation-unavailable` 时在 `officeKit/*` 与 `officeToPdf/*` 之间做只读回退。拒绝结果可在
 `rpc.error.details.reason` 中携带稳定的安全分类（`scope-missing`、`authority-unavailable`、`root-invalid`、
 `outside-root`、`symlink`、`not-regular-file`、`not-found`、`too-large`、`io`），不得包含路径、文件名、
 文件正文或原始文件系统错误。
@@ -1365,7 +1377,7 @@ Host 仅接受同一加密连接上通过官方 `session/follow` 或 `session/pa
 再通过 Host 附件服务定位原件并复用只读文件预览。浏览器提交的本机路径和消息正文中的路径均不能授予附件访问权限。
 附件引用索引随连接回收。该预览沿用现有 Typert 请求与文件大小限制。
 
-对 `codex:<threadId>` scope，Host 使用 CodeX thread 当前 `cwd` 作为独立根目录，并额外拒绝根目录之外的路径；
+对 `codex:<threadId>` scope，Host 使用 CodeX thread 当前 `cwd` 作为独立根目录，并与 ACP 会话一样允许显式读取 POSIX /tmp 内的文件；
 该映射不改变 Harness Session 的既有工作区权限。CodeX 终端同样按 thread 建立独立 context。
 
 `terminal.enabled` 默认 true。Host 本地开关切换即保存并更新拦截，在后续加密 capability 探测中宣告 `harness.terminal.v1`。
@@ -2255,7 +2267,7 @@ continue to ignore `workspaceTypes`; newer clients require these optional capabi
   must not be assigned a fabricated historical model.
 
 ACP model selection also accepts `backend:"cursor"|"claude"|"pi"|"opencode"|"hermes"|"kimi"` through the same
-`dsh/sessionModels` / `dsh/selectModel` envelope, alongside `dsh/sessionModes` / `dsh/setMode` (using upstream
+`dsh/sessionModels` / `dsh/selectModel` envelope, alongside `dsh/sessionModes` / `session/set_mode` (using upstream
 `session/set_mode` or `mode` `configOptions`). Pi uses its wrapper's reported
 model/thinking options. Cursor, Claude, OpenCode, Hermes and Kimi use the session's `configOptions` (including
 grouped model choices), or legacy `models.availableModels`; no static catalog
