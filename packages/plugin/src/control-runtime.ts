@@ -17,8 +17,7 @@ import {
 } from './identity-store.js'
 import { safeStartupError } from './safe-error.js'
 import { ClientServerApi, HostServerApi } from './server-api.js'
-import { readAccountVerification } from './client-runtime-contract.js'
-import { AccountTwoFactorRequired } from './account-two-factor-required.js'
+import type { IamSessionTokens } from './server-api.js'
 import { ServerCredentialStore, ServerCredentialsInvalidError } from './server-credentials.js'
 import { registerControlRoute, type HostWebServerLike } from './control-route.js'
 import { ControlStatusStream } from './control-stream.js'
@@ -61,7 +60,7 @@ export interface PluginLogView extends HostLogSnapshot {
 }
 
 export interface PluginAssociation {
-  method: 'account' | 'host_registration_code' | 'owned_device' | 'device_pairing'
+  method: 'iam_session' | 'account' | 'host_registration_code' | 'owned_device' | 'device_pairing'
   account?: string
 }
 
@@ -243,6 +242,30 @@ export class PluginControlRuntime {
         await this.persistHostControlEnabled(true, { onlyIfChanged: true })
         return ok(authorization)
       }
+      // The embedding application owns SDKWork IAM login. Its browser runtime
+      // reads the global TokenManager and forwards the dual token here; the
+      // Host uses it once to register a device and then keeps only the device
+      // token pair. Nothing in this handler persists the IAM tokens.
+      if (endpoint === 'account.tokens.set') {
+        const value = record(payload)
+        if (Object.keys(value).some(key => key !== 'authToken' && key !== 'accessToken' && key !== 'clear')) {
+          throw new ClientModeError('INVALID_MESSAGE', 'Invalid SDKWork IAM session payload.')
+        }
+        let tokens: IamSessionTokens | undefined
+        if (value.clear === true) {
+          tokens = undefined
+        } else {
+          if (typeof value.authToken !== 'string' || typeof value.accessToken !== 'string'
+            || value.authToken.trim().length === 0 || value.accessToken.trim().length === 0
+            || value.authToken.length > 8192 || value.accessToken.length > 8192) {
+            throw new ClientModeError('INVALID_MESSAGE', 'Both SDKWork IAM tokens are required.')
+          }
+          tokens = { authToken: value.authToken.trim(), accessToken: value.accessToken.trim() }
+        }
+        await this.host?.adoptSdkworkTokens?.(tokens)
+        await this.client?.adoptSdkworkTokens?.(tokens)
+        return ok({ authenticated: tokens !== undefined })
+      }
       if (this.client !== undefined) return this.client.handleControl(endpoint, payload, signal)
 
       if (endpoint === 'devices') return ok([])
@@ -293,13 +316,19 @@ export class PluginControlRuntime {
     if (value.role === 'host' && typeof value.registrationCode === 'string' && value.registrationCode.trim() !== '') {
       authorization = await api.authorizeHostWithCode(identity, value.registrationCode)
     } else {
-      if (typeof value.email !== 'string' || typeof value.password !== 'string') {
-        throw new ClientModeError('INVALID_MESSAGE', 'Email and password are required for account authorization.')
+      const session = record(value.session ?? {})
+      if (typeof session.authToken !== 'string' || typeof session.accessToken !== 'string'
+        || session.authToken.trim().length === 0 || session.accessToken.trim().length === 0) {
+        throw new ClientModeError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.')
       }
-      authorization = await api.authorizeWithAccount(identity, value.email, value.password, async authorizationReset => {
-        identity = await identities.reset(hostname(), { authorizationReset })
-        return identity
-      }, readAccountVerification(value.verification))
+      authorization = await api.authorizeWithSdkworkTokens(
+        identity,
+        { authToken: session.authToken.trim(), accessToken: session.accessToken.trim() },
+        async authorizationReset => {
+          identity = await identities.reset(hostname(), { authorizationReset })
+          return identity
+        },
+      )
     }
     if (value.role === 'client') {
       await this.client?.syncIdentityIfStarted?.({ reload: true })
@@ -1003,7 +1032,6 @@ function fail(error: unknown): ControlResult<unknown> {
       details: {
         ...(remoteCode === undefined ? {} : { remoteCode }),
         retryable,
-        ...(source instanceof AccountTwoFactorRequired ? { challenge: source.challenge, serverUrl: source.serverUrl } : {}),
       },
     },
   }

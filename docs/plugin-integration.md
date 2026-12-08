@@ -1,6 +1,6 @@
 # Host 插件接入指南
 
-状态：最新 Server 账号授权契约；Plugin 已实现账号密码、主机匹配码、device token 隔离与账号派生 membership。
+状态：最新 Server 授权契约。Plugin 不再实现账号登录，用户身份由嵌入应用的 sdkwork-iam 全局 TokenManager 提供；本文保留设备注册、token 轮换与连接契约。
 
 本文面向 DeepSeek Harness Host 插件开发者，描述插件如何登录账号、注册本机、保存凭证并连接 Remote Server。
 
@@ -8,17 +8,17 @@
 
 Host 接入分为两层认证：
 
-- **账号认证**：用户登录 Server，授权当前账号新增或恢复 Host。
+- **账号认证**：嵌入应用通过 sdkwork-iam 登录，插件读取其全局 TokenManager 的 `authToken` + `accessToken`（双 token），只用于设备注册。
 - **设备认证**：Host 注册完成后获得独立的设备 access/refresh token，用于后台常驻连接。
 
 账号 token 只用于注册 Host 和账号接口，不用于 WebSocket；设备 token 不可调用账号接口。Server 不保存设备私钥，也不执行 Harness 任务。
 
-插件必须同时提供两种接入方式：
+插件只保留设备侧接入方式：
 
-1. **账号密码接入**：插件登录账号后直接注册 Host；
+1. **sdkwork-iam 双 token 接入**：嵌入应用登录后，插件 client 半从 `ctx.sdkworkTokenManager` 读取双 token，经 loopback 控制路由交给 Host，Host 调用 `POST /api/v1/devices/register`。
 2. **主机匹配码接入**：用户在已登录网页生成一次性匹配码，再把它输入插件。
 
-两种方式最终得到相同的设备 token，后续刷新和 WebSocket 行为完全一致。主机匹配码只负责把一个 Host 接入账号；普通账号设备按 membership 派生连接授权；配对受限设备只取得显式绑定关系，见文末配对契约。
+两种方式最终得到相同的设备 token，后续刷新和 WebSocket 行为完全一致。双 token 只用于注册，不落盘、不写日志；注册完成后 Host 只保存设备 token pair。主机匹配码只负责把一个 Host 接入账号；普通账号设备按 membership 派生连接授权；配对受限设备只取得显式绑定关系，见文末配对契约。
 
 ## 2. Server 地址
 
@@ -47,7 +47,11 @@ Host 按主站地址和设备身份在本地持久化线路，无固定有效期
 
 ## 3. 账号登录
 
-### 3.1 邮箱密码
+### 3.1 账号登录已移出插件
+
+插件不渲染登录表单，也不调用 `/api/v1/auth/login`、`/api/v1/auth/2fa/verify`、OAuth 或扫码接口。账号登录、注册、二次验证与 OAuth 由嵌入应用通过 sdkwork-iam 完成；插件只消费全局 TokenManager。旧版账号密码/扫码章节保留在历史文档中，不再属于插件契约。
+
+### 3.2 历史邮箱密码接口（仅供旧 Server 参考）
 
 ```http
 POST /api/v1/auth/login
@@ -80,7 +84,7 @@ Authorization: Bearer <accountToken>
 
 未注册用户需先在网页或插件 UI 中使用邀请码调用 `POST /api/v1/auth/register`。
 
-### 3.2 OAuth 与扫码登录
+### 3.3 OAuth 与扫码登录（历史）
 
 客户端先匿名获取当前 Server 可用的 OAuth 列表：
 
@@ -153,13 +157,14 @@ Web token 不进入二维码、手机回调 URL 或日志，并且只能由发�
 
 ## 5. 注册 Host
 
-### 5.1 方式一：账号密码直接接入
+### 5.1 方式一：sdkwork-iam 双 token 接入
 
-插件先按 §3.1 使用账号密码取得 `accountToken`，再注册 Host：
+插件从嵌入应用的全局 TokenManager 取得 `authToken` + `accessToken`，再注册 Host：
 
 ```http
 POST /api/v1/devices/register
-Authorization: Bearer <accountToken>
+Authorization: Bearer <authToken>
+Access-Token: <accessToken>
 Content-Type: application/json
 
 {
@@ -188,13 +193,13 @@ Content-Type: application/json
 
 重要行为：
 
-- 缺少账号登录：`401 ACCOUNT_AUTH_REQUIRED`；
+- 缺少或无效的 sdkwork-iam 会话：`401 AUTH_INVALID` / `ACCOUNT_AUTH_REQUIRED`；
 - 已有 Host 属于其他账号：`403 DEVICE_OWNERSHIP_REQUIRED`；
 - 已有 deviceId 没有账号 owner：`403 DEVICE_OWNERSHIP_REQUIRED`，不允许继续使用，必须创建新的 device identity；
 - 相同账号、deviceId 和 identityKey 可以重新注册；
 - 相同 deviceId 不允许更换 role 或 identityKey。
 
-注册成功后，`accountToken` 不应继续作为后台连接凭证。插件应安全保存设备 token pair。
+注册成功后，`authToken` / `accessToken` 不应继续作为后台连接凭证，也不得落盘；插件只保存设备 token pair。
 
 ### 5.2 方式二：主机匹配码接入
 
@@ -289,7 +294,7 @@ deviceId，避免用户把当前 Harness 连接回自身。
 ```json
 {
   "serverUrl": "https://dsh.r2049.cn",
-  "authorizationMethod": "account",
+  "authorizationMethod": "iam_session",
   "account": "user@example.com",
   "deviceId": "0198...",
   "deviceAccessToken": "...",

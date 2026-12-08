@@ -56,7 +56,7 @@ import {
 } from './session-history-cache.js'
 import { safeErrorCode } from './safe-error.js'
 import { RemoteSessionTools, type SessionToolOperation } from './remote-session-tools.js'
-import { ClientServerApi } from './server-api.js'
+import { ClientServerApi, type IamSessionTokens } from './server-api.js'
 import type { TypertGatewayLike } from './typert-gateway-contract.js'
 import { TypertGatewaySwitch } from './typert-gateway-switch.js'
 import type { WeriftFactoryOptions } from './werift-rtc.js'
@@ -289,6 +289,26 @@ export class ClientModeRuntime {
 
   setHostControlEnabled(enabled: boolean): void {
     this.config.hostControl = { enabled }
+  }
+
+  /**
+   * Adopt the embedding application's SDKWork IAM session for this Client role.
+   *
+   * Memory only: the pair is used for one device registration. The long-lived
+   * tunnel keeps using the resulting device token, so a later IAM logout cannot
+   * strand an already-authorized Client.
+   */
+  async adoptSdkworkTokens(tokens: IamSessionTokens | undefined): Promise<void> {
+    this.server.setIamSession?.(tokens)
+    if (tokens === undefined || this.closed || !this.started) return
+    if (await this.server.hasStoredAuthorization()) return
+    const client = await this.ensureIdentity()
+    await this.server.authorizeWithIamSession(client, async authorizationReset => {
+      this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset })
+      this.server.bindIdentity(this.identity)
+      return this.identity
+    })
+    if (this.host !== undefined && this.config.hostControl?.enabled !== false) await this.authorizeHostByDefault()
   }
 
   authorizeHostByDefault(): Promise<void> {

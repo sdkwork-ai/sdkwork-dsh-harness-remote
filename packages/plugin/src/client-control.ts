@@ -17,7 +17,7 @@ import { ClientModeError, fail, isRecord, ok, record } from './client-runtime-co
 import type { CodexVirtualWorkspaceView } from './codex/virtual-harness.js'
 import { LoopbackPreview } from './loopback-preview.js'
 import { isAllowedPluginRoute } from './plugin-route-bridge.js'
-import type { AccountVerification, ClientServerApi } from './server-api.js'
+import type { ClientServerApi } from './server-api.js'
 
 /** Collaborates with one ClientModeRuntime; never creates a second session or connection state. */
 export interface ClientControlContext {

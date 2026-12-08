@@ -458,20 +458,13 @@ describe('PluginControlRuntime settings setup', () => {
     expect(reconnectHost).toHaveBeenCalledOnce()
   })
 
-  it('authorizes a Host before saving its Server and role without persisting the password', async () => {
+  it('authorizes a Host with the SDKWork IAM session before saving its Server and role', async () => {
     const directory = await temporaryDirectory()
     const settings = settingsBinding({ serverUrl: 'https://old.example.com', role: 'client' })
     const calls: Array<{ url: string; init?: RequestInit }> = []
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       calls.push({ url, init })
-      if (url.endsWith('/auth/login')) return json({
-        token: 'web-account-token-value',
-        expiresAt: Date.now() + 600_000,
-        account: 'host@example.com',
-        profile: {},
-        isAdmin: false,
-      })
       if (url.endsWith('/devices/register')) return json(tokens())
       if (url.endsWith('/devices/register-owned-role')) return json(tokens({
         accessToken: 'client-access-token-value',
@@ -486,8 +479,7 @@ describe('PluginControlRuntime settings setup', () => {
     const result = await handler('settings.configure', {
       role: 'host',
       serverUrl: 'https://dsh.r2049.cn/',
-      email: 'host@example.com',
-      password: 'correct horse battery staple',
+      session: { authToken: 'iam-auth-token', accessToken: 'iam-access-token' },
     }, signal())
 
     expect(result).toMatchObject({
@@ -495,39 +487,42 @@ describe('PluginControlRuntime settings setup', () => {
       value: {
         status: 'authorized',
         role: 'host',
-        account: 'host@example.com',
-        settings: { association: { method: 'account', account: 'host@example.com' } },
+        settings: { association: { method: 'iam_session' } },
       },
     })
     expect(settings.get()).toMatchObject({ role: 'host', serverUrl: 'https://dsh.r2049.cn' })
     expect(settings.get()).not.toHaveProperty('deviceName')
-    expect(JSON.parse(String(calls[1]?.init?.body))).toMatchObject({ device: { name: hostname(), role: 'host' } })
-    expect(JSON.stringify(settings.get())).not.toContain('correct horse battery staple')
+    expect(JSON.parse(String(calls[0]?.init?.body))).toMatchObject({ device: { name: hostname(), role: 'host' } })
+    expect(calls[0]?.init?.headers).toMatchObject({
+      Authorization: 'Bearer iam-auth-token',
+      'Access-Token': 'iam-access-token',
+    })
+    expect(JSON.stringify(settings.get())).not.toContain('iam-auth-token')
 
     await expect(handler('settings.role.set', { role: 'client' }, signal())).resolves.toMatchObject({
       ok: true,
       value: {
         config: { role: 'client' },
-        association: { method: 'owned_device', account: 'host@example.com' },
+        association: { method: 'owned_device' },
         associations: {
-          host: { method: 'account', account: 'host@example.com' },
-          client: { method: 'owned_device', account: 'host@example.com' },
+          host: { method: 'iam_session' },
+          client: { method: 'owned_device' },
         },
       },
     })
-    expect(calls).toHaveLength(3)
-    expect(calls[2]?.url).toBe('https://dsh.r2049.cn/api/v1/devices/register-owned-role')
-    expect(calls[2]?.init?.headers).toMatchObject({ Authorization: 'Bearer access-token-value' })
-    expect(JSON.parse(String(calls[2]?.init?.body))).toMatchObject({ device: { role: 'client' } })
+    expect(calls).toHaveLength(2)
+    expect(calls[1]?.url).toBe('https://dsh.r2049.cn/api/v1/devices/register-owned-role')
+    expect(calls[1]?.init?.headers).toMatchObject({ Authorization: 'Bearer access-token-value' })
+    expect(JSON.parse(String(calls[1]?.init?.body))).toMatchObject({ device: { role: 'client' } })
     const hostDirectory = serverStorageDirectory(directory, 'https://dsh.r2049.cn', 'host')
     const clientDirectory = serverStorageDirectory(directory, 'https://dsh.r2049.cn', 'client')
-    await expect(readFile(join(hostDirectory, 'server-credentials.json'), 'utf8')).resolves.toContain('host@example.com')
+    await expect(readFile(join(hostDirectory, 'server-credentials.json'), 'utf8')).resolves.toContain('iam_session')
     await expect(readFile(join(clientDirectory, 'server-credentials.json'), 'utf8')).resolves.toContain('owned_device')
     await expect(handler('settings.role.set', { role: 'host' }, signal())).resolves.toMatchObject({
       ok: true,
-      value: { association: { account: 'host@example.com' } },
+      value: { association: { method: 'iam_session' } },
     })
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(2)
     await expect(handler('settings.logout', {}, signal())).resolves.toMatchObject({
       ok: true,
       value: { config: { role: 'host' }, associations: {} },
@@ -536,20 +531,13 @@ describe('PluginControlRuntime settings setup', () => {
     await expect(readFile(join(clientDirectory, 'server-credentials.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it('authorizes a Client with its site account and persists only device credentials', async () => {
+  it('authorizes a Client with its IAM session and persists only device credentials', async () => {
     const directory = await temporaryDirectory()
     const settings = settingsBinding({})
     const calls: Array<{ url: string; init?: RequestInit }> = []
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       calls.push({ url, init })
-      if (url.endsWith('/auth/login')) return json({
-        token: 'web-account-token-value',
-        expiresAt: Date.now() + 600_000,
-        account: 'client@example.com',
-        profile: {},
-        isAdmin: false,
-      })
       if (url.endsWith('/devices/register')) return json(tokens())
       throw new Error(`unexpected request: ${url}`)
     }))
@@ -560,24 +548,22 @@ describe('PluginControlRuntime settings setup', () => {
     const configured = await handler('settings.configure', {
       role: 'client',
       serverUrl: 'https://dsh.r2049.cn',
-      email: 'client@example.com',
-      password: 'correct horse battery staple',
+      session: { authToken: 'iam-auth-token', accessToken: 'iam-access-token' },
     }, signal())
     expect(configured).toMatchObject({
       ok: true,
       value: {
         status: 'authorized',
         role: 'client',
-        account: 'client@example.com',
-        settings: { association: { method: 'account', account: 'client@example.com' } },
+        settings: { association: { method: 'iam_session' } },
       },
     })
-    expect(JSON.parse(String(calls[1]?.init?.body))).toMatchObject({ device: { name: hostname(), role: 'client' } })
+    expect(JSON.parse(String(calls[0]?.init?.body))).toMatchObject({ device: { name: hostname(), role: 'client' } })
     const clientDirectory = serverStorageDirectory(directory, 'https://dsh.r2049.cn', 'client')
     const stored = await readFile(join(clientDirectory, 'server-credentials.json'), 'utf8')
-    expect(stored).toContain('client@example.com')
-    expect(stored).not.toContain('correct horse battery staple')
-    expect(stored).not.toContain('web-account-token-value')
+    expect(stored).toContain('iam_session')
+    expect(stored).not.toContain('iam-auth-token')
+    expect(stored).not.toContain('iam-access-token')
   })
 
   it('authorizes a Host with a website-generated one-time registration code', async () => {
@@ -1055,13 +1041,6 @@ describe('PluginControlRuntime local log endpoints', () => {
           const role = scenario.kind === 'configure-host' ? 'host' : 'client'
           vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
             const url = String(input)
-            if (url.endsWith('/auth/login')) return json({
-              token: 'web-account-token-value',
-              expiresAt: Date.now() + 600_000,
-              account: `${role}@example.com`,
-              profile: {},
-              isAdmin: false,
-            })
             if (url.endsWith('/devices/register')) return json(tokens())
             throw new Error(`unexpected request: ${url}`)
           }))
@@ -1073,8 +1052,7 @@ describe('PluginControlRuntime local log endpoints', () => {
           const res = await handler('settings.configure', {
             role,
             serverUrl: 'https://dsh.r2049.cn',
-            email: `${role}@example.com`,
-            password: 'correct horse battery staple',
+            session: { authToken: 'iam-auth-token', accessToken: 'iam-access-token' },
           }, signal())
           expect(res).toMatchObject({ ok: true })
           if (role === 'host') {
@@ -1239,15 +1217,6 @@ describe('PluginControlRuntime local log endpoints', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const auth = (init?.headers as Record<string, string> | undefined)?.Authorization
-      if (url.endsWith('/api/v1/auth/login')) {
-        return json({
-          token: 'fresh-web-token-value',
-          expiresAt: Date.now() + 600_000,
-          account: 'fresh@example.com',
-          profile: {},
-          isAdmin: false,
-        })
-      }
       if (url.endsWith('/api/v1/devices/register')) {
         if (!auth) {
           return new Response(JSON.stringify({ error: { code: 'ACCOUNT_AUTH_REQUIRED', message: 'Sign in required', retryable: false } }), {
@@ -1310,8 +1279,7 @@ describe('PluginControlRuntime local log endpoints', () => {
       await expect(handler('settings.configure', {
         role: 'client',
         serverUrl,
-        email: 'fresh@example.com',
-        password: 'correct horse battery staple',
+        session: { authToken: 'iam-auth-token', accessToken: 'iam-access-token' },
       }, signal())).resolves.toMatchObject({ ok: true, value: { status: 'authorized' } })
       expect(registeredHostWithToken).toBe('Bearer fresh-client-access-token')
 

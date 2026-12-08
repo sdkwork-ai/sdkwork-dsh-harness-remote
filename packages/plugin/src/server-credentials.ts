@@ -8,7 +8,7 @@ const credentialSchema = z.object({
   schemaVersion: z.literal(1),
   serverUrl: z.string().url(),
   deviceId: z.string().min(1),
-  authorizationMethod: z.enum(['account', 'host_registration_code', 'owned_device', 'device_pairing']),
+  authorizationMethod: z.enum(['iam_session', 'account', 'host_registration_code', 'owned_device', 'device_pairing']),
   accountKind: z.enum(['standard', 'device_only']).optional(),
   pairingRestricted: z.boolean().optional(),
   inboundOnly: z.boolean().optional(),

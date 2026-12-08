@@ -5,8 +5,7 @@ import type { RtcConnectionDiagnostics, RtcIceServer } from '@dsh-remote/webrtc'
 import { AdaptiveTransport, stunOnlyIceServers } from '@dsh-remote/webrtc'
 import type { ResolvedConfig } from './config.js'
 import type { TrustedPeer } from './identity-store.js'
-import type { AccountVerification, AuthorizedPeerDevice, OwnedRoleSource, ServerHostDevice } from './server-api.js'
-import { AccountTwoFactorRequired } from './account-two-factor-required.js'
+import type { AuthorizedPeerDevice, IamSessionTokens, OwnedRoleSource, ServerHostDevice } from './server-api.js'
 import { SafeCodedError } from './safe-error.js'
 
 export interface ConnectedRemote {
@@ -171,6 +170,8 @@ export interface HostAuthorizationControl {
   localHarnessVersion?(): string | undefined
   authorizeHostAsOwned(accessToken: string, account?: string, source?: OwnedRoleSource): Promise<unknown>
   authorizeHostWithCode(code: string): Promise<unknown>
+  /** Adopt the embedding application's SDKWork IAM dual tokens (memory only). */
+  adoptSdkworkTokens?(tokens: IamSessionTokens | undefined): Promise<void>
   codexStatus?(): { available: boolean }
   codexCall?(input: unknown, signal?: AbortSignal): Promise<unknown>
   codexRespond?(input: unknown, signal?: AbortSignal): Promise<{ resolved: true }>
@@ -232,16 +233,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-export function readAccountVerification(value: unknown): AccountVerification | undefined {
-  if (value === undefined) return undefined
-  if (!isRecord(value) || typeof value.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.challenge)
-    || typeof value.code !== 'string' || value.code.trim().length === 0 || value.code.trim().length > 64
-    || typeof value.serverUrl !== 'string') {
-    throw new ClientModeError('INVALID_MESSAGE', 'Invalid two-factor verification input.')
-  }
-  return { challenge: value.challenge, code: value.code.trim(), serverUrl: value.serverUrl }
-}
-
 export function ok(value: unknown): ControlResult<unknown> { return { ok: true, value } }
 
 export function fail(error: unknown): ControlResult<unknown> {
@@ -261,7 +252,6 @@ export function fail(error: unknown): ControlResult<unknown> {
         ...(remoteCode === undefined ? {} : { remoteCode }),
         retryable,
         ...(source instanceof UploadSizeError ? { uploadLimitBytes: source.limitBytes, relay: source.relay } : {}),
-        ...(source instanceof AccountTwoFactorRequired ? { challenge: source.challenge, serverUrl: source.serverUrl } : {}),
       },
     },
   }

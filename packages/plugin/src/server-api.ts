@@ -1,4 +1,3 @@
-import { AccountTwoFactorRequired } from './account-two-factor-required.js'
 import type { PairingAuthorization, PairingCredentials } from './pairing-contract.js'
 import { platform } from 'node:os'
 import { fromBase64Url, toBase64Url } from '@dsh-remote/crypto'
@@ -18,20 +17,6 @@ interface ErrorEnvelope {
   error: { code: string; message: string; retryable: boolean }
 }
 
-interface WebLoginResponse {
-  token: string
-  expiresAt: number
-  account: string
-  profile: unknown
-  isAdmin: boolean
-}
-
-export interface OAuthQrSession {
-  qrId: string
-  scanUrl: string
-  expiresIn: number
-}
-
 /** Server-owned opaque provider ID; new integrations need no plugin release. */
 export type OAuthProvider = string
 
@@ -43,15 +28,29 @@ export interface OAuthProviderInfo {
   devicePairing?: true
 }
 
-export type OAuthQrPollResult =
-  | { status: 'pending' | 'expired' }
-  | { status: 'complete'; authorization: DeviceAuthorization }
-
 export interface DeviceAuthorization {
-  method: 'account' | 'host_registration_code' | 'owned_device' | 'device_pairing'
+  /** `account` is legacy (pre-IAM) and only ever read back from disk. */
+  method: 'iam_session' | 'account' | 'host_registration_code' | 'owned_device' | 'device_pairing'
   account?: string
   expiresAt?: number
   isAdmin?: boolean
+}
+
+/**
+ * The embedding application's SDKWork IAM session.
+ *
+ * Both tokens are REQUIRED for every call: `authToken` is sent as
+ * `Authorization: Bearer ...` and `accessToken` as `Access-Token`. This mirrors
+ * `sdkwork-iam`'s dual-token contract; a half pair is never a partial session.
+ *
+ * The plugin never persists these values: it only forwards them to the
+ * Server's device-registration endpoint, which resolves the owner through
+ * sdkwork-iam and returns a device token pair. The device pair is what the
+ * long-lived Control WebSocket uses.
+ */
+export interface IamSessionTokens {
+  authToken: string
+  accessToken: string
 }
 
 export type FetchImplementation = typeof fetch
@@ -91,6 +90,7 @@ export class HostServerApi {
   private hostOnly = false
   private identity?: HostIdentity
   private storedPolicyAuthorization?: DeviceAuthorization
+  private iamSession?: IamSessionTokens
   private credentials?: ServerCredentials
   private credentialsPromise?: Promise<ServerCredentials>
   private credentialsEpoch = 0
@@ -112,6 +112,23 @@ export class HostServerApi {
       this.resetCachedCredentials()
     }
     this.identity = identity
+  }
+
+  /**
+   * Replace the in-memory SDKWork IAM session used for device registration.
+   *
+   * Passing `undefined` forgets the session (the embedding application signed
+   * out). Device credentials already issued stay on disk: signing out of the
+   * user session does not revoke the machine, it only stops new registrations.
+   */
+  setIamSession(tokens: IamSessionTokens | undefined): void {
+    this.iamSession = tokens === undefined
+      ? undefined
+      : { authToken: tokens.authToken.trim(), accessToken: tokens.accessToken.trim() }
+  }
+
+  hasIamSession(): boolean {
+    return this.iamSession !== undefined && this.iamSession.authToken.length > 0 && this.iamSession.accessToken.length > 0
   }
 
   resetCachedCredentials(): void {
@@ -248,58 +265,52 @@ export class HostServerApi {
     }
   }
 
-  async authorizeWithAccount(
+  /**
+   * Register this device using the embedding application's SDKWork IAM session.
+   *
+   * User login, registration, 2FA and OAuth are owned by `sdkwork-iam` in the
+   * host application; the plugin receives the resulting dual-token pair and
+   * forwards it to the Server's `/api/v1/devices/register`. The Server resolves
+   * the owner from that verified session and returns a device token pair. No
+   * password, OAuth code or account JWT ever reaches this class.
+   */
+  async authorizeWithIamSession(
     identity: HostIdentity,
-    email: string,
-    password: string,
     recoverIdentity?: (reset: AuthorizationReset) => Promise<HostIdentity>,
-    verification?: AccountVerification,
   ): Promise<DeviceAuthorization> {
+    if (!this.hasIamSession()) {
+      throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
+    }
     this.bindIdentity(identity)
     const epoch = this.credentialsEpoch
     const generation = await this.store.authorizationGeneration()
-    const account = email.trim()
-    if (verification === undefined && (account.length === 0 || password.length === 0)) {
-      throw new ServerApiError('INVALID_MESSAGE', 'Email and password are required.', false)
-    }
-    if (verification !== undefined && verification.serverUrl !== this.baseUrl) {
-      throw new ServerApiError('TWO_FACTOR_EXPIRED', 'The Server changed. Sign in again.', false)
-    }
-    const response = await this.publicRequest<unknown>(verification === undefined ? '/api/v1/auth/login' : '/api/v1/auth/2fa/verify', {
-      method: 'POST',
-      body: JSON.stringify(verification === undefined
-        ? { email: account, password }
-        : { challenge: verification.challenge, code: verification.code }),
-    })
-    if (verification === undefined && isAccountRecord(response) && response.twoFactorRequired === true) {
-      if (typeof response.challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(response.challenge)) {
-        throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid two-factor challenge.', false)
-      }
-      throw new AccountTwoFactorRequired(response.challenge, this.baseUrl)
-    }
-    const login = validateWebLogin(response)
-    const authorization = {
-      accountToken: login.token,
-      account: login.account,
-      authorizationMethod: 'account' as const,
-    }
     try {
-      await this.register(identity, authorization, epoch, generation)
+      await this.register(identity, epoch, generation)
     } catch (error) {
       // A Server-side device removal revokes the old identity permanently.
-      // Account login is the explicit re-authorization boundary, so callers
-      // may rotate the local identity and retry without requiring a separate
-      // settings logout first.
+      // An explicit IAM sign-in is the re-authorization boundary, so callers
+      // may rotate the local identity and retry.
       if (!(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED' || recoverIdentity === undefined) throw error
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation)
-      await this.register(replacement.identity, authorization, replacement.epoch, replacement.generation)
+      await this.register(replacement.identity, replacement.epoch, replacement.generation)
     }
-    return {
-      method: 'account',
-      account: login.account,
-      expiresAt: login.expiresAt,
-      isAdmin: login.isAdmin,
-    }
+    return { method: 'iam_session' }
+  }
+
+  /**
+   * Adopt a freshly presented IAM session and register this device with it.
+   *
+   * This is the single entry point the client→host hand-off uses: the token
+   * pair replaces any previous in-memory session, then registration runs. The
+   * tokens never touch disk.
+   */
+  async authorizeWithSdkworkTokens(
+    identity: HostIdentity,
+    tokens: IamSessionTokens,
+    recoverIdentity?: (reset: AuthorizationReset) => Promise<HostIdentity>,
+  ): Promise<DeviceAuthorization> {
+    this.setIamSession(tokens)
+    return this.authorizeWithIamSession(identity, recoverIdentity)
   }
 
   async oauthProviders(): Promise<OAuthProviderInfo[]> {
@@ -347,68 +358,6 @@ export class HostServerApi {
       providers.push({ id: 'dsh-go-pairing-v1', displayName: 'DSH-Go', startUrl: '/api/v1/device-pairing', devicePairing: true })
     }
     return providers
-  }
-
-  async startOAuthQrLogin(provider: OAuthProvider = 'zhihu'): Promise<OAuthQrSession> {
-    const entry = (await this.oauthProviders()).find(item => item.id === provider)
-    if (entry?.qrStartUrl == null) {
-      throw new ServerApiError('OAUTH_PROVIDER_UNAVAILABLE', 'This OAuth provider is unavailable for QR login.', false)
-    }
-    const value = requireRecord(await this.publicRequest<unknown>(entry.qrStartUrl, {
-      method: 'POST',
-      body: '{}',
-    }), 'QR login')
-    const scanUrl = normalizeOAuthScanUrl(value.scanUrl, this.baseUrl)
-    if (typeof value.qrId !== 'string' || value.qrId.length < 20
-      || scanUrl === undefined
-      || !Number.isSafeInteger(value.expiresIn)
-      || (provider !== 'zhihu' && value.provider !== provider)
-      || (value.provider !== undefined && value.provider !== provider)) {
-      throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid QR login session.', false)
-    }
-    return { qrId: value.qrId, scanUrl, expiresIn: value.expiresIn as number }
-  }
-
-  async pollOAuthQrLogin(
-    identity: HostIdentity,
-    qrId: string,
-    recoverIdentity?: (reset: AuthorizationReset) => Promise<HostIdentity>,
-  ): Promise<OAuthQrPollResult> {
-    this.bindIdentity(identity)
-    const epoch = this.credentialsEpoch
-    const generation = await this.store.authorizationGeneration()
-    const value = requireRecord(await this.publicRequest<unknown>(
-      `/api/v1/auth/oauth/qr/${encodeURIComponent(qrId)}`,
-      { method: 'GET' },
-    ), 'QR login status')
-    if (value.status === 'pending' || value.status === 'expired') return { status: value.status }
-    if (value.status !== 'complete' || typeof value.token !== 'string' || value.token.length < 16) {
-      throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid QR login status.', false)
-    }
-    const account = requireRecord(await this.publicRequest<unknown>(
-      '/api/v1/auth/me',
-      { method: 'GET' },
-      value.token,
-    ), 'account profile')
-    if (typeof account.account !== 'string' || account.account.length === 0 || typeof account.isAdmin !== 'boolean') {
-      throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid account profile.', false)
-    }
-    const authorization = {
-      accountToken: value.token,
-      account: account.account,
-      authorizationMethod: 'account' as const,
-    }
-    try {
-      await this.register(identity, authorization, epoch, generation)
-    } catch (error) {
-      if (!(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED' || recoverIdentity === undefined) throw error
-      const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation)
-      await this.register(replacement.identity, authorization, replacement.epoch, replacement.generation)
-    }
-    return {
-      status: 'complete',
-      authorization: { method: 'account', account: account.account, isAdmin: account.isAdmin },
-    }
   }
 
   async authorizeHostWithCode(identity: HostIdentity, code: string): Promise<DeviceAuthorization> {
@@ -524,10 +473,11 @@ export class HostServerApi {
     this.assertCredentialsEpoch(epoch)
     let tokens: TokenPair
     try {
-      tokens = await this.publicRequest<TokenPair>('/api/v1/auth/refresh', {
+      const body = await this.publicRequest<unknown>('/api/v1/auth/refresh', {
         method: 'POST',
         body: JSON.stringify({ deviceId: identity.deviceId, refreshToken: stored.refreshToken }),
       })
+      tokens = validateTokens(unwrapIamResponse<unknown>(body))
     } catch (error) {
       if (error instanceof ServerApiError) {
         // A delayed rejection must not discard credentials another writer saved.
@@ -718,25 +668,27 @@ export class HostServerApi {
 
   private async register(
     identity: HostIdentity,
-    authorization: {
-      accountToken: string
-      account: string
-      authorizationMethod: 'account'
-    },
     epoch: number,
     generation: string | undefined,
   ): Promise<void> {
+    const session = this.iamSession
+    if (session === undefined) {
+      throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
+    }
     this.assertCredentialsEpoch(epoch)
-    const tokens = await this.publicRequest<TokenPair>('/api/v1/devices/register', {
+    const body = await this.publicRequest<unknown>('/api/v1/devices/register', {
       method: 'POST',
       body: JSON.stringify({
         v: 1,
         device: this.deviceDescriptor(identity),
       }),
-    }, authorization.accountToken)
+    }, undefined, undefined, {
+      Authorization: `Bearer ${session.authToken}`,
+      'Access-Token': session.accessToken,
+    })
+    const tokens = unwrapIamResponse<unknown>(body)
     await this.saveTokens(identity, epoch, generation, validateTokens(tokens), {
-      authorizationMethod: authorization.authorizationMethod,
-      account: authorization.account,
+      authorizationMethod: 'iam_session',
     })
   }
 
@@ -802,7 +754,13 @@ export class HostServerApi {
     }
   }
 
-  private async publicRequest<TResult>(path: string, init: RequestInit, accessToken?: string, baseUrl = this.baseUrl): Promise<TResult> {
+  private async publicRequest<TResult>(
+    path: string,
+    init: RequestInit,
+    accessToken?: string,
+    baseUrl = this.baseUrl,
+    extraHeaders?: Record<string, string>,
+  ): Promise<TResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 10_000)
     const signal = AbortSignal.any([
@@ -820,12 +778,13 @@ export class HostServerApi {
           'Content-Type': 'application/json',
           ...(accessToken === undefined ? {} : { Authorization: `Bearer ${accessToken}` }),
           ...init.headers,
+          ...extraHeaders,
         },
       })
       const body = await parseBody(response)
       signal.throwIfAborted()
       if (!response.ok) {
-        const envelope = isErrorEnvelope(body) ? body : undefined
+        const envelope = normalizeErrorEnvelope(body, response.status)
         // A gateway can challenge requests during startup. Only a protocol
         // error envelope establishes that the device credentials were rejected.
         if ((response.status === 401 || response.status === 403) && envelope === undefined) {
@@ -867,16 +826,6 @@ function invalidOAuthProviders(): ServerApiError {
   return new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid OAuth provider list.', false)
 }
 
-function normalizeOAuthScanUrl(value: unknown, baseUrl: string): string | undefined {
-  if (typeof value !== 'string' || TERMINAL_CONTROL_CHARACTERS.test(value)) return undefined
-  try {
-    const normalized = new URL(value).href
-    return normalized.startsWith(`${baseUrl}/`) ? normalized : undefined
-  } catch {
-    return undefined
-  }
-}
-
 export class ClientServerApi extends HostServerApi {
   constructor(serverUrl: string, store: ServerCredentialStore, fetchImplementation: FetchImplementation = fetch, httpServerAllowlist: readonly string[] = []) {
     super(serverUrl, store, fetchImplementation, 'client', httpServerAllowlist)
@@ -904,35 +853,12 @@ export class ServerApiError extends SafeCodedError {
   ) { super(code, message) }
 }
 
-export interface AccountVerification {
-  challenge: string
-  code: string
-  serverUrl: string
-}
-
 function validateTokens(value: unknown): TokenPair {
   const parsed = deviceTokenPairSchema.safeParse(value)
   if (!parsed.success) {
     throw new ServerApiError('INVALID_MESSAGE', 'The Server returned invalid device credentials.', false)
   }
   return parsed.data
-}
-
-function validateWebLogin(value: unknown): WebLoginResponse {
-  const item = requireRecord(value, 'account login')
-  if (typeof item.token !== 'string' || item.token.length < 16
-    || !Number.isSafeInteger(item.expiresAt)
-    || typeof item.account !== 'string' || item.account.length === 0 || item.account.length > 254
-    || typeof item.isAdmin !== 'boolean') {
-    throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid account session.', false)
-  }
-  return {
-    token: item.token,
-    expiresAt: item.expiresAt as number,
-    account: item.account,
-    profile: item.profile,
-    isAdmin: item.isAdmin,
-  }
 }
 
 function isErrorEnvelope(value: unknown): value is ErrorEnvelope {
@@ -942,6 +868,50 @@ function isErrorEnvelope(value: unknown): value is ErrorEnvelope {
   const fields = error as Record<string, unknown>
   return typeof fields.code === 'string' && fields.code.length > 0
     && typeof fields.message === 'string' && typeof fields.retryable === 'boolean'
+}
+
+/**
+ * Accept both the DSH error envelope and SDKWork `ProblemDetail`.
+ *
+ * The app-api authority answers failures with RFC 9457 problem+json
+ * (`{ code, title, detail, status }`); the relay answers with
+ * `{ error: { code, message, retryable } }`. A caller must be able to tell
+ * "the IAM session is invalid" from "the network failed", so neither shape may
+ * collapse into an unstructured failure.
+ */
+function normalizeErrorEnvelope(value: unknown, status: number): ErrorEnvelope | undefined {
+  if (isErrorEnvelope(value)) return value
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const rawCode = record.code
+  const code = typeof rawCode === 'string'
+    ? rawCode
+    : typeof rawCode === 'number' && Number.isFinite(rawCode) ? String(rawCode) : undefined
+  if (code === undefined || code.length === 0) return undefined
+  const message = typeof record.detail === 'string' && record.detail.length > 0
+    ? record.detail
+    : typeof record.title === 'string' && record.title.length > 0
+      ? record.title
+      : typeof record.message === 'string' && record.message.length > 0
+        ? record.message
+        : 'The Server rejected the request.'
+  return { error: { code, message, retryable: status >= 500 || status === 429 } }
+}
+
+/**
+ * Unwrap the SDKWork `SdkWorkApiResponse` envelope (`{ code, data }`).
+ *
+ * A bare object is accepted unchanged so the legacy relay response keeps
+ * working during the authority migration.
+ */
+function unwrapIamResponse<T>(value: unknown): T {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value as T
+  const record = value as Record<string, unknown>
+  if (!('data' in record)) return value as T
+  const data = record.data
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return data as T
+  const item = (data as Record<string, unknown>).item
+  return (item === undefined ? data : item) as T
 }
 
 async function parseBody(response: Response): Promise<unknown> {

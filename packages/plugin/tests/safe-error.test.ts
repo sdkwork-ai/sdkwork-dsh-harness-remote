@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { AccountTwoFactorRequired } from '../src/account-two-factor-required.js'
 import { ClientModeError, UploadSizeError } from '../src/client-runtime-contract.js'
 import { IdentityInvalidError } from '../src/identity-store.js'
 import { RpcError } from '../src/rpc-router.js'
@@ -33,8 +32,6 @@ describe('safeErrorCode', () => {
     expect(safeErrorCode(new ServerCredentialsBusyError())).toBe('SERVER_CREDENTIALS_BUSY')
     expect(safeErrorCode(new ServerCredentialsLockUnsupportedError())).toBe('SERVER_CREDENTIALS_LOCK_UNSUPPORTED')
     expect(safeErrorCode(new ServerCredentialsLockDirectoryError())).toBe('SERVER_CREDENTIALS_LOCK_DIRECTORY')
-    expect(safeErrorCode(new AccountTwoFactorRequired('challenge', 'https://dsh.r2049.cn'))).toBe('TWO_FACTOR_REQUIRED')
-
     expect(safeErrorCode(new ServerApiError('bad code\nINJECT', 'msg', false))).toBe('INTERNAL_ERROR')
     expect(safeErrorCode(new ServerApiError('AB', 'msg', false))).toBe('INTERNAL_ERROR')
     expect(safeErrorCode(new ServerApiError('A'.repeat(65), 'msg', false))).toBe('INTERNAL_ERROR')

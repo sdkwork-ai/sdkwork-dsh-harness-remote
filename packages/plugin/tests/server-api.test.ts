@@ -122,39 +122,27 @@ describe('HostServerApi', () => {
     } finally { clock.mockRestore() }
   })
 
-  it('waits to register until account verification succeeds on the issuing Server', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-2fa-'))
+  it('registers the device with the SDKWork IAM dual-token session', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-'))
     directories.push(directory)
     const identity = hostIdentity()
     const serverUrl = 'https://dsh.r2049.cn'
-    const challenge = 'A'.repeat(43)
-    const verification = { challenge, serverUrl, code: 'recovery-code' }
-    const account = 'host@example.com'
-    const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(json({ twoFactorRequired: true, challenge }))
-      .mockResolvedValueOnce(errorJson('TWO_FACTOR_INVALID', 'Invalid code', 400))
-      .mockResolvedValueOnce(json({ token: 'web-account-token-value', expiresAt: 123456, account, isAdmin: false }))
-      .mockResolvedValueOnce(json(tokens()))
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(json(tokens()))
     const api = new HostServerApi(serverUrl, new ServerCredentialStore(directory), fetchMock)
 
-    await expect(api.authorizeWithAccount(identity, account, 'password')).rejects.toMatchObject({
-      code: 'TWO_FACTOR_REQUIRED', challenge, serverUrl,
-    })
-    await expect(api.authorizeWithAccount(identity, '', '', undefined, { ...verification, serverUrl: 'https://other.example' }))
-      .rejects.toMatchObject({ code: 'TWO_FACTOR_EXPIRED' })
+    await expect(api.authorizeWithIamSession(identity)).rejects.toMatchObject({ code: 'IAM_SESSION_REQUIRED' })
+    expect(fetchMock).not.toHaveBeenCalled()
+    await expect(api.authorizeWithSdkworkTokens(identity, {
+      authToken: 'iam-auth-token',
+      accessToken: 'iam-access-token',
+    })).resolves.toMatchObject({ method: 'iam_session' })
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    await expect(api.authorizeWithAccount(identity, '', '', undefined, verification))
-      .rejects.toMatchObject({ code: 'TWO_FACTOR_INVALID' })
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    await expect(api.authorizeWithAccount(identity, '', '', undefined, verification))
-      .resolves.toMatchObject({ method: 'account', account })
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      serverUrl + '/api/v1/auth/login',
-      serverUrl + '/api/v1/auth/2fa/verify',
-      serverUrl + '/api/v1/auth/2fa/verify',
-      serverUrl + '/api/v1/devices/register',
-    ])
-    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({ challenge, code: 'recovery-code' })
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe(serverUrl + '/api/v1/devices/register')
+    expect(init?.headers).toMatchObject({
+      Authorization: 'Bearer iam-auth-token',
+      'Access-Token': 'iam-access-token',
+    })
   })
 
   it('reports a directory refresh lock without making an authentication request', async () => {
@@ -228,210 +216,11 @@ describe('HostServerApi', () => {
     }
   })
 
-  it('discovers future providers and uses their advertised QR entry without account credentials', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-oauth-discovery-'))
-    directories.push(directory)
-    const provider = { ...oauthProvider('future-provider'), displayName: 'Future Provider',
-      qrStartUrl: '/api/v1/auth/oauth/future/qr/start?mode=desktop' }
-    const fetchMock = vi.fn(async (input, init) => {
-      expect(init?.headers).not.toHaveProperty('Authorization')
-      if (String(input).endsWith('/oauth/providers')) return json({ items: [provider], futureField: true })
-      expect(String(input)).toBe(`https://dsh.r2049.cn${provider.qrStartUrl}`)
-      expect(init?.method).toBe('POST')
-      return json({ qrId: 'future-qr-session-1234567890', scanUrl: 'https://dsh.r2049.cn/api/v1/auth/q/future', expiresIn: 600, provider: provider.id })
-    }) as unknown as typeof fetch
-    const api = new HostServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
-    expect(await api.oauthProviders()).toEqual([provider])
-    await expect(api.startOAuthQrLogin(provider.id)).resolves.toMatchObject({ expiresIn: 600 })
-    await expect(api.startOAuthQrLogin('unlisted')).rejects.toMatchObject({ code: 'OAUTH_PROVIDER_UNAVAILABLE' })
-  })
-
-  it('rejects unsafe discovery and mismatched future-provider QR sessions', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-oauth-discovery-invalid-'))
-    directories.push(directory)
-    const valid = oauthProvider('future-provider')
-    await runScenarios([
-      { name: 'external entry', provider: { ...valid, qrStartUrl: 'https://evil.example/start' } },
-      { name: 'protocol-relative entry', provider: { ...valid, startUrl: '//evil.example/start' } },
-      { name: 'traversal entry', provider: { ...valid, qrStartUrl: '/api/v1/auth/../devices' } },
-      { name: 'encoded traversal', provider: { ...valid, qrStartUrl: '/api/v1/auth/%2e%2e/devices' } },
-      { name: 'control character in name', provider: { ...valid, displayName: 'Future\u001b[31m' } },
-      { name: 'invalid ID', provider: { ...valid, id: 'future&provider=github' } },
-      { name: 'mismatched QR provider', provider: valid },
-    ].map(scenario => ({ name: scenario.name, run: async () => {
-      const fetchMock = vi.fn(async input => String(input).endsWith('/oauth/providers')
-        ? json({ items: [scenario.provider] })
-        : json({ qrId: 'future-qr-session-1234567890', scanUrl: 'https://dsh.r2049.cn/api/v1/auth/q/future', expiresIn: 600, provider: 'github' })) as unknown as typeof fetch
-      const api = new HostServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
-      await expect(api.startOAuthQrLogin('future-provider')).rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
-    } })))
-  })
-
-  it('falls back to configured legacy providers only when discovery is absent', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-oauth-legacy-'))
-    directories.push(directory)
-    const fetchMock = vi.fn(async input => {
-      const path = String(input)
-      if (path.endsWith('/oauth/providers')) return json({}, 404)
-      if (path.endsWith('/oauth/github/status')) return json({ configured: true })
-      if (path.endsWith('/oauth/status')) return json({ configured: false })
-      throw new Error(`Unexpected request: ${path}`)
-    }) as unknown as typeof fetch
-    const api = new HostServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
-    expect(await api.oauthProviders()).toEqual([oauthProvider('github')])
-  })
-
-  it('starts a GitHub QR login through the provider-aware Server endpoint', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-github-qr-'))
-    directories.push(directory)
-    const fetchMock = vi.fn(async input => String(input).endsWith('/oauth/providers') ? json({ items: [oauthProvider('github')] }) : json({
-      qrId: 'github-qr-session-1234567890',
-      scanUrl: 'HTTPS://DSH.R2049.CN:443/api/v1/auth/q/github-qr-session-1234567890',
-      expiresIn: 600,
-      provider: 'github',
-    })) as unknown as typeof fetch
-    const api = new HostServerApi(
-      'https://dsh.r2049.cn',
-      new ServerCredentialStore(directory),
-      fetchMock,
-    )
-
-    await expect(api.startOAuthQrLogin('github')).resolves.toMatchObject({
-      qrId: 'github-qr-session-1234567890',
-      scanUrl: 'https://dsh.r2049.cn/api/v1/auth/q/github-qr-session-1234567890',
-      expiresIn: 600,
-    })
-    expect(String(vi.mocked(fetchMock).mock.calls[1]?.[0])).toBe(
-      'https://dsh.r2049.cn/api/v1/auth/oauth/qr/start?provider=github',
-    )
-  })
-
-  it('rejects QR login URLs containing terminal control characters', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-unsafe-qr-'))
-    directories.push(directory)
-    const fetchMock = vi.fn(async input => String(input).endsWith('/oauth/providers') ? json({ items: [oauthProvider('github')] }) : json({
-      qrId: 'github-qr-session-1234567890',
-      scanUrl: 'https://dsh.r2049.cn/api/v1/auth/q/qr\u001b]8;;https://evil.example\u0007',
-      expiresIn: 600,
-      provider: 'github',
-    })) as unknown as typeof fetch
-    const api = new HostServerApi(
-      'https://dsh.r2049.cn',
-      new ServerCredentialStore(directory),
-      fetchMock,
-    )
-
-    await expect(api.startOAuthQrLogin('github')).rejects.toMatchObject({
-      code: 'INVALID_MESSAGE',
-      retryable: false,
-    })
-  })
-
-  it('retries a completed QR login with a recovered device identity', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-qr-revoked-'))
-    directories.push(directory)
-    const qrId = 'qr-complete-session-1234567890'
-    const identity = hostIdentity()
-    const recoveredIdentity: HostIdentity = {
-      ...identity,
-      deviceId: '0198a2d0-0000-7000-8000-000000000002',
-      fingerprint: '1111 1111 1111',
-      ...generateKeyPair(new Uint8Array(32).fill(8)),
-    }
-    const calls: Array<{ url: string; init?: RequestInit }> = []
-    let registerCalls = 0
-    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input)
-      calls.push({ url, init })
-      if (url.endsWith(`/auth/oauth/qr/${qrId}`)) return json({
-        status: 'complete',
-        token: 'web-account-token-value',
-      })
-      if (url.endsWith('/auth/me')) return json({
-        account: 'client@example.com',
-        isAdmin: false,
-      })
-      if (url.endsWith('/devices/register')) {
-        registerCalls += 1
-        if (registerCalls === 1) return errorJson('DEVICE_REVOKED', 'device was revoked', 403)
-        return json(tokens({ accessToken: 'client-access-token-value', refreshToken: 'client-refresh-token-value' }))
-      }
-      throw new Error(`unexpected request: ${url}`)
-    }) as unknown as typeof fetch
-    const store = new ServerCredentialStore(directory)
-    const api = new ClientServerApi('https://dsh.r2049.cn', store, fetchMock)
-    const recoverIdentity = vi.fn(async () => recoveredIdentity)
-
-    await expect(api.pollOAuthQrLogin(identity, qrId, recoverIdentity)).resolves.toEqual({
-      status: 'complete',
-      authorization: { method: 'account', account: 'client@example.com', isAdmin: false },
-    })
-
-    expect(recoverIdentity).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(String(calls[2]?.init?.body))).toMatchObject({
-      device: { deviceId: identity.deviceId, role: 'client', identityKey: identity.publicKey },
-    })
-    expect(JSON.parse(String(calls[3]?.init?.body))).toMatchObject({
-      device: { deviceId: recoveredIdentity.deviceId, role: 'client', identityKey: recoveredIdentity.publicKey },
-    })
-    expect(calls[2]?.init?.headers).toMatchObject({ Authorization: 'Bearer web-account-token-value' })
-    expect(calls[3]?.init?.headers).toMatchObject({ Authorization: 'Bearer web-account-token-value' })
-    await expect(store.load('https://dsh.r2049.cn', recoveredIdentity.deviceId)).resolves.toMatchObject({
-      authorizationMethod: 'account',
-      account: 'client@example.com',
-      accessToken: 'client-access-token-value',
-    })
-  })
-
-  it('retries account login with a recovered Host identity after device removal', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-account-revoked-'))
-    directories.push(directory)
-    const identity = hostIdentity()
-    const recoveredIdentity: HostIdentity = {
-      ...identity,
-      deviceId: '0198a2d0-0000-7000-8000-000000000003',
-      fingerprint: '2222 2222 2222',
-      ...generateKeyPair(new Uint8Array(32).fill(7)),
-    }
-    let registerCalls = 0
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const url = String(input)
-      if (url.endsWith('/auth/login')) return json({
-        token: 'web-account-token-value',
-        expiresAt: Date.now() + 600_000,
-        account: 'host@example.com',
-        profile: {},
-        isAdmin: false,
-      })
-      if (url.endsWith('/devices/register')) {
-        registerCalls += 1
-        return registerCalls === 1
-          ? errorJson('DEVICE_REVOKED', 'device was revoked', 403)
-          : json(tokens({ accessToken: 'recovered-access-token-value' }))
-      }
-      throw new Error(`unexpected request: ${url}`)
-    }) as unknown as typeof fetch
-    const api = new HostServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
-    const recoverIdentity = vi.fn(async () => recoveredIdentity)
-
-    await expect(api.authorizeWithAccount(identity, 'host@example.com', 'correct horse battery staple', recoverIdentity))
-      .resolves.toMatchObject({ method: 'account', account: 'host@example.com' })
-    expect(recoverIdentity).toHaveBeenCalledOnce()
-    expect(JSON.parse(String(vi.mocked(fetchMock).mock.calls[1]?.[1]?.body))).toMatchObject({
-      device: { deviceId: identity.deviceId },
-    })
-    expect(JSON.parse(String(vi.mocked(fetchMock).mock.calls[2]?.[1]?.body))).toMatchObject({
-      device: { deviceId: recoveredIdentity.deviceId },
-    })
-    await expect(new ServerCredentialStore(directory).load('https://dsh.r2049.cn', recoveredIdentity.deviceId))
-      .resolves.toMatchObject({ accessToken: 'recovered-access-token-value' })
-  })
-
   it('authorizes Host enrollment through account, code or owned-role credentials', async () => {
     await runScenarios(
       [
         {
-          name: 'logs in, authorizes Host registration, persists device credentials, and authenticates peer lookup',
+          name: 'registers the Host with the IAM session, persists device credentials, and authenticates peer lookup',
           run: async () => {
             const directory = await mkdtemp(join(tmpdir(), 'dsh-server-api-'))
             directories.push(directory)
@@ -439,14 +228,6 @@ describe('HostServerApi', () => {
             const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
               const url = String(input)
               calls.push({ url, init })
-              if (url.endsWith('/auth/login'))
-                return json({
-                  token: 'web-account-token-value',
-                  expiresAt: Date.now() + 600_000,
-                  account: 'host@example.com',
-                  profile: {},
-                  isAdmin: false,
-                })
               if (url.endsWith('/devices/register')) return json(tokens())
               if (url.endsWith('/devices/client-1'))
                 return json({
@@ -464,37 +245,37 @@ describe('HostServerApi', () => {
             api.setHarnessVersion('0.1.0-rc.8')
             const identity = hostIdentity()
 
-            await api.authorizeWithAccount(identity, 'host@example.com', 'correct horse battery staple')
+            await api.authorizeWithSdkworkTokens(identity, {
+              authToken: 'iam-auth-token',
+              accessToken: 'iam-access-token',
+            })
             await api.deviceFor('client-1')
 
-            expect(calls[0]?.url).toBe('https://dsh.r2049.cn/api/v1/auth/login')
-            expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
-              email: 'host@example.com',
-              password: 'correct horse battery staple',
+            expect(calls[0]?.url).toBe('https://dsh.r2049.cn/api/v1/devices/register')
+            expect(calls[0]?.init?.headers).toMatchObject({
+              Authorization: 'Bearer iam-auth-token',
+              'Access-Token': 'iam-access-token',
             })
-            expect(calls[1]?.url).toBe('https://dsh.r2049.cn/api/v1/devices/register')
-            expect(calls[1]?.init?.headers).toMatchObject({ Authorization: 'Bearer web-account-token-value' })
-            const registeredDevice = JSON.parse(String(calls[1]?.init?.body))
+            const registeredDevice = JSON.parse(String(calls[0]?.init?.body))
             expect(registeredDevice).toMatchObject({
               v: 1,
               device: { deviceId: identity.deviceId, role: 'host', identityKey: identity.publicKey },
             })
             expect(registeredDevice.device).toHaveProperty('harnessVersion', '0.1.0-rc.8')
-            expect(calls[2]?.init?.headers).toMatchObject({ Authorization: 'Bearer access-token-value' })
+            expect(calls[1]?.init?.headers).toMatchObject({ Authorization: 'Bearer access-token-value' })
             const stored = await readFile(join(directory, 'server-credentials.json'), 'utf8')
-            expect(stored).toContain('host@example.com')
-            expect(stored).not.toContain('correct horse battery staple')
-            expect(stored).not.toContain('web-account-token-value')
+            expect(stored).toContain('iam_session')
+            expect(stored).not.toContain('iam-auth-token')
+            expect(stored).not.toContain('iam-access-token')
             if (process.platform !== 'win32') {
               expect((await stat(join(directory, 'server-credentials.json'))).mode & 0o777).toBe(0o600)
             }
 
             const reloaded = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
             await reloaded.authenticate(identity)
-            expect(fetchMock).toHaveBeenCalledTimes(3)
+            expect(fetchMock).toHaveBeenCalledTimes(2)
             expect(reloaded.currentAuthorization()).toMatchObject({
-              method: 'account',
-              account: 'host@example.com',
+              method: 'iam_session',
             })
           },
         },
@@ -932,33 +713,24 @@ describe('HostServerApi', () => {
   it('registers the local remote-mode identity as a client device', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-server-client-'))
     directories.push(directory)
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const url = String(input)
-      if (url.endsWith('/auth/login')) return json({
-        token: 'web-account-token-value',
-        expiresAt: Date.now() + 600_000,
-        account: 'client@example.com',
-        profile: {},
-        isAdmin: false,
-      })
-      return json(tokens())
-    }) as unknown as typeof fetch
+    const fetchMock = vi.fn(async () => json(tokens())) as unknown as typeof fetch
     const identity = hostIdentity()
     const api = new ClientServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
 
-    await api.authorizeWithAccount(identity, 'client@example.com', 'correct horse battery staple')
+    await api.authorizeWithSdkworkTokens(identity, {
+      authToken: 'iam-auth-token',
+      accessToken: 'iam-access-token',
+    })
 
-    expect(JSON.parse(String(vi.mocked(fetchMock).mock.calls[1]?.[1]?.body))).toMatchObject({
+    expect(JSON.parse(String(vi.mocked(fetchMock).mock.calls[0]?.[1]?.body))).toMatchObject({
       device: { deviceId: identity.deviceId, role: 'client' },
     })
-    expect(vi.mocked(fetchMock).mock.calls[1]?.[1]?.headers).toMatchObject({ Authorization: 'Bearer web-account-token-value' })
+    expect(vi.mocked(fetchMock).mock.calls[0]?.[1]?.headers).toMatchObject({
+      Authorization: 'Bearer iam-auth-token',
+      'Access-Token': 'iam-access-token',
+    })
   })
 })
-
-function oauthProvider(id: string) {
-  return { id, displayName: id === 'github' ? 'GitHub' : id,
-    startUrl: `/api/v1/auth/oauth/${id}/start`, qrStartUrl: `/api/v1/auth/oauth/qr/start?provider=${id}` }
-}
 
 function hostIdentity(): HostIdentity {
   const keys = generateKeyPair(new Uint8Array(32).fill(9))
@@ -1319,7 +1091,7 @@ it('distinguishes an expired stored Host authorization from a missing credential
   expect(await api.hasUsableStoredAuthorization()).toBe(false)
 })
 
-it('refuses to recover a revoked account identity after another runtime already replaced it', async () => {
+it('refuses to recover a revoked identity after another runtime already replaced it', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-old-account-recovery-'))
   directories.push(directory)
   const identities = new IdentityStore({ directory })
@@ -1329,14 +1101,14 @@ it('refuses to recover a revoked account identity after another runtime already 
   const url = 'https://server.example'
   const current = await store.save({ serverUrl: url, deviceId: replacement.deviceId, authorizationMethod: 'account', ...tokens() })
   const fetcher = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(json({ token: 'web-account-token-value', account: 'user@example.com', expiresAt: Date.now() + 600_000, isAdmin: false }))
     .mockResolvedValueOnce(errorJson('DEVICE_REVOKED', 'device revoked', 403))
   const api = new HostServerApi(url, store, fetcher)
-  await expect(api.authorizeWithAccount(stale, 'user@example.com', 'password', authorizationReset =>
+  api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+  await expect(api.authorizeWithIamSession(stale, authorizationReset =>
     identities.reset('Host', { authorizationReset }))).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' })
   expect((await new IdentityStore({ directory }).loadExisting())?.deviceId).toBe(replacement.deviceId)
   expect(await store.load(url, replacement.deviceId)).toEqual(current)
-  expect(fetcher).toHaveBeenCalledTimes(2)
+  expect(fetcher).toHaveBeenCalledTimes(1)
 })
 
 it.each(['unchanged', 'replaced'] as const)('keeps the same Host grant boundary while refreshing the authorizing Client (%s)', async state => {
@@ -1375,16 +1147,16 @@ it('discards an account recovery when the runtime switches identity during the r
   const url = 'https://server.example'
   const initial = hostIdentity()
   const fetcher = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(json({ token: 'web-account-token-value', account: 'old@example.com', expiresAt: Date.now() + 600_000, isAdmin: false }))
     .mockResolvedValueOnce(errorJson('DEVICE_REVOKED', 'device revoked', 403))
     .mockResolvedValueOnce(json(tokens()))
   const api = new HostServerApi(url, store, fetcher)
-  const pending = api.authorizeWithAccount(initial, 'old@example.com', 'password', async () => {
+  api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+  const pending = api.authorizeWithIamSession(initial, async () => {
     api.bindIdentity({ ...initial, deviceId: 'current-identity' })
     return { ...initial, deviceId: 'stale-recovery-identity' }
   })
   await expect(pending).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' })
-  expect(fetcher).toHaveBeenCalledTimes(2)
+  expect(fetcher).toHaveBeenCalledTimes(1)
   expect(await store.load(url, 'stale-recovery-identity')).toBeUndefined()
 })
 

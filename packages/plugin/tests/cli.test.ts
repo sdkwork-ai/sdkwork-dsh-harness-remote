@@ -38,93 +38,6 @@ describe('Remote CLI', () => {
     expect(output.text).not.toContain(original.privateKey)
   })
 
-  it('authorizes the Host through the selected OAuth QR provider', async () => {
-    const dshHome = join(tmpdir(), `dsh-remote-cli-${crypto.randomUUID()}`)
-    directories.push(dshHome)
-    const output = writer(true)
-    const errors = writer()
-    const calls: Array<{ url: string; init?: RequestInit }> = []
-    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input)
-      calls.push({ url, init })
-      if (url.endsWith('/auth/oauth/providers')) return json({ items: [providerInfo('github')] })
-      if (url.endsWith('/auth/oauth/qr/start?provider=github')) return json({
-        qrId: 'github-qr-session-1234567890',
-        scanUrl: 'https://dsh.r2049.cn/api/v1/auth/q/github-qr-session-1234567890',
-        expiresIn: 600,
-        provider: 'github',
-      })
-      if (url.endsWith('/auth/oauth/qr/github-qr-session-1234567890')) return json({
-        status: 'complete',
-        token: 'web-account-token-value',
-      })
-      if (url.endsWith('/auth/me')) return json({ account: 'host@example.com', isAdmin: false })
-      if (url.endsWith('/devices/register')) return json(tokens())
-      throw new Error(`unexpected request: ${url}`)
-    }) as unknown as typeof fetch
-
-    await expect(runCli(['login', 'github'], {
-      env: { DSH_HOME: dshHome },
-      stdout: output,
-      stderr: errors,
-      renderQr: vi.fn(async () => '<terminal-qr>'),
-      createHostApi: (serverUrl, store) => new HostServerApi(serverUrl, store, fetchMock),
-    })).resolves.toBe(0)
-
-    expect(calls.map(call => call.url)).toEqual([
-      'https://dsh.r2049.cn/api/v1/auth/oauth/providers',
-      'https://dsh.r2049.cn/api/v1/auth/oauth/providers',
-      'https://dsh.r2049.cn/api/v1/auth/oauth/qr/start?provider=github',
-      'https://dsh.r2049.cn/api/v1/auth/oauth/qr/github-qr-session-1234567890',
-      'https://dsh.r2049.cn/api/v1/auth/me',
-      'https://dsh.r2049.cn/api/v1/devices/register',
-    ])
-    expect(output.text).toContain('<terminal-qr>')
-    expect(output.text).toContain(`Authorization URL: \u001B]8;;https://dsh.r2049.cn/api/v1/auth/q/github-qr-session-1234567890\u0007https://dsh.r2049.cn/api/v1/auth/q/github-qr-session-1234567890\u001B]8;;\u0007`)
-    expect(output.text).toContain('Remote Host login complete for host@example.com.')
-    expect(output.text).toContain('Restart the Harness instance')
-    expect(output.text).not.toContain('web-account-token-value')
-    expect(output.text).not.toContain('access-token-value')
-    expect(errors.text).toBe('')
-
-    const directory = serverStorageDirectory(join(dshHome, 'ds-harness-remote'), 'https://dsh.r2049.cn', 'host')
-    const device = JSON.parse(await readFile(join(directory, 'device.json'), 'utf8')) as { deviceId: string }
-    await expect(new ServerCredentialStore(directory).load('https://dsh.r2049.cn', device.deviceId))
-      .resolves.toMatchObject({ authorizationMethod: 'account', account: 'host@example.com' })
-  })
-
-  it('defaults login to Zhihu and reports an expired QR session', async () => {
-    const dshHome = join(tmpdir(), `dsh-remote-cli-expired-${crypto.randomUUID()}`)
-    directories.push(dshHome)
-    const output = writer()
-    const errors = writer()
-    const start = vi.fn(async () => ({
-      qrId: 'zhihu-qr-session-1234567890',
-      scanUrl: 'https://dsh.r2049.cn/api/v1/auth/q/zhihu-qr-session-1234567890',
-      expiresIn: 600,
-    }))
-    const poll = vi.fn(async () => ({ status: 'expired' as const }))
-
-    await expect(runCli(['login'], {
-      env: { DSH_HOME: dshHome },
-      stdout: output,
-      stderr: errors,
-      renderQr: async () => '<zhihu-qr>',
-      createHostApi: () => ({
-        oauthProviders: vi.fn(async () => [providerInfo('zhihu')]),
-        startOAuthQrLogin: start,
-        pollOAuthQrLogin: poll,
-        bindIdentity: vi.fn(),
-        authenticate: vi.fn(),
-        revokeCurrentDevice: vi.fn(),
-        authorizeHostWithCode: vi.fn(),
-      }),
-    })).resolves.toBe(1)
-
-    expect(start).toHaveBeenCalledWith('zhihu')
-    expect(output.text).toContain('<zhihu-qr>')
-    expect(errors.text).toContain('QR login expired')
-  })
 
   it('revokes the Host and rotates its local identity on logout', async () => {
     const dshHome = join(tmpdir(), `dsh-remote-cli-logout-${crypto.randomUUID()}`)
@@ -148,9 +61,6 @@ describe('Remote CLI', () => {
       env,
       stdout: output,
       createHostApi: () => ({
-        oauthProviders: vi.fn(async () => []),
-        startOAuthQrLogin: vi.fn(),
-        pollOAuthQrLogin: vi.fn(),
         bindIdentity: vi.fn(),
         authenticate: vi.fn(),
         revokeCurrentDevice: revoke,
@@ -329,7 +239,3 @@ function tokens() {
   }
 }
 
-function providerInfo(id: string) {
-  return { id, displayName: id, startUrl: `/api/v1/auth/oauth/${id}/start`,
-    qrStartUrl: `/api/v1/auth/oauth/qr/start?provider=${id}` }
-}

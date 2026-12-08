@@ -29,11 +29,8 @@ import {
   HostServerApi,
   ServerApiError,
   type DeviceAuthorization,
+  type IamSessionTokens,
   type OwnedRoleSource,
-  type OAuthProvider,
-  type OAuthProviderInfo,
-  type OAuthQrPollResult,
-  type OAuthQrSession,
 } from './server-api.js'
 import { HostServerConnection } from './server-connection.js'
 import { ServerCredentialStore, type AuthorizationReset } from './server-credentials.js'
@@ -530,30 +527,33 @@ export class HostPluginRuntime {
     this.serverConnection.reconnect()
   }
 
-  async hostOAuthProviders(): Promise<OAuthProviderInfo[]> {
+  /**
+   * Adopt the embedding application's SDKWork IAM session and register the Host.
+   *
+   * The token pair is memory-only. Registration happens only when this Host has
+   * no usable device credential yet; an already-authorized Host keeps its
+   * device token and just replaces the session used for future recovery.
+   */
+  async adoptSdkworkTokens(tokens: IamSessionTokens | undefined): Promise<void> {
     if (this.serverApi === undefined) {
       throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Remote Host Server is unavailable.', false)
     }
-    return this.serverApi.oauthProviders()
-  }
-
-  async startHostOAuthQrLogin(provider: OAuthProvider): Promise<OAuthQrSession> {
-    if (this.serverApi === undefined) {
-      throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Remote Host Server is unavailable.', false)
+    if (tokens === undefined) {
+      this.serverApi.setIamSession(undefined)
+      return
     }
-    return this.serverApi.startOAuthQrLogin(provider)
-  }
-
-  async pollHostOAuthQrLogin(qrId: string): Promise<OAuthQrPollResult> {
-    if (this.serverApi === undefined) {
-      throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Remote Host Server is unavailable.', false)
-    }
-    const result = await this.serverApi.pollOAuthQrLogin(this.currentIdentity(), qrId, reset => this.recoverHostIdentity(reset))
-    if (result.status === 'complete') {
+    this.serverApi.setIamSession(tokens)
+    if (await this.serverApi.hasStoredAuthorization()) {
       this.serverConnection?.reconnect()
-      this.logger.info('Host account authorized through OAuth QR login')
+      return
     }
-    return result
+    const authorization = await this.serverApi.authorizeWithIamSession(
+      this.currentIdentity(),
+      reset => this.recoverHostIdentity(reset),
+    )
+    this.serverConnection?.reconnect()
+    this.logger.info('Host authorized with the SDKWork IAM session')
+    void authorization
   }
 
   private async recoverHostIdentity(reset: AuthorizationReset): Promise<HostIdentity> {
