@@ -138,7 +138,7 @@ describe('HostServerApi', () => {
     })).resolves.toMatchObject({ method: 'iam_session' })
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, init] = fetchMock.mock.calls[0]!
-    expect(String(url)).toBe(serverUrl + '/api/v1/devices/register')
+    expect(String(url)).toBe(serverUrl + '/app/v3/api/ai/devices/register')
     expect(init?.headers).toMatchObject({
       Authorization: 'Bearer iam-auth-token',
       'Access-Token': 'iam-access-token',
@@ -251,7 +251,7 @@ describe('HostServerApi', () => {
             })
             await api.deviceFor('client-1')
 
-            expect(calls[0]?.url).toBe('https://dsh.r2049.cn/api/v1/devices/register')
+            expect(calls[0]?.url).toBe('https://dsh.r2049.cn/app/v3/api/ai/devices/register')
             expect(calls[0]?.init?.headers).toMatchObject({
               Authorization: 'Bearer iam-auth-token',
               'Access-Token': 'iam-access-token',
@@ -439,7 +439,7 @@ describe('HostServerApi', () => {
     api.bindIdentity(identity)
     await expect(api.listDevices()).resolves.toEqual([])
     expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-      '/api/v1/devices', '/api/v1/auth/refresh', '/api/v1/devices',
+      '/api/v1/devices', '/app/v3/api/ai/devices/refresh', '/api/v1/devices',
     ])
     expect(new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('Authorization')).toBe('Bearer replacement-access-token')
     fetchMock.mockClear()
@@ -966,7 +966,7 @@ describe('Host background authorization', () => {
       ...tokens({ accessTokenExpiresAt: Date.now() - 1, refreshTokenExpiresAt: Date.now() + 10_000 }) })
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json(tokens()))
     await new HostServerApi(serverUrl, store, fetchMock).authenticate(identity)
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([serverUrl + '/api/v1/auth/refresh'])
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([serverUrl + '/app/v3/api/ai/devices/refresh'])
   })
 })
 

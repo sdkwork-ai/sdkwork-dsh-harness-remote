@@ -1120,7 +1120,7 @@ describe('PluginControlRuntime local log endpoints', () => {
       if (url.endsWith('/api/v1/auth/me')) {
         return json({ account: 'oauth@example.com', isAdmin: false })
       }
-      if (url.endsWith('/api/v1/devices/register') || url.endsWith('/api/v1/devices/register-owned-role')) {
+      if (url.endsWith('/app/v3/api/ai/devices/register') || url.endsWith('/api/v1/devices/register-owned-role')) {
         return json(tokens())
       }
       throw new Error(`unexpected request: ${url}`)
@@ -1217,7 +1217,7 @@ describe('PluginControlRuntime local log endpoints', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input)
       const auth = (init?.headers as Record<string, string> | undefined)?.Authorization
-      if (url.endsWith('/api/v1/devices/register')) {
+      if (url.endsWith('/app/v3/api/ai/devices/register')) {
         if (!auth) {
           return new Response(JSON.stringify({ error: { code: 'ACCOUNT_AUTH_REQUIRED', message: 'Sign in required', retryable: false } }), {
             status: 401,

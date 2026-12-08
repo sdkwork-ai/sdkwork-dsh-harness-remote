@@ -268,7 +268,7 @@ it('overwrites revoked credentials on re-pairing even when local refreshTokenExp
     const refreshTokensSent: string[] = [];
     const api = new HostServerApi(url, store, async (input, init) => {
         const path = new URL(String(input)).pathname;
-        if (path === '/api/v1/auth/refresh') {
+        if (path === '/app/v3/api/ai/devices/refresh') {
             const body = JSON.parse(String(init?.body)) as { refreshToken: string };
             refreshTokensSent.push(body.refreshToken);
             if (body.refreshToken === oldRefreshToken) {

@@ -57,6 +57,16 @@ export type FetchImplementation = typeof fetch
 
 const TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u
 
+/**
+ * SDKWork app-api authority for remote-transport device credentials.
+ *
+ * User login lives in the embedding application's SDKWork IAM runtime. The
+ * plugin only needs the device authority, mounted on the app-api surface so the
+ * verified dual-token session can reach it; the tunnel then keeps using the
+ * returned device token pair.
+ */
+const IAM_DEVICE_AUTHORITY_PATH = '/app/v3/api/ai/devices'
+
 export interface ServerHostDevice {
   deviceId: string
   name: string
@@ -473,7 +483,7 @@ export class HostServerApi {
     this.assertCredentialsEpoch(epoch)
     let tokens: TokenPair
     try {
-      const body = await this.publicRequest<unknown>('/api/v1/auth/refresh', {
+      const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/refresh`, {
         method: 'POST',
         body: JSON.stringify({ deviceId: identity.deviceId, refreshToken: stored.refreshToken }),
       })
@@ -676,7 +686,7 @@ export class HostServerApi {
       throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
     }
     this.assertCredentialsEpoch(epoch)
-    const body = await this.publicRequest<unknown>('/api/v1/devices/register', {
+    const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
       method: 'POST',
       body: JSON.stringify({
         v: 1,
@@ -932,7 +942,12 @@ function responseErrorCode(status: number, serverCode: unknown): string {
   // A proxy error or an unclassified rejection must preserve stored credentials.
   if (status >= 500) return 'CONNECTION_FAILED'
   if (status === 429) return 'RATE_LIMITED'
-  if ((status === 401 || status === 403) && typeof serverCode === 'string') return serverCode
+  if ((status === 401 || status === 403) && typeof serverCode === 'string') {
+    // SDKWork problem documents carry numeric result codes (40101
+    // `AuthenticationRequired`); the plugin classifies them by the transport
+    // status so an invalid IAM session clears the right state.
+    return /^\d+$/.test(serverCode) ? 'AUTH_INVALID' : serverCode
+  }
   if (status === 401 || status === 403) return 'REQUEST_REJECTED'
   if (typeof serverCode === 'string' && !AUTHORIZATION_ERROR_CODES.has(serverCode)) return serverCode
   if (status === 404) return 'DEVICE_NOT_FOUND'

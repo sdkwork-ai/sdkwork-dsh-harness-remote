@@ -274,7 +274,7 @@ describe('Cordis plugin lifecycle', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       refreshCalls.push(url)
-      if (url.endsWith('/api/v1/auth/refresh')) {
+      if (url.endsWith('/app/v3/api/ai/devices/refresh')) {
         return Response.json({
           accessToken: refreshedAccessToken,
           accessTokenExpiresAt: refreshedExpiresAt,
@@ -293,7 +293,7 @@ describe('Cordis plugin lifecycle', () => {
     try {
       const migratedHostDir = remotePlugin.serverStorageDirectory(join(dshHome, 'ds-harness-remote'), serverUrl, 'host')
       await vi.waitFor(async () => {
-        expect(refreshCalls.some(url => url.endsWith('/api/v1/auth/refresh'))).toBe(true)
+        expect(refreshCalls.some(url => url.endsWith('/app/v3/api/ai/devices/refresh'))).toBe(true)
         const updated = await new remotePlugin.ServerCredentialStore(migratedHostDir).load(serverUrl, hostIdentity.deviceId)
         expect(updated?.accessToken).toBe(refreshedAccessToken)
         expect(updated?.accessTokenExpiresAt).toBe(refreshedExpiresAt)

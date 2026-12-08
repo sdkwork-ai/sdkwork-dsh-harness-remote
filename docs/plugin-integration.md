@@ -15,7 +15,7 @@ Host 接入分为两层认证：
 
 插件只保留设备侧接入方式：
 
-1. **sdkwork-iam 双 token 接入**：嵌入应用登录后，插件 client 半从 `ctx.sdkworkTokenManager` 读取双 token，经 loopback 控制路由交给 Host，Host 调用 `POST /api/v1/devices/register`。
+1. **sdkwork-iam 双 token 接入**：嵌入应用登录后，插件 client 半从 `ctx.sdkworkTokenManager` 读取双 token，经 loopback 控制路由交给 Host，Host 调用 `POST /app/v3/api/ai/devices/register`。
 2. **主机匹配码接入**：用户在已登录网页生成一次性匹配码，再把它输入插件。
 
 两种方式最终得到相同的设备 token，后续刷新和 WebSocket 行为完全一致。双 token 只用于注册，不落盘、不写日志；注册完成后 Host 只保存设备 token pair。主机匹配码只负责把一个 Host 接入账号；普通账号设备按 membership 派生连接授权；配对受限设备只取得显式绑定关系，见文末配对契约。
@@ -162,7 +162,7 @@ Web token 不进入二维码、手机回调 URL 或日志，并且只能由发�
 插件从嵌入应用的全局 TokenManager 取得 `authToken` + `accessToken`，再注册 Host：
 
 ```http
-POST /api/v1/devices/register
+POST /app/v3/api/ai/devices/register
 Authorization: Bearer <authToken>
 Access-Token: <accessToken>
 Content-Type: application/json
@@ -259,7 +259,7 @@ Content-Type: application/json
 ### 5.3 Desktop Client 账号接入
 
 Desktop Client 使用 §3.1 的账号密码取得临时 `accountToken`，再调用
-`POST /api/v1/devices/register`，descriptor 使用 `role=client` 且不携带
+`POST /app/v3/api/ai/devices/register`，descriptor 使用 `role=client` 且不携带
 `harnessVersion`。Client 不允许使用主机匹配码，不使用配对设备码；扫码设备配对是另一条独立流程。
 
 注册成功后只保存 Client 自己的 device token。`GET /api/v1/devices` 返回同账号 Host
@@ -310,7 +310,7 @@ deviceId，避免用户把当前 Harness 连接回自身。
 刷新设备 token：
 
 ```http
-POST /api/v1/auth/refresh
+POST /app/v3/api/ai/devices/refresh
 Content-Type: application/json
 
 {

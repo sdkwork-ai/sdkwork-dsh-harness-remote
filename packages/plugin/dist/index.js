@@ -70929,6 +70929,7 @@ var PLUGIN_VERSION = "0.6.10";
 
 // packages/plugin/src/server-api.ts
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
+var IAM_DEVICE_AUTHORITY_PATH = "/app/v3/api/ai/devices";
 var HostServerApi = class {
   constructor(serverUrl, store, fetchImplementation = fetch, role2 = "host", httpServerAllowlist = []) {
     this.store = store;
@@ -71264,7 +71265,7 @@ var HostServerApi = class {
     this.assertCredentialsEpoch(epoch);
     let tokens;
     try {
-      const body = await this.publicRequest("/api/v1/auth/refresh", {
+      const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/refresh`, {
         method: "POST",
         body: JSON.stringify({ deviceId: identity3.deviceId, refreshToken: stored.refreshToken })
       });
@@ -71439,7 +71440,7 @@ var HostServerApi = class {
       throw new ServerApiError("IAM_SESSION_REQUIRED", "Sign in through the application before authorizing this device.", false);
     }
     this.assertCredentialsEpoch(epoch);
-    const body = await this.publicRequest("/api/v1/devices/register", {
+    const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
       method: "POST",
       body: JSON.stringify({
         v: 1,
@@ -71639,7 +71640,9 @@ async function parseBody(response) {
 function responseErrorCode(status2, serverCode) {
   if (status2 >= 500) return "CONNECTION_FAILED";
   if (status2 === 429) return "RATE_LIMITED";
-  if ((status2 === 401 || status2 === 403) && typeof serverCode === "string") return serverCode;
+  if ((status2 === 401 || status2 === 403) && typeof serverCode === "string") {
+    return /^\d+$/.test(serverCode) ? "AUTH_INVALID" : serverCode;
+  }
   if (status2 === 401 || status2 === 403) return "REQUEST_REJECTED";
   if (typeof serverCode === "string" && !AUTHORIZATION_ERROR_CODES.has(serverCode)) return serverCode;
   if (status2 === 404) return "DEVICE_NOT_FOUND";
