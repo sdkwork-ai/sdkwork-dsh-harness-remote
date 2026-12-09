@@ -127,6 +127,7 @@ export class HostServerConnection {
   private reconnectRequested = false
   private resumeQueued = false
   private authRecoveryAttempted = false
+  private attempt = 0
   private rtcFactory?: RtcPeerConnectionFactory
   private negotiatedCapabilities: string[] = ['transport.relay']
   private controlFrameLimits: ControlFrameByteLimits = {}
@@ -291,6 +292,15 @@ export class HostServerConnection {
       ? [RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
       : [WEBRTC_RESUME_CAPABILITY, RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
     const recoveryTickets = [...this.tunnels.values()].flatMap(tunnel => tunnel.lease?.recoveryTicket() ?? []).slice(0, 64)
+    const attempt = ++this.attempt
+    this.logger.debug('server control connect started', {
+      attempt,
+      reconnect: attempt > 1,
+      server: safeOrigin(gatewayBaseUrl),
+      capabilities: offeredCapabilities.length,
+      recoveryCount: recoveryTickets.length,
+      forceRelay: this.config.forceRelay,
+    })
     let socket: WebSocketLike
     try { socket = this.createWebSocket(websocketUrl(gatewayBaseUrl)) }
     catch (error) {
@@ -306,6 +316,7 @@ export class HostServerConnection {
     let retainOnClose = false
     let invalidControl = false
     let socketError: string | undefined
+    let helloStartedAt: number | undefined
     let messageQueue = Promise.resolve()
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -466,6 +477,15 @@ export class HostServerConnection {
           }
           const finalCode = socketError ?? closeCode(event.code)
           if (acknowledged && this.terminalError === undefined) this.terminalError = finalCode
+          const closeFields = {
+            attempt,
+            closeCode: event.code,
+            code: finalCode,
+            wasOnline: acknowledged,
+            tunnels: this.tunnels.size,
+          }
+          if (acknowledged) this.logger.info('server control connection closed', closeFields)
+          else this.logger.warn('server control connection closed before hello.ack', closeFields)
           finish(acknowledged ? undefined : new ControlConnectionError(finalCode, event.reason || 'Server control connection closed.'))
         }
         void close()
@@ -511,6 +531,13 @@ export class HostServerConnection {
         // itself can be slow, and closing a socket while CONNECTING throws in
         // some implementations (including Node's built-in WebSocket).
         helloTimer = setTimeout(() => closeSocket(4001, 'hello timeout'), 10_000)
+        helloStartedAt = Date.now()
+        this.logger.debug('server control hello sent', {
+          attempt,
+          protocol: PROTOCOL_VERSION,
+          capabilities: offeredCapabilities.length,
+          recoveryCount: recoveryTickets.length,
+        })
         this.sendControl('hello', {
           role: 'host',
           deviceId: this.identity.deviceId,
@@ -580,6 +607,10 @@ export class HostServerConnection {
             this.logger.info('server control connection online', {
               serverVersion: payload.serverVersion,
               connectionSessionId: shortId(payload.connectionSessionId),
+              attempt,
+              protocol: payload.protocol,
+              capabilities: payload.capabilities?.length ?? 0,
+              ...(helloStartedAt === undefined ? {} : { helloLatencyMs: Date.now() - helloStartedAt }),
             })
             for (const tunnel of this.tunnels.values()) tunnel.lease?.tick(true)
             this.onOnline?.()
@@ -1609,6 +1640,11 @@ export class HostServerConnection {
     // `reconnect.jitter` remain accepted configuration but no longer shape
     // the delay; only `maxDelayMs` bounds it.
     const delay = Math.round(Math.random() * this.config.reconnect.maxDelayMs)
+    this.logger.debug('server control reconnect scheduled', {
+      attempt: this.attempt,
+      delayMs: delay,
+      online: this.online,
+    })
     return new Promise(resolve => {
       const timer = setTimeout(() => { this.retryWake = undefined; resolve() }, delay)
       this.retryWake = () => { clearTimeout(timer); resolve() }
@@ -1991,6 +2027,15 @@ function shortId(value: string): string { return value.length <= 12 ? value : `$
 /** Client-reported TURN relay hostnames (IPv4/IPv6[:port]) may enter logs. */
 const TURN_NODE_TEXT = /^[A-Za-z0-9.[\]:-]+$/
 function asError(error: unknown): Error { return error instanceof Error ? error : new Error('Unknown Server connection error.') }
+/** Origin-only form for logs; drops any path, query or credentials. */
+function safeOrigin(value: string): string {
+  try {
+    return new URL(value).origin
+  } catch {
+    return 'invalid'
+  }
+}
+
 function diagnosticReason(error: unknown): string {
   const message = asError(error).message.replace(/[\r\n]+/g, ' ').slice(0, 160)
   return message || 'Unknown Server connection error.'

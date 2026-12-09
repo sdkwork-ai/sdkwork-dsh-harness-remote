@@ -300,14 +300,41 @@ export class ClientModeRuntime {
    */
   async adoptSdkworkTokens(tokens: IamSessionTokens | undefined): Promise<void> {
     this.server.setIamSession?.(tokens)
-    if (tokens === undefined || this.closed || !this.started) return
-    if (await this.server.hasStoredAuthorization()) return
+    if (tokens === undefined || this.closed || !this.started) {
+      this.logger.debug('IAM session not adopted by client runtime', {
+        role: 'client',
+        authenticated: tokens !== undefined,
+        started: this.started,
+        closed: this.closed,
+      })
+      return
+    }
+    if (await this.server.hasStoredAuthorization()) {
+      this.logger.debug('client device registration skipped: already authorized', {
+        role: 'client',
+        deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
+      })
+      return
+    }
     const client = await this.ensureIdentity()
-    await this.server.authorizeWithIamSession(client, async authorizationReset => {
-      this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset })
-      this.server.bindIdentity(this.identity)
-      return this.identity
-    })
+    try {
+      await this.server.authorizeWithIamSession(client, async authorizationReset => {
+        this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset })
+        this.server.bindIdentity(this.identity)
+        return this.identity
+      })
+      this.logger.info('client device registered with the SDKWork IAM session', {
+        role: 'client',
+        deviceId: shortId(client.deviceId),
+      })
+    } catch (error) {
+      this.logger.warn('client device registration failed', {
+        role: 'client',
+        deviceId: shortId(client.deviceId),
+        code: safeErrorCode(error),
+      })
+      throw error
+    }
     if (this.host !== undefined && this.config.hostControl?.enabled !== false) await this.authorizeHostByDefault()
   }
 

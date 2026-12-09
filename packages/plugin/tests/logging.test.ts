@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { SafeLogger, type LogLevel } from '../src/logging.js'
+import { createClientLogger, setClientDebug } from '../src/client/logger.js'
 
 describe('live debug logging', () => {
   it('applies threshold changes to the existing logger and retains redaction', () => {
@@ -28,5 +29,54 @@ describe('live debug logging', () => {
     expect(line).not.toContain('p2')
     expect(line).not.toContain('c1')
     expect(line).not.toContain('k1')
+  })
+
+  it('redacts pairing, verification, ticket, account and path fields', () => {
+    const sink = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const logger = new SafeLogger(sink, 'info')
+    logger.info('enrollment', {
+      pairingCode: 'ABCD-EFGH',
+      verificationCode: '00123456',
+      ticket: 'one-time-ticket',
+      account: 'user@example.com',
+      url: 'https://example.com/secret',
+      path: 'C:\\Users\\alice\\project',
+      deviceId: '0198-visible',
+    })
+    const line = sink.info.mock.calls[0]?.[0] ?? ''
+    expect(line).toContain('0198-visible')
+    for (const leaked of ['ABCD-EFGH', '00123456', 'one-time-ticket', 'user@example.com', 'example.com/secret', 'alice']) {
+      expect(line).not.toContain(leaked)
+    }
+  })
+})
+
+describe('client console logger', () => {
+  it('gates debug behind the opt-in flag and prefixes every line', () => {
+    const previousInfo = console.info
+    const previousDebug = console.debug
+    const info = vi.fn()
+    const debug = vi.fn()
+    console.info = info
+    console.debug = debug
+    try {
+      setClientDebug(false)
+      const quiet = createClientLogger('unit')
+      quiet.info('ready', { deviceId: 'visible-id' })
+      quiet.debug('trace', { accessToken: 'secret-token' })
+      expect(info).toHaveBeenCalledOnce()
+      expect(info.mock.calls[0]?.[0]).toBe('[ds-harness-remote] unit: ready')
+      expect(JSON.stringify(info.mock.calls[0])).toContain('visible-id')
+      expect(debug).not.toHaveBeenCalled()
+      setClientDebug(true)
+      quiet.debug('trace', { accessToken: 'secret-token', attempt: 2 })
+      expect(debug).toHaveBeenCalledOnce()
+      expect(JSON.stringify(debug.mock.calls[0])).not.toContain('secret-token')
+      expect(JSON.stringify(debug.mock.calls[0])).toContain('attempt')
+    } finally {
+      console.info = previousInfo
+      console.debug = previousDebug
+      setClientDebug(false)
+    }
   })
 })

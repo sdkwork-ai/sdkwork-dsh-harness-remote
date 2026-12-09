@@ -424,8 +424,47 @@
     });
   }
 
+  // packages/plugin/src/client/logger.ts
+  var PREFIX = "[ds-harness-remote]", DEBUG_STORAGE_KEY = "ds-harness-remote:debug", secretKey = /authorization|cookie|token|secret|password|passphrase|credential|apiKey|private|shared|ciphertext|payload|prompt|source|workspace|output|registrationCode|deviceCode|pairingCode|verificationCode|ticket|relayTicket|sdp|candidate|account|url|path|email|phone/i;
+  function readDebugFlag() {
+    try {
+      if (globalThis.__DS_HARNESS_REMOTE_DEBUG__ === !0) return !0;
+    } catch {
+    }
+    try {
+      if (typeof localStorage < "u" && localStorage.getItem(DEBUG_STORAGE_KEY) === "1") return !0;
+    } catch {
+    }
+    try {
+      if (typeof location < "u" && new URLSearchParams(location.search).get("dshRemoteDebug") === "1") return !0;
+    } catch {
+    }
+    return !1;
+  }
+  var debugEnabled = readDebugFlag();
+  function redact(value, key = "") {
+    return secretKey.test(key) ? "[REDACTED]" : Array.isArray(value) ? value.map((item) => redact(item)) : typeof value != "object" || value === null ? value : Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, redact(child, childKey)]));
+  }
+  function createClientLogger(scope = "client") {
+    let write = (level, event, fields) => {
+      if (level === "debug" && !debugEnabled) return;
+      let line = `${PREFIX} ${scope}: ${event}`, payload = fields === void 0 ? [] : [redact(fields)], consoleFor = level === "debug" ? console.debug : console[level];
+      try {
+        consoleFor.call(console, line, ...payload);
+      } catch {
+      }
+    };
+    return {
+      debug: (event, fields) => write("debug", event, fields),
+      info: (event, fields) => write("info", event, fields),
+      warn: (event, fields) => write("warn", event, fields),
+      error: (event, fields) => write("error", event, fields),
+      enabled: (level) => level !== "debug" || debugEnabled
+    };
+  }
+
   // packages/plugin/src/client.ts
-  var clientModuleId = "ds-harness-remote", controlRouteBackoffStepsMs = [1e3, 2e3, 5e3, 1e4, 3e4], tokenSyncIntervalMs = 5e3, isHostcTunnel = /\.(?:hostc|tun|tun-test)\.4ba\.io\.?$/.test(page.location?.hostname ?? ""), originalPluginFetch = page.fetch, lanOrigin = page.location?.protocol === "http:" && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(page.location.hostname), verifiedLanOrigin = !1, readyPluginSessions, pluginSessions = new Promise((resolve) => {
+  var clientModuleId = "ds-harness-remote", controlRouteBackoffStepsMs = [1e3, 2e3, 5e3, 1e4, 3e4], tokenSyncIntervalMs = 5e3, log = createClientLogger("client"), isHostcTunnel = /\.(?:hostc|tun|tun-test)\.4ba\.io\.?$/.test(page.location?.hostname ?? ""), originalPluginFetch = page.fetch, lanOrigin = page.location?.protocol === "http:" && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(page.location.hostname), verifiedLanOrigin = !1, readyPluginSessions, pluginSessions = new Promise((resolve) => {
     readyPluginSessions = resolve;
   }), pluginRouteFetch = !isHostcTunnel && typeof originalPluginFetch == "function" && typeof pageDocument < "u" ? createPluginRouteFetch(originalPluginFetch.bind(page), pageDocument.baseURI, {
     beforeResponse: createPluginRouteCatalogGuard(() => pluginSessions),
@@ -457,7 +496,7 @@
       let module = { exports: {} }, inject = ["connection", "sessions"];
       function apply(ctx) {
         if (page.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__) return;
-        page.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__ = !0, readyPluginSessions(ctx.sessions), ctx.effect(() => () => {
+        page.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__ = !0, log.info("client activated", { hostcTunnel: isHostcTunnel, lanOrigin, debug: log.enabled("debug") }), readyPluginSessions(ctx.sessions), ctx.effect(() => () => {
           page.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__ = !1;
         }, "ds-harness-remote: client singleton"), ctx.effect(() => () => {
           pluginRouteFetch !== void 0 && page.fetch === pluginRouteFetch && (page.fetch = originalPluginFetch);
@@ -482,7 +521,9 @@
           url: STATUS_STREAM_PATH.slice(1),
           readStatus: () => control("status"),
           onFallback: (reason) => {
-            console.warn("ds-harness-remote: status event stream unavailable, polling status instead:", reason);
+            log.warn("status event stream unavailable; polling status instead", {
+              reason
+            });
           }
         });
         ctx.inject(["fileUpload"], (uploadContext) => {
@@ -493,7 +534,11 @@
           );
         }), ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), "ds-harness-remote: carrier recovery"), ctx.inject(["sdkworkTokenManager"], (tokenCtx) => {
           let manager = tokenCtx.get("sdkworkTokenManager");
-          if (manager === void 0) return;
+          if (manager === void 0) {
+            log.warn("sdkworkTokenManager unavailable; device registration waits");
+            return;
+          }
+          log.info("sdkworkTokenManager available");
           let lastKey = "\0", pushing = !1, sync = async () => {
             if (pushing) return;
             let authToken = manager.getAuthToken?.()?.trim() ?? "", accessToken = manager.getAccessToken?.()?.trim() ?? "", key = `${authToken}
@@ -502,9 +547,19 @@ ${accessToken}`;
               lastKey = key, pushing = !0;
               try {
                 let tokens = authToken.length > 0 && accessToken.length > 0 ? { authToken, accessToken } : void 0;
-                await control("account.tokens.set", tokens ?? { clear: !0 });
+                log.info("IAM session forwarding", {
+                  authenticated: tokens !== void 0,
+                  hasAuth: authToken.length > 0,
+                  hasAccess: accessToken.length > 0
+                }), await control("account.tokens.set", tokens ?? { clear: !0 }), log.info("IAM session forwarded", { authenticated: tokens !== void 0 });
               } catch (reason) {
-                if (lastKey = "\0", !(reason instanceof ControlRouteUnavailableError) && !(reason instanceof Error)) return;
+                lastKey = "\0";
+                let code = reason instanceof Error && "code" in reason && typeof reason.code == "string" ? reason.code : reason instanceof ControlRouteUnavailableError ? "CONTROL_ROUTE_UNAVAILABLE" : "UNKNOWN";
+                log.warn("IAM session forward failed; retrying", {
+                  code,
+                  retryable: !0,
+                  retryInMs: tokenSyncIntervalMs
+                });
               } finally {
                 pushing = !1;
               }

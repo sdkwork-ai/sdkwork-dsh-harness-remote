@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { generateKeyPair } from '@dsh-remote/crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { IdentityStore, type HostIdentity } from '../src/identity-store.js'
+import type { SafeLogger } from '../src/logging.js'
 import { ClientServerApi, HostServerApi } from '../src/server-api.js'
 import { ServerCredentialStore } from '../src/server-credentials.js'
 
@@ -128,10 +129,13 @@ describe('HostServerApi', () => {
     const identity = hostIdentity()
     const serverUrl = 'https://dsh.r2049.cn'
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(json(tokens()))
-    const api = new HostServerApi(serverUrl, new ServerCredentialStore(directory), fetchMock)
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const api = new HostServerApi(serverUrl, new ServerCredentialStore(directory), fetchMock, 'host', [], logger as unknown as SafeLogger)
 
     await expect(api.authorizeWithIamSession(identity)).rejects.toMatchObject({ code: 'IAM_SESSION_REQUIRED' })
     expect(fetchMock).not.toHaveBeenCalled()
+    expect(logger.warn).toHaveBeenCalledWith('device registration skipped: IAM session unavailable',
+      expect.objectContaining({ code: 'IAM_SESSION_REQUIRED' }))
     await expect(api.authorizeWithSdkworkTokens(identity, {
       authToken: 'iam-auth-token',
       accessToken: 'iam-access-token',
@@ -143,6 +147,12 @@ describe('HostServerApi', () => {
       Authorization: 'Bearer iam-auth-token',
       'Access-Token': 'iam-access-token',
     })
+    expect(logger.info).toHaveBeenCalledWith('device registration accepted', expect.objectContaining({
+      deviceId: expect.any(String),
+      expiresAt: expect.any(Number),
+    }))
+    expect(JSON.stringify(logger.info.mock.calls)).not.toContain('iam-auth-token')
+    expect(JSON.stringify(logger.info.mock.calls)).not.toContain('iam-access-token')
   })
 
   it('reports a directory refresh lock without making an authentication request', async () => {

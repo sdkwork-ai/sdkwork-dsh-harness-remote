@@ -228,6 +228,7 @@ assert.doesNotMatch(
 assert.match(clientBundle, /account\.tokens\.set/, 'browser client must forward the SDKWork IAM session to the Host')
 assert.match(clientBundle, /sdkworkTokenManager/, 'browser client must read the shared SDKWork token manager service')
 assert.match(clientBundle, /__DS_HARNESS_REMOTE_CLIENT_ACTIVE__/, 'browser client must keep its singleton guard')
+assert.ok(clientBundle.includes('[ds-harness-remote]'), 'browser client console logs must keep the canonical plugin prefix')
 assert.doesNotMatch(
   clientBundle,
   /plugins\.row\.config|plugins\.bundle\.config|plugins\.detail\.actions/,

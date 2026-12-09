@@ -10,6 +10,7 @@ import {
 } from './server-credentials.js'
 import { uuidV7 } from './ids.js'
 import { normalizeServerUrl } from './config.js'
+import type { SafeLogger } from './logging.js'
 import { SafeCodedError } from './safe-error.js'
 import { PLUGIN_VERSION } from './version.js'
 
@@ -113,6 +114,7 @@ export class HostServerApi {
     private readonly fetchImplementation: FetchImplementation = fetch,
     private readonly role: 'host' | 'client' = 'host',
     httpServerAllowlist: readonly string[] = [],
+    private readonly logger?: SafeLogger,
   ) {
     this.baseUrl = normalizeServerUrl(serverUrl, httpServerAllowlist)
   }
@@ -289,8 +291,19 @@ export class HostServerApi {
     recoverIdentity?: (reset: AuthorizationReset) => Promise<HostIdentity>,
   ): Promise<DeviceAuthorization> {
     if (!this.hasIamSession()) {
+      this.logger?.warn('device registration skipped: IAM session unavailable', {
+        code: 'IAM_SESSION_REQUIRED',
+        deviceId: shortId(identity.deviceId),
+        role: this.role,
+      })
       throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
     }
+    const startedAt = Date.now()
+    this.logger?.info('device registration started', {
+      deviceId: shortId(identity.deviceId),
+      role: this.role,
+      server: this.safeServerLabel(),
+    })
     this.bindIdentity(identity)
     const epoch = this.credentialsEpoch
     const generation = await this.store.authorizationGeneration()
@@ -304,6 +317,12 @@ export class HostServerApi {
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation)
       await this.register(replacement.identity, replacement.epoch, replacement.generation)
     }
+    this.logger?.info('device registration completed', {
+      deviceId: shortId(identity.deviceId),
+      role: this.role,
+      authorizationMethod: 'iam_session',
+      elapsedMs: Date.now() - startedAt,
+    })
     return { method: 'iam_session' }
   }
 
@@ -481,6 +500,12 @@ export class HostServerApi {
     allowRecoveredRotation = true,
   ): Promise<ServerCredentials> {
     this.assertCredentialsEpoch(epoch)
+    const startedAt = Date.now()
+    this.logger?.debug('device token refresh started', {
+      deviceId: shortId(identity.deviceId),
+      role: this.role,
+      phase: 'credential_refresh',
+    })
     let tokens: TokenPair
     try {
       const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/refresh`, {
@@ -499,6 +524,14 @@ export class HostServerApi {
             if (allowRecoveredRotation) return this.rotateCredentials(identity, latest, epoch, false)
           }
         }
+        this.logger?.warn('device token refresh failed', {
+          deviceId: shortId(identity.deviceId),
+          code: error.code,
+          ...(error.status === undefined ? {} : { status: error.status }),
+          retryable: error.retryable,
+          phase: 'credential_refresh',
+          elapsedMs: Date.now() - startedAt,
+        })
         throw new ServerApiError(error.code, error.message, error.retryable, error.status, 'credential_refresh', error.reason)
       }
       throw error
@@ -507,6 +540,12 @@ export class HostServerApi {
     const saved = await this.store.save({
       ...stored,
       ...validateTokens(tokens),
+    })
+    this.logger?.debug('device token refresh succeeded', {
+      deviceId: shortId(identity.deviceId),
+      rotated: saved.refreshToken !== stored.refreshToken,
+      phase: 'credential_refresh',
+      elapsedMs: Date.now() - startedAt,
     })
     // WHY: Self-hosted refresh response recovery returns the original successor
     // pair, whose accessTokenExpiresAt may already have elapsed while its
@@ -647,6 +686,12 @@ export class HostServerApi {
       let credentials = stored
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 30_000) {
         if (stored.refreshTokenExpiresAt <= now) {
+          this.logger?.warn('device token expired; re-authorization required', {
+            deviceId: shortId(identity.deviceId),
+            code: 'ACCOUNT_AUTH_REQUIRED',
+            reason: 'refresh_token_expired',
+            phase,
+          })
           throw new ServerApiError('ACCOUNT_AUTH_REQUIRED', 'Device refresh token expired. Authorize this device again.', false,
             undefined, phase, 'refresh_token_expired')
         }
@@ -683,23 +728,52 @@ export class HostServerApi {
   ): Promise<void> {
     const session = this.iamSession
     if (session === undefined) {
+      this.logger?.warn('device registration skipped: IAM session unavailable', {
+        code: 'IAM_SESSION_REQUIRED',
+        deviceId: shortId(identity.deviceId),
+        role: this.role,
+      })
       throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
     }
     this.assertCredentialsEpoch(epoch)
-    const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
-      method: 'POST',
-      body: JSON.stringify({
-        v: 1,
-        device: this.deviceDescriptor(identity),
-      }),
-    }, undefined, undefined, {
-      Authorization: `Bearer ${session.authToken}`,
-      'Access-Token': session.accessToken,
-    })
-    const tokens = unwrapIamResponse<unknown>(body)
-    await this.saveTokens(identity, epoch, generation, validateTokens(tokens), {
-      authorizationMethod: 'iam_session',
-    })
+    const startedAt = Date.now()
+    try {
+      const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
+        method: 'POST',
+        body: JSON.stringify({
+          v: 1,
+          device: this.deviceDescriptor(identity),
+        }),
+      }, undefined, undefined, {
+        Authorization: `Bearer ${session.authToken}`,
+        'Access-Token': session.accessToken,
+      })
+      const tokens = unwrapIamResponse<unknown>(body)
+      const validated = validateTokens(tokens)
+      this.logger?.info('device registration accepted', {
+        deviceId: shortId(identity.deviceId),
+        role: this.role,
+        expiresAt: validated.accessTokenExpiresAt,
+        refreshExpiresAt: validated.refreshTokenExpiresAt,
+        elapsedMs: Date.now() - startedAt,
+      })
+      await this.saveTokens(identity, epoch, generation, validated, {
+        authorizationMethod: 'iam_session',
+      })
+    } catch (error) {
+      const code = error instanceof ServerApiError ? error.code : 'INTERNAL_ERROR'
+      const status = error instanceof ServerApiError ? error.status : undefined
+      const retryable = error instanceof ServerApiError ? error.retryable : false
+      this.logger?.warn('device registration rejected', {
+        deviceId: shortId(identity.deviceId),
+        role: this.role,
+        code,
+        ...(status === undefined ? {} : { status }),
+        retryable,
+        elapsedMs: Date.now() - startedAt,
+      })
+      throw error
+    }
   }
 
   private deviceDescriptor(identity: HostIdentity): Record<string, unknown> {
@@ -734,6 +808,11 @@ export class HostServerApi {
         deviceId: identity.deviceId,
         ...authorization,
         ...tokens,
+      })
+      this.logger?.debug('device enrollment saved', {
+        deviceId: shortId(identity.deviceId),
+        method: authorization.authorizationMethod,
+        role: this.role,
       })
     })
   }
@@ -824,6 +903,15 @@ export class HostServerApi {
     if (this.identity === undefined) throw new ServerApiError('IDENTITY_INVALID', 'The device identity is not loaded.', false)
     return this.identity
   }
+
+  /** Origin-only label for logs; never includes credentials or a path. */
+  private safeServerLabel(): string {
+    try {
+      return new URL(this.baseUrl).origin
+    } catch {
+      return 'invalid'
+    }
+  }
 }
 
 function isOAuthEntryPath(value: unknown): value is string {
@@ -837,8 +925,14 @@ function invalidOAuthProviders(): ServerApiError {
 }
 
 export class ClientServerApi extends HostServerApi {
-  constructor(serverUrl: string, store: ServerCredentialStore, fetchImplementation: FetchImplementation = fetch, httpServerAllowlist: readonly string[] = []) {
-    super(serverUrl, store, fetchImplementation, 'client', httpServerAllowlist)
+  constructor(
+    serverUrl: string,
+    store: ServerCredentialStore,
+    fetchImplementation: FetchImplementation = fetch,
+    httpServerAllowlist: readonly string[] = [],
+    logger?: SafeLogger,
+  ) {
+    super(serverUrl, store, fetchImplementation, 'client', httpServerAllowlist, logger)
   }
 
   async discoverPeerGateway(hostId: string, signal?: AbortSignal): Promise<string> {
@@ -878,6 +972,10 @@ function isErrorEnvelope(value: unknown): value is ErrorEnvelope {
   const fields = error as Record<string, unknown>
   return typeof fields.code === 'string' && fields.code.length > 0
     && typeof fields.message === 'string' && typeof fields.retryable === 'boolean'
+}
+
+function shortId(value: string): string {
+  return value.length <= 12 ? value : `${value.slice(0, 8)}…${value.slice(-4)}`
 }
 
 /**

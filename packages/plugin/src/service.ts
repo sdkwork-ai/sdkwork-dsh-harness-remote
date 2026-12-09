@@ -341,7 +341,7 @@ export class HostPluginRuntime {
       )
     }, this.logger)
     if (config.serverUrl !== undefined) {
-      this.serverApi = new HostServerApi(config.serverUrl, new ServerCredentialStore(identities.directory), fetch, 'host', config.httpServerAllowlist)
+      this.serverApi = new HostServerApi(config.serverUrl, new ServerCredentialStore(identities.directory), fetch, 'host', config.httpServerAllowlist, logger)
     }
   }
 
@@ -540,20 +540,45 @@ export class HostPluginRuntime {
     }
     if (tokens === undefined) {
       this.serverApi.setIamSession(undefined)
+      this.logger.info('IAM session cleared; device credentials retained', {
+        role: 'host',
+        deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
+      })
       return
     }
     this.serverApi.setIamSession(tokens)
+    this.logger.debug('IAM session received', {
+      role: 'host',
+      deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
+      authenticated: true,
+    })
     if (await this.serverApi.hasStoredAuthorization()) {
+      this.logger.debug('device registration skipped: already authorized', {
+        role: 'host',
+        deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
+      })
       this.serverConnection?.reconnect()
       return
     }
-    const authorization = await this.serverApi.authorizeWithIamSession(
-      this.currentIdentity(),
-      reset => this.recoverHostIdentity(reset),
-    )
-    this.serverConnection?.reconnect()
-    this.logger.info('Host authorized with the SDKWork IAM session')
-    void authorization
+    try {
+      const authorization = await this.serverApi.authorizeWithIamSession(
+        this.currentIdentity(),
+        reset => this.recoverHostIdentity(reset),
+      )
+      this.serverConnection?.reconnect()
+      this.logger.info('Host authorized with the SDKWork IAM session', {
+        role: 'host',
+        method: authorization.method,
+        deviceId: shortId(this.currentIdentity().deviceId),
+      })
+    } catch (error) {
+      this.logger.warn('Host device registration failed', {
+        role: 'host',
+        code: error instanceof ServerApiError ? error.code : 'INTERNAL_ERROR',
+        retryable: error instanceof ServerApiError ? error.retryable : false,
+      })
+      throw error
+    }
   }
 
   private async recoverHostIdentity(reset: AuthorizationReset): Promise<HostIdentity> {

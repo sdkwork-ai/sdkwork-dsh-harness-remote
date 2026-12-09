@@ -70931,10 +70931,11 @@ var PLUGIN_VERSION = "0.6.10";
 var TERMINAL_CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
 var IAM_DEVICE_AUTHORITY_PATH = "/app/v3/api/ai/devices";
 var HostServerApi = class {
-  constructor(serverUrl, store, fetchImplementation = fetch, role2 = "host", httpServerAllowlist = []) {
+  constructor(serverUrl, store, fetchImplementation = fetch, role2 = "host", httpServerAllowlist = [], logger2) {
     this.store = store;
     this.fetchImplementation = fetchImplementation;
     this.role = role2;
+    this.logger = logger2;
     this.baseUrl = normalizeServerUrl(serverUrl, httpServerAllowlist);
   }
   baseUrl;
@@ -71102,8 +71103,19 @@ var HostServerApi = class {
    */
   async authorizeWithIamSession(identity3, recoverIdentity) {
     if (!this.hasIamSession()) {
+      this.logger?.warn("device registration skipped: IAM session unavailable", {
+        code: "IAM_SESSION_REQUIRED",
+        deviceId: shortId(identity3.deviceId),
+        role: this.role
+      });
       throw new ServerApiError("IAM_SESSION_REQUIRED", "Sign in through the application before authorizing this device.", false);
     }
+    const startedAt = Date.now();
+    this.logger?.info("device registration started", {
+      deviceId: shortId(identity3.deviceId),
+      role: this.role,
+      server: this.safeServerLabel()
+    });
     this.bindIdentity(identity3);
     const epoch = this.credentialsEpoch;
     const generation = await this.store.authorizationGeneration();
@@ -71114,6 +71126,12 @@ var HostServerApi = class {
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation);
       await this.register(replacement.identity, replacement.epoch, replacement.generation);
     }
+    this.logger?.info("device registration completed", {
+      deviceId: shortId(identity3.deviceId),
+      role: this.role,
+      authorizationMethod: "iam_session",
+      elapsedMs: Date.now() - startedAt
+    });
     return { method: "iam_session" };
   }
   /**
@@ -71263,6 +71281,12 @@ var HostServerApi = class {
   }
   async rotateCredentials(identity3, stored, epoch, allowRecoveredRotation = true) {
     this.assertCredentialsEpoch(epoch);
+    const startedAt = Date.now();
+    this.logger?.debug("device token refresh started", {
+      deviceId: shortId(identity3.deviceId),
+      role: this.role,
+      phase: "credential_refresh"
+    });
     let tokens;
     try {
       const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/refresh`, {
@@ -71279,6 +71303,14 @@ var HostServerApi = class {
             if (allowRecoveredRotation) return this.rotateCredentials(identity3, latest, epoch, false);
           }
         }
+        this.logger?.warn("device token refresh failed", {
+          deviceId: shortId(identity3.deviceId),
+          code: error62.code,
+          ...error62.status === void 0 ? {} : { status: error62.status },
+          retryable: error62.retryable,
+          phase: "credential_refresh",
+          elapsedMs: Date.now() - startedAt
+        });
         throw new ServerApiError(error62.code, error62.message, error62.retryable, error62.status, "credential_refresh", error62.reason);
       }
       throw error62;
@@ -71287,6 +71319,12 @@ var HostServerApi = class {
     const saved = await this.store.save({
       ...stored,
       ...validateTokens(tokens)
+    });
+    this.logger?.debug("device token refresh succeeded", {
+      deviceId: shortId(identity3.deviceId),
+      rotated: saved.refreshToken !== stored.refreshToken,
+      phase: "credential_refresh",
+      elapsedMs: Date.now() - startedAt
     });
     if (allowRecoveredRotation && saved.accessTokenExpiresAt <= Date.now() + 3e4 && saved.refreshToken !== stored.refreshToken && saved.refreshTokenExpiresAt > Date.now()) {
       return this.rotateCredentials(identity3, saved, epoch, false);
@@ -71404,6 +71442,12 @@ var HostServerApi = class {
       let credentials = stored;
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 3e4) {
         if (stored.refreshTokenExpiresAt <= now) {
+          this.logger?.warn("device token expired; re-authorization required", {
+            deviceId: shortId(identity3.deviceId),
+            code: "ACCOUNT_AUTH_REQUIRED",
+            reason: "refresh_token_expired",
+            phase
+          });
           throw new ServerApiError(
             "ACCOUNT_AUTH_REQUIRED",
             "Device refresh token expired. Authorize this device again.",
@@ -71437,23 +71481,52 @@ var HostServerApi = class {
   async register(identity3, epoch, generation) {
     const session2 = this.iamSession;
     if (session2 === void 0) {
+      this.logger?.warn("device registration skipped: IAM session unavailable", {
+        code: "IAM_SESSION_REQUIRED",
+        deviceId: shortId(identity3.deviceId),
+        role: this.role
+      });
       throw new ServerApiError("IAM_SESSION_REQUIRED", "Sign in through the application before authorizing this device.", false);
     }
     this.assertCredentialsEpoch(epoch);
-    const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
-      method: "POST",
-      body: JSON.stringify({
-        v: 1,
-        device: this.deviceDescriptor(identity3)
-      })
-    }, void 0, void 0, {
-      Authorization: `Bearer ${session2.authToken}`,
-      "Access-Token": session2.accessToken
-    });
-    const tokens = unwrapIamResponse(body);
-    await this.saveTokens(identity3, epoch, generation, validateTokens(tokens), {
-      authorizationMethod: "iam_session"
-    });
+    const startedAt = Date.now();
+    try {
+      const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
+        method: "POST",
+        body: JSON.stringify({
+          v: 1,
+          device: this.deviceDescriptor(identity3)
+        })
+      }, void 0, void 0, {
+        Authorization: `Bearer ${session2.authToken}`,
+        "Access-Token": session2.accessToken
+      });
+      const tokens = unwrapIamResponse(body);
+      const validated = validateTokens(tokens);
+      this.logger?.info("device registration accepted", {
+        deviceId: shortId(identity3.deviceId),
+        role: this.role,
+        expiresAt: validated.accessTokenExpiresAt,
+        refreshExpiresAt: validated.refreshTokenExpiresAt,
+        elapsedMs: Date.now() - startedAt
+      });
+      await this.saveTokens(identity3, epoch, generation, validated, {
+        authorizationMethod: "iam_session"
+      });
+    } catch (error62) {
+      const code = error62 instanceof ServerApiError ? error62.code : "INTERNAL_ERROR";
+      const status2 = error62 instanceof ServerApiError ? error62.status : void 0;
+      const retryable = error62 instanceof ServerApiError ? error62.retryable : false;
+      this.logger?.warn("device registration rejected", {
+        deviceId: shortId(identity3.deviceId),
+        role: this.role,
+        code,
+        ...status2 === void 0 ? {} : { status: status2 },
+        retryable,
+        elapsedMs: Date.now() - startedAt
+      });
+      throw error62;
+    }
   }
   deviceDescriptor(identity3) {
     return {
@@ -71477,6 +71550,11 @@ var HostServerApi = class {
         deviceId: identity3.deviceId,
         ...authorization,
         ...tokens
+      });
+      this.logger?.debug("device enrollment saved", {
+        deviceId: shortId(identity3.deviceId),
+        method: authorization.authorizationMethod,
+        role: this.role
       });
     });
   }
@@ -71557,6 +71635,14 @@ var HostServerApi = class {
     if (this.identity === void 0) throw new ServerApiError("IDENTITY_INVALID", "The device identity is not loaded.", false);
     return this.identity;
   }
+  /** Origin-only label for logs; never includes credentials or a path. */
+  safeServerLabel() {
+    try {
+      return new URL(this.baseUrl).origin;
+    } catch {
+      return "invalid";
+    }
+  }
 };
 function isOAuthEntryPath(value) {
   return typeof value === "string" && /^\/api\/v1\/auth\/[^\s\\#]*$/.test(value) && !TERMINAL_CONTROL_CHARACTERS.test(value) && !value.split("?")[0]?.split("/").some((segment) => segment === "." || segment === ".." || /%/u.test(segment));
@@ -71565,8 +71651,8 @@ function invalidOAuthProviders() {
   return new ServerApiError("INVALID_MESSAGE", "The Server returned an invalid OAuth provider list.", false);
 }
 var ClientServerApi = class extends HostServerApi {
-  constructor(serverUrl, store, fetchImplementation = fetch, httpServerAllowlist = []) {
-    super(serverUrl, store, fetchImplementation, "client", httpServerAllowlist);
+  constructor(serverUrl, store, fetchImplementation = fetch, httpServerAllowlist = [], logger2) {
+    super(serverUrl, store, fetchImplementation, "client", httpServerAllowlist, logger2);
   }
   async discoverPeerGateway(hostId, signal) {
     const lane = await this.discoverGatewayLane("/api/v1/routing/hosts/" + encodeURIComponent(hostId), signal);
@@ -71600,6 +71686,9 @@ function isErrorEnvelope(value) {
   if (typeof error62 !== "object" || error62 === null || Array.isArray(error62)) return false;
   const fields = error62;
   return typeof fields.code === "string" && fields.code.length > 0 && typeof fields.message === "string" && typeof fields.retryable === "boolean";
+}
+function shortId(value) {
+  return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026${value.slice(-4)}`;
 }
 function normalizeErrorEnvelope(value, status2) {
   if (isErrorEnvelope(value)) return value;
@@ -74659,7 +74748,7 @@ function fail(error62) {
     }
   };
 }
-function shortId(value) {
+function shortId2(value) {
   return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026${value.slice(-4)}`;
 }
 async function waitForCodexFrames(stream, signal) {
@@ -81739,7 +81828,7 @@ var ClientConnection = class {
       const rtcFactory = this.context.config.forceRelay ? void 0 : await this.context.rtcFactoryProvider({ routeTargets: [gatewayBaseUrl] }).catch(() => void 0);
       if (!this.context.config.forceRelay && rtcFactory === void 0) {
         this.context.logger.warn("remote Harness WebRTC backend unavailable; using relay", {
-          targetDeviceId: shortId(target3.deviceId)
+          targetDeviceId: shortId2(target3.deviceId)
         });
       }
       const createTransport = (attempt, hooks = {}) => new AdaptiveTransport(
@@ -81763,13 +81852,13 @@ var ClientConnection = class {
           },
           onWebRtcFallback: (error62, diagnostics) => {
             this.context.logger.warn(attempt === "direct" ? "remote Harness direct WebRTC failed; trying TURN" : "remote Harness TURN WebRTC failed; using relay", {
-              targetDeviceId: shortId(target3.deviceId),
+              targetDeviceId: shortId2(target3.deviceId),
               attempt,
               reason: diagnosticReason(error62)
             });
             if (diagnostics !== void 0) {
               this.context.logger.debug("remote Harness WebRTC fallback diagnostics", {
-                targetDeviceId: shortId(target3.deviceId),
+                targetDeviceId: shortId2(target3.deviceId),
                 attempt,
                 ...webrtcDiagnosticsLogFields(diagnostics)
               });
@@ -81813,7 +81902,7 @@ var ClientConnection = class {
       );
       const connectionDetails = await connectedTransport.connectionDetails().catch(() => void 0);
       this.context.logger.info("remote Harness transport ready", {
-        targetDeviceId: shortId(target3.deviceId),
+        targetDeviceId: shortId2(target3.deviceId),
         transport: connectedClient.getStats().mode,
         ...connectionDetails === void 0 ? {} : {
           preferredTransports: connectionDetails.preferredTransports,
@@ -81823,7 +81912,7 @@ var ClientConnection = class {
       });
       if (connectionDetails?.webRtc?.diagnostics !== void 0) {
         this.context.logger.debug("remote Harness transport diagnostics", {
-          targetDeviceId: shortId(target3.deviceId),
+          targetDeviceId: shortId2(target3.deviceId),
           ...webrtcDiagnosticsLogFields(connectionDetails.webRtc.diagnostics)
         });
       }
@@ -90337,7 +90426,7 @@ var ClientModeRuntime = class {
     const identity3 = await this.ensureIdentity();
     this.gatewaySwitch.install();
     this.logger.info("client remote-mode identity ready", {
-      deviceId: shortId(identity3.deviceId),
+      deviceId: shortId2(identity3.deviceId),
       fingerprint: identity3.fingerprint
     });
     if (this.config.hostControl?.enabled !== false && this.host !== void 0 && this.server.hasStoredAuthorization !== void 0) {
@@ -90362,14 +90451,41 @@ var ClientModeRuntime = class {
    */
   async adoptSdkworkTokens(tokens) {
     this.server.setIamSession?.(tokens);
-    if (tokens === void 0 || this.closed || !this.started) return;
-    if (await this.server.hasStoredAuthorization()) return;
+    if (tokens === void 0 || this.closed || !this.started) {
+      this.logger.debug("IAM session not adopted by client runtime", {
+        role: "client",
+        authenticated: tokens !== void 0,
+        started: this.started,
+        closed: this.closed
+      });
+      return;
+    }
+    if (await this.server.hasStoredAuthorization()) {
+      this.logger.debug("client device registration skipped: already authorized", {
+        role: "client",
+        deviceId: this.identity === void 0 ? void 0 : shortId2(this.identity.deviceId)
+      });
+      return;
+    }
     const client = await this.ensureIdentity();
-    await this.server.authorizeWithIamSession(client, async (authorizationReset) => {
-      this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset });
-      this.server.bindIdentity(this.identity);
-      return this.identity;
-    });
+    try {
+      await this.server.authorizeWithIamSession(client, async (authorizationReset) => {
+        this.identity = await this.identities.reset(this.config.deviceName, { authorizationReset });
+        this.server.bindIdentity(this.identity);
+        return this.identity;
+      });
+      this.logger.info("client device registered with the SDKWork IAM session", {
+        role: "client",
+        deviceId: shortId2(client.deviceId)
+      });
+    } catch (error62) {
+      this.logger.warn("client device registration failed", {
+        role: "client",
+        deviceId: shortId2(client.deviceId),
+        code: safeErrorCode(error62)
+      });
+      throw error62;
+    }
     if (this.host !== void 0 && this.config.hostControl?.enabled !== false) await this.authorizeHostByDefault();
   }
   authorizeHostByDefault() {
@@ -90641,7 +90757,7 @@ var ClientModeRuntime = class {
       if (previous !== void 0 && previous !== next) {
         await this.unpinUiRemote(previous, true).catch(() => void 0);
       }
-      this.logger.info("Harness target switched", { mode: "remote", targetDeviceId: shortId(next.target.deviceId) });
+      this.logger.info("Harness target switched", { mode: "remote", targetDeviceId: shortId2(next.target.deviceId) });
       return this.status();
     } finally {
       release(!committed);
@@ -90750,7 +90866,7 @@ var ClientModeRuntime = class {
     this.selectRemoteTarget(remote);
     const workspaceId = workspaceRecordId(workspace2.workspace);
     this.pendingWorkspaceSelection = { targetDeviceId: remote.target.deviceId, workspaceId };
-    this.logger.info("Remote workspace opened", { targetDeviceId: shortId(remote.target.deviceId) });
+    this.logger.info("Remote workspace opened", { targetDeviceId: shortId2(remote.target.deviceId) });
     return { ...this.status(), workspace: workspace2 };
   }
   async listCodexWorkspaces(targetDeviceId, signal) {
@@ -90806,7 +90922,7 @@ var ClientModeRuntime = class {
         backend: "codex",
         ...preferredSessionId === void 0 ? {} : { sessionId: preferredSessionId }
       };
-      this.logger.info("CodeX virtual workspace opened", { targetDeviceId: shortId(remote.target.deviceId) });
+      this.logger.info("CodeX virtual workspace opened", { targetDeviceId: shortId2(remote.target.deviceId) });
       return { ...this.status(), workspace: workspace2 };
     } catch (error62) {
       await virtual.close();
@@ -90896,7 +91012,7 @@ var ClientModeRuntime = class {
       await virtual.close();
       throw error62;
     }
-    this.logger.info(`${backend} virtual workspace opened`, { targetDeviceId: shortId(remote.target.deviceId) });
+    this.logger.info(`${backend} virtual workspace opened`, { targetDeviceId: shortId2(remote.target.deviceId) });
     return { ...this.status(), workspace: workspace2 };
   }
   async createCursorWorkspace(targetDeviceId, path, signal, backend = "cursor") {
@@ -90935,7 +91051,7 @@ var ClientModeRuntime = class {
         workspaceId: workspace2.workspaceId,
         backend
       };
-      this.logger.info(`${backend} virtual workspace created`, { targetDeviceId: shortId(remote.target.deviceId) });
+      this.logger.info(`${backend} virtual workspace created`, { targetDeviceId: shortId2(remote.target.deviceId) });
       return { ...this.status(), workspace: workspace2 };
     } catch (error62) {
       await virtual.close();
@@ -91338,7 +91454,7 @@ Attached workspace file: ${JSON.stringify(uploaded.path)}
       this.codexStreamBridge.closeCodexStreams(remote.client),
       remote.client.close()
     ]);
-    this.logger.warn("remote Harness transport closed", { targetDeviceId: shortId(remote.target.deviceId) });
+    this.logger.warn("remote Harness transport closed", { targetDeviceId: shortId2(remote.target.deviceId) });
     if (!this.closed && this.gatewaySwitch.status().mode === "remote") this.noteClientAuthFailure(error62);
     if (!recover || this.closed) return;
     this.reconnect.start(async (signal) => {
@@ -111876,7 +111992,7 @@ async function installOrConfigureBackend(backendId2, options = {}) {
 
 // packages/plugin/src/control-runtime.ts
 var PluginControlRuntime = class {
-  constructor(config2, identityDirectory, settings, client, host, switchServer, updates, useDefaultStorage = false, logStore) {
+  constructor(config2, identityDirectory, settings, client, host, switchServer, updates, useDefaultStorage = false, logStore, logger2) {
     this.config = config2;
     this.identityDirectory = identityDirectory;
     this.settings = settings;
@@ -111886,6 +112002,7 @@ var PluginControlRuntime = class {
     this.updates = updates;
     this.useDefaultStorage = useDefaultStorage;
     this.logStore = logStore;
+    this.logger = logger2;
   }
   logoutFlight;
   serverSwitchFlight;
@@ -112027,6 +112144,11 @@ var PluginControlRuntime = class {
         }
         await this.host?.adoptSdkworkTokens?.(tokens);
         await this.client?.adoptSdkworkTokens?.(tokens);
+        this.logger?.info("IAM session control applied", {
+          authenticated: tokens !== void 0,
+          host: this.host !== void 0,
+          client: this.client !== void 0
+        });
         return ok3({ authenticated: tokens !== void 0 });
       }
       if (this.client !== void 0) return this.client.handleControl(endpoint, payload, signal);
@@ -112039,6 +112161,10 @@ var PluginControlRuntime = class {
       }
       throw new ClientModeError("METHOD_NOT_ALLOWED", "Remote Client mode is disabled by the plugin role.");
     } catch (error62) {
+      this.logger?.warn("control request failed", {
+        endpoint,
+        code: safeErrorCode(error62)
+      });
       return fail4(error62);
     }
   }
@@ -112069,7 +112195,7 @@ var PluginControlRuntime = class {
       role: value.role
     });
     let identity3 = await identities.loadOrCreate(hostname4());
-    const api = value.role === "host" ? new HostServerApi(next.serverUrl, new ServerCredentialStore(identities.directory), fetch, "host", next.httpServerAllowlist) : new ClientServerApi(next.serverUrl, new ServerCredentialStore(identities.directory), fetch, next.httpServerAllowlist);
+    const api = value.role === "host" ? new HostServerApi(next.serverUrl, new ServerCredentialStore(identities.directory), fetch, "host", next.httpServerAllowlist, this.logger) : new ClientServerApi(next.serverUrl, new ServerCredentialStore(identities.directory), fetch, next.httpServerAllowlist, this.logger);
     let authorization;
     if (value.role === "host" && typeof value.registrationCode === "string" && value.registrationCode.trim() !== "") {
       authorization = await api.authorizeHostWithCode(identity3, value.registrationCode);
@@ -112520,6 +112646,7 @@ var PluginControlRuntime = class {
         return { status: "rejected", reason };
       }
     };
+    this.logger?.info("device logout started", { host: this.host !== void 0, client: this.client !== void 0 });
     const hostResult = await runCleanup(this.host?.clearHostAuthorization());
     const clientResult = await runCleanup(this.client?.clearClientAuthorization());
     const runtimes = [clientResult, hostResult];
@@ -112533,7 +112660,18 @@ var PluginControlRuntime = class {
       if (role2 === "host" && this.host === void 0) await store.clearPairingArtifacts();
     }));
     const failure4 = [...runtimes, ...stores].find((result) => result.status === "rejected");
-    if (failure4?.status === "rejected") throw failure4.reason;
+    if (failure4?.status === "rejected") {
+      this.logger?.warn("device logout failed", {
+        code: safeErrorCode(failure4.reason),
+        host: hostResult.status === "rejected",
+        client: clientResult.status === "rejected"
+      });
+      throw failure4.reason;
+    }
+    this.logger?.info("device logout finished", {
+      host: hostResult.status === "fulfilled",
+      client: clientResult.status === "fulfilled"
+    });
     if (this.client !== void 0 && !this.host?.hostStatus?.()?.pairingHostOnly) {
       await this.client.syncIdentityIfStarted?.();
     }
@@ -113010,7 +113148,7 @@ function safeFsErrorMessage(error62) {
 
 // packages/plugin/src/logging.ts
 var levels = ["debug", "info", "warn", "error"];
-var secretKey = /authorization|cookie|token|secret|password|passphrase|credential|apiKey|private|shared|ciphertext|payload|prompt|source|workspace|output|registrationCode|deviceCode/i;
+var secretKey = /authorization|cookie|token|secret|password|passphrase|credential|apiKey|private|shared|ciphertext|payload|prompt|source|workspace|output|registrationCode|deviceCode|pairingCode|verificationCode|ticket|relayTicket|sdp|candidate|account|url|path|email|phone/i;
 var SafeLogger = class {
   constructor(sink, threshold = "info") {
     this.sink = sink;
@@ -114454,9 +114592,9 @@ var ConnectionController = class {
     const replaced = [...this.active.values()].filter((connection2) => connection2.channel.peerDeviceId === channel.peerDeviceId || connection2.channel.security.connectionId === connectionId);
     if (replaced.length > 0) {
       this.logger?.warn("replacing active peer connection", {
-        peerDeviceId: shortId2(channel.peerDeviceId),
+        peerDeviceId: shortId3(channel.peerDeviceId),
         replacedCount: replaced.length,
-        replacedPeerDeviceIds: replaced.map((connection2) => shortId2(connection2.channel.peerDeviceId))
+        replacedPeerDeviceIds: replaced.map((connection2) => shortId3(connection2.channel.peerDeviceId))
       });
     }
     await Promise.all(replaced.map((connection2) => this.disconnect(connection2, "CONNECTION_REPLACED")));
@@ -114479,8 +114617,8 @@ var ConnectionController = class {
       throw error62;
     }
     this.logger?.info("peer connection accepted", {
-      peerDeviceId: shortId2(channel.peerDeviceId),
-      connectionId: shortId2(connectionId),
+      peerDeviceId: shortId3(channel.peerDeviceId),
+      connectionId: shortId3(connectionId),
       mode: channel.mode
     });
   }
@@ -114560,7 +114698,7 @@ var ConnectionController = class {
       await connection.channel.send(outbound);
     } catch (error62) {
       this.logger?.warn("peer message handling failed; disconnecting", {
-        peerDeviceId: shortId2(connection.channel.peerDeviceId),
+        peerDeviceId: shortId3(connection.channel.peerDeviceId),
         reason: diagnosticReason2(error62)
       });
       await this.disconnect(connection);
@@ -114581,7 +114719,7 @@ var ConnectionController = class {
       await connection.channel.send(message);
     } catch (error62) {
       this.logger?.warn("peer send failed; disconnecting", {
-        peerDeviceId: shortId2(connection.channel.peerDeviceId),
+        peerDeviceId: shortId3(connection.channel.peerDeviceId),
         messageType: message.type,
         reason: diagnosticReason2(error62)
       });
@@ -114599,8 +114737,8 @@ var ConnectionController = class {
       await connection.channel.close(code);
     }
     this.logger?.info("peer connection disconnected", {
-      peerDeviceId: shortId2(connection.channel.peerDeviceId),
-      connectionId: shortId2(connection.channel.security.connectionId),
+      peerDeviceId: shortId3(connection.channel.peerDeviceId),
+      connectionId: shortId3(connection.channel.security.connectionId),
       code: code ?? "closed",
       closedBy: detail?.closedBy ?? "host",
       ...detail?.retryable === void 0 ? {} : { retryable: detail.retryable }
@@ -114634,7 +114772,7 @@ function extractEndpoint(message) {
 function isRecord30(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-function shortId2(value) {
+function shortId3(value) {
   return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026${value.slice(-4)}`;
 }
 
@@ -115409,6 +115547,7 @@ var HostServerConnection = class {
   reconnectRequested = false;
   resumeQueued = false;
   authRecoveryAttempted = false;
+  attempt = 0;
   rtcFactory;
   negotiatedCapabilities = ["transport.relay"];
   controlFrameLimits = {};
@@ -115549,6 +115688,15 @@ var HostServerConnection = class {
     if (this.stopped) return;
     const offeredCapabilities = this.rtcFactoryProvider === void 0 || this.config.forceRelay ? [RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, "transport.relay", "transport.relay.attach", ...this.hostCapabilities()] : [WEBRTC_RESUME_CAPABILITY, RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, "transport.lan", "transport.p2p", "transport.turn", "transport.relay", "transport.relay.attach", ...this.hostCapabilities()];
     const recoveryTickets = [...this.tunnels.values()].flatMap((tunnel) => tunnel.lease?.recoveryTicket() ?? []).slice(0, 64);
+    const attempt = ++this.attempt;
+    this.logger.debug("server control connect started", {
+      attempt,
+      reconnect: attempt > 1,
+      server: safeOrigin(gatewayBaseUrl),
+      capabilities: offeredCapabilities.length,
+      recoveryCount: recoveryTickets.length,
+      forceRelay: this.config.forceRelay
+    });
     let socket;
     try {
       socket = this.createWebSocket(websocketUrl2(gatewayBaseUrl));
@@ -115565,6 +115713,7 @@ var HostServerConnection = class {
     let retainOnClose = false;
     let invalidControl = false;
     let socketError;
+    let helloStartedAt;
     let messageQueue = Promise.resolve();
     await new Promise((resolve13, reject) => {
       let settled = false;
@@ -115700,6 +115849,15 @@ var HostServerConnection = class {
           }
           const finalCode = socketError ?? closeCode(event2.code);
           if (acknowledged && this.terminalError === void 0) this.terminalError = finalCode;
+          const closeFields = {
+            attempt,
+            closeCode: event2.code,
+            code: finalCode,
+            wasOnline: acknowledged,
+            tunnels: this.tunnels.size
+          };
+          if (acknowledged) this.logger.info("server control connection closed", closeFields);
+          else this.logger.warn("server control connection closed before hello.ack", closeFields);
           finish(acknowledged ? void 0 : new ControlConnectionError(finalCode, event2.reason || "Server control connection closed."));
         };
         void close();
@@ -115742,6 +115900,13 @@ var HostServerConnection = class {
           upgradeTimer = void 0;
         }
         helloTimer = setTimeout(() => closeSocket(4001, "hello timeout"), 1e4);
+        helloStartedAt = Date.now();
+        this.logger.debug("server control hello sent", {
+          attempt,
+          protocol: PROTOCOL_VERSION,
+          capabilities: offeredCapabilities.length,
+          recoveryCount: recoveryTickets.length
+        });
         this.sendControl("hello", {
           role: "host",
           deviceId: this.identity.deviceId,
@@ -115802,7 +115967,11 @@ var HostServerConnection = class {
             this.terminalError = void 0;
             this.logger.info("server control connection online", {
               serverVersion: payload.serverVersion,
-              connectionSessionId: shortId3(payload.connectionSessionId)
+              connectionSessionId: shortId4(payload.connectionSessionId),
+              attempt,
+              protocol: payload.protocol,
+              capabilities: payload.capabilities?.length ?? 0,
+              ...helloStartedAt === void 0 ? {} : { helloLatencyMs: Date.now() - helloStartedAt }
             });
             for (const tunnel of this.tunnels.values()) tunnel.lease?.tick(true);
             this.onOnline?.();
@@ -115905,7 +116074,7 @@ var HostServerConnection = class {
         });
         const fields = {
           code: payload.code,
-          connectionId: shortId3(payload.connectionId),
+          connectionId: shortId4(payload.connectionId),
           retryable: payload.retryable
         };
         if (payload.retryable) this.logger.info("server closed a remote connection", fields);
@@ -115941,7 +116110,7 @@ var HostServerConnection = class {
       if (this.socket !== sourceSocket) return;
       this.sendControl("connect.rejected", { connectionId: payload.connectionId });
       this.logger.warn("connection rejected by account authorization", {
-        clientDeviceId: shortId3(payload.clientDeviceId),
+        clientDeviceId: shortId4(payload.clientDeviceId),
         code: errorCode4(error62),
         ...error62 instanceof ServerApiError && error62.phase !== void 0 ? { phase: error62.phase } : {},
         ...error62 instanceof ServerApiError && error62.reason !== void 0 ? { reason: error62.reason } : {},
@@ -115953,7 +116122,7 @@ var HostServerConnection = class {
     if (descriptor2.role !== "client" || descriptor2.deviceId !== payload.clientDeviceId || descriptor2.identityKey !== payload.clientIdentityKey) {
       this.sendControl("connect.rejected", { connectionId: payload.connectionId });
       this.logger.warn("connection rejected by peer identity validation", {
-        clientDeviceId: shortId3(payload.clientDeviceId)
+        clientDeviceId: shortId4(payload.clientDeviceId)
       });
       return;
     }
@@ -115963,13 +116132,13 @@ var HostServerConnection = class {
     if (stalePin && !rotateStalePin) {
       this.sendControl("connect.rejected", { connectionId: payload.connectionId });
       this.logger.warn("connection rejected by pinned peer identity", {
-        clientDeviceId: shortId3(payload.clientDeviceId)
+        clientDeviceId: shortId4(payload.clientDeviceId)
       });
       return;
     }
     if (rotateStalePin) {
       this.logger.warn("rotating pinned peer identity for same-membership device", {
-        clientDeviceId: shortId3(payload.clientDeviceId)
+        clientDeviceId: shortId4(payload.clientDeviceId)
       });
     }
     const peer = existing !== void 0 && !stalePin && existing.membershipId === descriptor2.membershipId && existing.name === descriptor2.name && existing.platform === descriptor2.platform ? existing : await this.identities.trustPeer({
@@ -116008,8 +116177,8 @@ var HostServerConnection = class {
     const tunnel = this.tunnels.get(payload.connectionId);
     if (tunnel !== void 0 && tunnel.channel !== void 0 && payload.targetDeviceId === this.identity.deviceId && payload.step === 1) {
       this.logger.warn("duplicate secure handshake ignored", {
-        connectionId: shortId3(tunnel.connectionId),
-        peerDeviceId: shortId3(tunnel.peer.deviceId)
+        connectionId: shortId4(tunnel.connectionId),
+        peerDeviceId: shortId4(tunnel.peer.deviceId)
       });
       return;
     }
@@ -116020,8 +116189,8 @@ var HostServerConnection = class {
     if (tunnel.transport === "negotiating" && (tunnel.rtc !== void 0 || tunnel.relayAssignment !== void 0) || awaitingRelayData) {
       if (tunnel.pendingHandshake === void 0) tunnel.pendingHandshake = payload;
       else this.logger.warn("duplicate pending secure handshake ignored", {
-        connectionId: shortId3(tunnel.connectionId),
-        peerDeviceId: shortId3(tunnel.peer.deviceId)
+        connectionId: shortId4(tunnel.connectionId),
+        peerDeviceId: shortId4(tunnel.peer.deviceId)
       });
       return;
     }
@@ -116046,7 +116215,7 @@ var HostServerConnection = class {
         tunnel.drainingRtcs?.clear();
       } catch (error62) {
         this.logger.warn("remote connection RTC cleanup failed", {
-          connectionId: shortId3(tunnel.connectionId),
+          connectionId: shortId4(tunnel.connectionId),
           reason: diagnosticReason3(error62)
         });
       }
@@ -116163,7 +116332,7 @@ var HostServerConnection = class {
       }, {
         onAckRejected: (event2) => {
           this.logger.warn("control lease ack rejected", {
-            connectionId: shortId3(event2.connectionId),
+            connectionId: shortId4(event2.connectionId),
             reason: event2.reason,
             requestId: event2.requestId,
             ...event2.leaseMs === void 0 ? {} : { leaseMs: event2.leaseMs },
@@ -116175,8 +116344,8 @@ var HostServerConnection = class {
       tunnel.lease.start();
     }
     this.logger.info("authenticated peer channel ready", {
-      connectionId: shortId3(tunnel.connectionId),
-      peerDeviceId: shortId3(tunnel.peer.deviceId),
+      connectionId: shortId4(tunnel.connectionId),
+      peerDeviceId: shortId4(tunnel.peer.deviceId),
       transport: mode2
     });
   }
@@ -116198,7 +116367,7 @@ var HostServerConnection = class {
     const tunnel = this.tunnels.get(payload.connectionId);
     if (tunnel?.channel === void 0) {
       this.logger.warn("stale relay frame ignored", {
-        connectionId: shortId3(payload.connectionId)
+        connectionId: shortId4(payload.connectionId)
       });
       return;
     }
@@ -116212,22 +116381,22 @@ var HostServerConnection = class {
   async handleSignalOffer(payload) {
     const tunnel = this.tunnels.get(payload.connectionId);
     if (tunnel === void 0 || payload.targetDeviceId !== this.identity.deviceId) {
-      this.logger.warn("stale webrtc offer ignored", { connectionId: shortId3(payload.connectionId) });
+      this.logger.warn("stale webrtc offer ignored", { connectionId: shortId4(payload.connectionId) });
       return;
     }
     if (tunnel.channel !== void 0 || tunnel.rtc !== void 0) {
-      this.logger.warn("duplicate webrtc offer ignored", { connectionId: shortId3(tunnel.connectionId) });
+      this.logger.warn("duplicate webrtc offer ignored", { connectionId: shortId4(tunnel.connectionId) });
       return;
     }
     if (this.config.forceRelay) {
-      this.logger.warn("webrtc offer ignored: forceRelay is enabled", { connectionId: shortId3(tunnel.connectionId) });
+      this.logger.warn("webrtc offer ignored: forceRelay is enabled", { connectionId: shortId4(tunnel.connectionId) });
       return;
     }
     if (this.rtcFactory === void 0 && this.rtcFactoryProvider !== void 0) {
       this.rtcFactory = await this.rtcFactoryProvider().catch(() => void 0);
     }
     if (this.rtcFactory === void 0) {
-      this.logger.warn("webrtc offer ignored: no RTC backend available", { connectionId: shortId3(tunnel.connectionId) });
+      this.logger.warn("webrtc offer ignored: no RTC backend available", { connectionId: shortId4(tunnel.connectionId) });
       return;
     }
     let iceServers = [];
@@ -116235,7 +116404,7 @@ var HostServerConnection = class {
       iceServers = await this.api.turnCredentials(tunnel.connectionId, this.gatewayBaseUrl);
     } catch (error62) {
       this.logger.warn("TURN credentials unavailable; trying direct candidates", {
-        connectionId: shortId3(tunnel.connectionId),
+        connectionId: shortId4(tunnel.connectionId),
         code: errorCode4(error62)
       });
     }
@@ -116251,8 +116420,8 @@ var HostServerConnection = class {
       onDiagnostic: (event2) => {
         if (event2.type !== "local-candidate-filtered" && event2.type !== "candidate-pair-filtered") return;
         this.logger.debug("webrtc candidate filtered", {
-          connectionId: shortId3(tunnel.connectionId),
-          peerDeviceId: shortId3(tunnel.peer.deviceId),
+          connectionId: shortId4(tunnel.connectionId),
+          peerDeviceId: shortId4(tunnel.peer.deviceId),
           type: event2.type,
           reason: event2.reason,
           candidate: event2.type === "local-candidate-filtered" ? event2.candidate : event2.localCandidate
@@ -116292,13 +116461,13 @@ var HostServerConnection = class {
   async handleTransportSelected(payload) {
     const tunnel = this.tunnels.get(payload.connectionId);
     if (tunnel === void 0 || payload.targetDeviceId !== this.identity.deviceId) {
-      this.logger.warn("stale transport selection ignored", { connectionId: shortId3(payload.connectionId) });
+      this.logger.warn("stale transport selection ignored", { connectionId: shortId4(payload.connectionId) });
       return;
     }
     if (tunnel.channel !== void 0) {
       if (tunnel.transport !== payload.transport) {
         this.logger.warn("late transport selection ignored", {
-          connectionId: shortId3(tunnel.connectionId),
+          connectionId: shortId4(tunnel.connectionId),
           selected: payload.transport
         });
       }
@@ -116324,8 +116493,8 @@ var HostServerConnection = class {
     if (tunnel.rtc === void 0) {
       if (tunnel.transport === "relay") {
         this.logger.warn("client selected WebRTC after responder already fell back to relay", {
-          connectionId: shortId3(tunnel.connectionId),
-          peerDeviceId: shortId3(tunnel.peer.deviceId),
+          connectionId: shortId4(tunnel.connectionId),
+          peerDeviceId: shortId4(tunnel.peer.deviceId),
           transport: payload.transport
         });
         await this.dropTunnel(tunnel.connectionId, "CONNECTION_FAILED");
@@ -116343,8 +116512,8 @@ var HostServerConnection = class {
     tunnel.transportMode = tunnel.rtc.selectedPathMode();
     if (payload.turnNode !== void 0) {
       this.logger.info("client selected a turn relay", {
-        connectionId: shortId3(tunnel.connectionId),
-        peerDeviceId: shortId3(tunnel.peer.deviceId),
+        connectionId: shortId4(tunnel.connectionId),
+        peerDeviceId: shortId4(tunnel.peer.deviceId),
         // Hostnames only: never echo arbitrary client-supplied text into logs.
         turnNode: TURN_NODE_TEXT.test(payload.turnNode) ? payload.turnNode : "<invalid>"
       });
@@ -116391,19 +116560,19 @@ var HostServerConnection = class {
     this.sendTransportSelected(tunnel, wireSelected);
     const diagnostics = rtcDiagnostics(tunnel.rtc);
     this.logger.info("webrtc data channel ready", {
-      connectionId: shortId3(tunnel.connectionId),
-      peerDeviceId: shortId3(tunnel.peer.deviceId),
+      connectionId: shortId4(tunnel.connectionId),
+      peerDeviceId: shortId4(tunnel.peer.deviceId),
       transport: tunnel.transportMode ?? wireSelected
     });
     if (diagnostics !== void 0) {
       this.logger.debug("webrtc data channel diagnostics", {
-        connectionId: shortId3(tunnel.connectionId),
+        connectionId: shortId4(tunnel.connectionId),
         ...webrtcDiagnosticsLogFields2(diagnostics)
       });
     }
     void this.resumePendingHandshake(tunnel).catch((error62) => {
       this.logger.warn("pending secure handshake failed", {
-        connectionId: shortId3(tunnel.connectionId),
+        connectionId: shortId4(tunnel.connectionId),
         reason: diagnosticReason3(error62)
       });
       void this.dropTunnel(tunnel.connectionId, "SECURE_CHANNEL_FAILED");
@@ -116414,12 +116583,12 @@ var HostServerConnection = class {
     const diagnostics = rtcDiagnostics(rtc);
     if (tunnel.transport === "lan" || tunnel.transport === "p2p" || tunnel.transport === "turn") {
       this.logger.warn("webrtc data channel failed; disconnecting peer", {
-        connectionId: shortId3(tunnel.connectionId),
+        connectionId: shortId4(tunnel.connectionId),
         reason: diagnosticReason3(error62)
       });
       if (diagnostics !== void 0) {
         this.logger.debug("webrtc data channel failure diagnostics", {
-          connectionId: shortId3(tunnel.connectionId),
+          connectionId: shortId4(tunnel.connectionId),
           ...webrtcDiagnosticsLogFields2(diagnostics)
         });
       }
@@ -116430,12 +116599,12 @@ var HostServerConnection = class {
     tunnel.transport = "relay";
     await rtc.close();
     this.logger.warn("webrtc negotiation failed; falling back to relay", {
-      connectionId: shortId3(tunnel.connectionId),
+      connectionId: shortId4(tunnel.connectionId),
       reason: diagnosticReason3(error62)
     });
     if (diagnostics !== void 0) {
       this.logger.debug("webrtc negotiation failure diagnostics", {
-        connectionId: shortId3(tunnel.connectionId),
+        connectionId: shortId4(tunnel.connectionId),
         ...webrtcDiagnosticsLogFields2(diagnostics)
       });
     }
@@ -116445,7 +116614,7 @@ var HostServerConnection = class {
       await this.resumePendingHandshake(tunnel);
     } catch (handshakeError) {
       this.logger.warn("pending secure handshake failed", {
-        connectionId: shortId3(tunnel.connectionId),
+        connectionId: shortId4(tunnel.connectionId),
         reason: diagnosticReason3(handshakeError)
       });
       await this.dropTunnel(tunnel.connectionId, "SECURE_CHANNEL_FAILED");
@@ -116459,8 +116628,8 @@ var HostServerConnection = class {
     } catch (error62) {
       if (this.tunnels.get(tunnel.connectionId) !== tunnel) return false;
       this.logger.warn("relay data attach failed", {
-        connectionId: shortId3(tunnel.connectionId),
-        peerDeviceId: shortId3(tunnel.peer.deviceId),
+        connectionId: shortId4(tunnel.connectionId),
+        peerDeviceId: shortId4(tunnel.peer.deviceId),
         reason: diagnosticReason3(error62)
       });
       await this.dropTunnel(tunnel.connectionId, "CONNECTION_FAILED");
@@ -116687,7 +116856,7 @@ var HostServerConnection = class {
       tunnel.drainingRtcs?.clear();
     } catch (error62) {
       this.logger.warn("remote connection RTC cleanup failed", {
-        connectionId: shortId3(connectionId),
+        connectionId: shortId4(connectionId),
         reason: diagnosticReason3(error62)
       });
     }
@@ -116702,7 +116871,7 @@ var HostServerConnection = class {
       } catch (error62) {
         await tunnel.channel.close(code).catch(() => void 0);
         this.logger.warn("remote connection channel cleanup failed", {
-          connectionId: shortId3(connectionId),
+          connectionId: shortId4(connectionId),
           reason: diagnosticReason3(error62)
         });
       }
@@ -116712,6 +116881,11 @@ var HostServerConnection = class {
   }
   waitBeforeRetry() {
     const delay2 = Math.round(Math.random() * this.config.reconnect.maxDelayMs);
+    this.logger.debug("server control reconnect scheduled", {
+      attempt: this.attempt,
+      delayMs: delay2,
+      online: this.online
+    });
     return new Promise((resolve13) => {
       const timer2 = setTimeout(() => {
         this.retryWake = void 0;
@@ -117033,12 +117207,19 @@ function requireObject(value) {
 function objectValue(value, key) {
   return requireObject(value)[key];
 }
-function shortId3(value) {
+function shortId4(value) {
   return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026${value.slice(-4)}`;
 }
 var TURN_NODE_TEXT = /^[A-Za-z0-9.[\]:-]+$/;
 function asError2(error62) {
   return error62 instanceof Error ? error62 : new Error("Unknown Server connection error.");
+}
+function safeOrigin(value) {
+  try {
+    return new URL(value).origin;
+  } catch {
+    return "invalid";
+  }
 }
 function diagnosticReason3(error62) {
   const message = asError2(error62).message.replace(/[\r\n]+/g, " ").slice(0, 160);
@@ -119869,7 +120050,7 @@ var HostPluginRuntime = class {
       );
     }, this.logger);
     if (config2.serverUrl !== void 0) {
-      this.serverApi = new HostServerApi(config2.serverUrl, new ServerCredentialStore(identities.directory), fetch, "host", config2.httpServerAllowlist);
+      this.serverApi = new HostServerApi(config2.serverUrl, new ServerCredentialStore(identities.directory), fetch, "host", config2.httpServerAllowlist, logger2);
     }
   }
   connections;
@@ -119947,7 +120128,7 @@ var HostPluginRuntime = class {
     await this.serverApi?.loadStoredPolicy();
     if (this.closed) return;
     this.logger.info("host identity ready", {
-      deviceId: shortId4(this.identity.deviceId),
+      deviceId: shortId5(this.identity.deviceId),
       fingerprint: this.identity.fingerprint,
       server: this.config.serverUrl ?? "not configured"
     });
@@ -120090,20 +120271,45 @@ var HostPluginRuntime = class {
     }
     if (tokens === void 0) {
       this.serverApi.setIamSession(void 0);
+      this.logger.info("IAM session cleared; device credentials retained", {
+        role: "host",
+        deviceId: this.identity === void 0 ? void 0 : shortId5(this.identity.deviceId)
+      });
       return;
     }
     this.serverApi.setIamSession(tokens);
+    this.logger.debug("IAM session received", {
+      role: "host",
+      deviceId: this.identity === void 0 ? void 0 : shortId5(this.identity.deviceId),
+      authenticated: true
+    });
     if (await this.serverApi.hasStoredAuthorization()) {
+      this.logger.debug("device registration skipped: already authorized", {
+        role: "host",
+        deviceId: this.identity === void 0 ? void 0 : shortId5(this.identity.deviceId)
+      });
       this.serverConnection?.reconnect();
       return;
     }
-    const authorization = await this.serverApi.authorizeWithIamSession(
-      this.currentIdentity(),
-      (reset) => this.recoverHostIdentity(reset)
-    );
-    this.serverConnection?.reconnect();
-    this.logger.info("Host authorized with the SDKWork IAM session");
-    void authorization;
+    try {
+      const authorization = await this.serverApi.authorizeWithIamSession(
+        this.currentIdentity(),
+        (reset) => this.recoverHostIdentity(reset)
+      );
+      this.serverConnection?.reconnect();
+      this.logger.info("Host authorized with the SDKWork IAM session", {
+        role: "host",
+        method: authorization.method,
+        deviceId: shortId5(this.currentIdentity().deviceId)
+      });
+    } catch (error62) {
+      this.logger.warn("Host device registration failed", {
+        role: "host",
+        code: error62 instanceof ServerApiError ? error62.code : "INTERNAL_ERROR",
+        retryable: error62 instanceof ServerApiError ? error62.retryable : false
+      });
+      throw error62;
+    }
   }
   async recoverHostIdentity(reset) {
     const identity3 = await this.identities.reset(this.config.deviceName, { authorizationReset: reset });
@@ -120238,15 +120444,15 @@ var HostPluginRuntime = class {
   diagnostics() {
     return {
       loaded: this.identity !== void 0,
-      deviceId: this.identity === void 0 ? void 0 : shortId4(this.identity.deviceId),
+      deviceId: this.identity === void 0 ? void 0 : shortId5(this.identity.deviceId),
       identityValid: this.identity !== void 0,
       serverConfigured: this.config.serverUrl !== void 0,
       serverOnline: this.serverConnection?.isOnline() ?? false,
       serverError: this.serverConnection?.lastError(),
       online: this.connections.isOnline(),
       activeConnections: this.connections.connectionCount(),
-      peerDeviceId: this.connections.peerDeviceId() === void 0 ? void 0 : shortId4(this.connections.peerDeviceId()),
-      peerDeviceIds: this.connections.peerDeviceIds().map(shortId4),
+      peerDeviceId: this.connections.peerDeviceId() === void 0 ? void 0 : shortId5(this.connections.peerDeviceId()),
+      peerDeviceIds: this.connections.peerDeviceIds().map(shortId5),
       trustedPeers: this.identities.listTrustedPeers().length,
       capabilities: this.hostCapabilities(),
       workspaceTypes: this.hostWorkspaceTypes(),
@@ -120404,7 +120610,7 @@ var HostPluginRuntime = class {
     return peer;
   }
 };
-function shortId4(value) {
+function shortId5(value) {
   return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026${value.slice(-4)}`;
 }
 function isPlainRecord4(value) {

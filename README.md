@@ -331,7 +331,7 @@ Ready to get started? Read the [Contributing Guide](CONTRIBUTING.md) ([简体中
 
 On Android, reproduce the problem, then open **Settings → Diagnostics → Export connection log** and choose a folder to save the `.txt` file. It contains up to 500 recent diagnostic events from the current app process; restarting the app clears the buffer. Credentials and conversation content are excluded.
 
-On the Host, enable **Debug logging** in **Plugins → Remote settings**. The setting is saved and takes effect immediately; turn it off after troubleshooting (restores `info`). Look for `[ds-harness-remote]` in the Host log, or `desktop.log` on Desktop. Manual configuration also accepts `logLevel: debug`.
+On the Host, set `logLevel: debug` in the plugin configuration (the Remote UI is headless). Look for `[ds-harness-remote]` in the Host log, or `desktop.log` on Desktop. In the browser console, add `?dshRemoteDebug=1` to the app URL or run `localStorage.setItem('ds-harness-remote:debug', '1')`; every line is prefixed with `[ds-harness-remote]` and token values are redacted.
 
 ## Project status and trademarks
 

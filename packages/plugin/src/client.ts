@@ -19,6 +19,7 @@ import { createPluginRouteCatalogGuard, createPluginRouteFetch } from './plugin-
 import type { StatusFeed } from './status-stream.js'
 import { createStatusFeed } from './status-stream.js'
 import { subscribeRemoteRecovery } from './client-recovery.js'
+import { createClientLogger } from './client/logger.js'
 
 declare global {
   interface Window {
@@ -36,6 +37,7 @@ const clientModuleId = typeof DSH_REMOTE_CLIENT_MODULE_ID === 'string'
   : 'ds-harness-remote'
 const controlRouteBackoffStepsMs = [1_000, 2_000, 5_000, 10_000, 30_000] as const
 const tokenSyncIntervalMs = 5_000
+const log = createClientLogger('client')
 
 /** The subset of `@sdkwork/sdk-common` `AuthTokenManager` this module needs. */
 interface AuthTokenManagerLike {
@@ -97,6 +99,7 @@ window.__ModuleLoader__.load({
     }): void {
       if (window.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__) return
       window.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__ = true
+      log.info('client activated', { hostcTunnel: isHostcTunnel, lanOrigin, debug: log.enabled('debug') })
       readyPluginSessions(ctx.sessions)
       ctx.effect(() => () => { window.__DS_HARNESS_REMOTE_CLIENT_ACTIVE__ = false }, 'ds-harness-remote: client singleton')
       ctx.effect(() => () => {
@@ -132,7 +135,9 @@ window.__ModuleLoader__.load({
           url: STATUS_STREAM_PATH.slice(1),
           readStatus: () => control<RemoteStatus>('status'),
           onFallback: reason => {
-            console.warn('ds-harness-remote: status event stream unavailable, polling status instead:', reason)
+            log.warn('status event stream unavailable; polling status instead', {
+              reason,
+            })
           },
         })
       ctx.inject(['fileUpload'], uploadContext => {
@@ -149,7 +154,11 @@ window.__ModuleLoader__.load({
       // still activates and simply never registers a device.
       ctx.inject(['sdkworkTokenManager'], tokenCtx => {
         const manager = tokenCtx.get<AuthTokenManagerLike>('sdkworkTokenManager')
-        if (manager === undefined) return
+        if (manager === undefined) {
+          log.warn('sdkworkTokenManager unavailable; device registration waits')
+          return
+        }
+        log.info('sdkworkTokenManager available')
         let lastKey = '\u0000'
         let pushing = false
         const sync = async (): Promise<void> => {
@@ -164,12 +173,25 @@ window.__ModuleLoader__.load({
             const tokens = authToken.length > 0 && accessToken.length > 0
               ? { authToken, accessToken }
               : undefined
+            log.info('IAM session forwarding', {
+              authenticated: tokens !== undefined,
+              hasAuth: authToken.length > 0,
+              hasAccess: accessToken.length > 0,
+            })
             await control('account.tokens.set', tokens ?? { clear: true })
+            log.info('IAM session forwarded', { authenticated: tokens !== undefined })
           } catch (reason) {
             // The control route is not up yet (or already gone). Keep the last
             // observed key so the next tick retries the same snapshot.
             lastKey = '\u0000'
-            if (!(reason instanceof ControlRouteUnavailableError) && !(reason instanceof Error)) return
+            const code = reason instanceof Error && 'code' in reason && typeof reason.code === 'string'
+              ? reason.code
+              : reason instanceof ControlRouteUnavailableError ? 'CONTROL_ROUTE_UNAVAILABLE' : 'UNKNOWN'
+            log.warn('IAM session forward failed; retrying', {
+              code,
+              retryable: true,
+              retryInMs: tokenSyncIntervalMs,
+            })
           } finally {
             pushing = false
           }

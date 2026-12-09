@@ -15,7 +15,7 @@ import {
   serverStorageDirectory,
   type RemoteDeviceRole,
 } from './identity-store.js'
-import { safeStartupError } from './safe-error.js'
+import { safeErrorCode, safeStartupError } from './safe-error.js'
 import { ClientServerApi, HostServerApi } from './server-api.js'
 import type { IamSessionTokens } from './server-api.js'
 import { ServerCredentialStore, ServerCredentialsInvalidError } from './server-credentials.js'
@@ -29,6 +29,7 @@ import { isValidAcpBackendId } from './acp/method-policy.js'
 import { defaultCheckExecutableAsync, installOrConfigureBackend, isBuiltinAcpBackend, lookupSystemPathAsync } from './acp/backend-installer.js'
 import type { AcpAuthDiagnostic } from '@dsh-remote/protocol'
 import type { HostLogSnapshot, HostLogStore, PluginLogFilter } from './host-log-store.js'
+import type { SafeLogger } from './logging.js'
 
 export interface PluginSettingsView {
   config: Config
@@ -126,6 +127,7 @@ export class PluginControlRuntime {
     },
     private readonly useDefaultStorage = false,
     private readonly logStore?: HostLogStore,
+    private readonly logger?: SafeLogger,
   ) {}
 
   register(connection: HostConnectionHandle, webServer?: HostWebServerLike): () => Promise<void> {
@@ -264,6 +266,11 @@ export class PluginControlRuntime {
         }
         await this.host?.adoptSdkworkTokens?.(tokens)
         await this.client?.adoptSdkworkTokens?.(tokens)
+        this.logger?.info('IAM session control applied', {
+          authenticated: tokens !== undefined,
+          host: this.host !== undefined,
+          client: this.client !== undefined,
+        })
         return ok({ authenticated: tokens !== undefined })
       }
       if (this.client !== undefined) return this.client.handleControl(endpoint, payload, signal)
@@ -277,6 +284,10 @@ export class PluginControlRuntime {
       }
       throw new ClientModeError('METHOD_NOT_ALLOWED', 'Remote Client mode is disabled by the plugin role.')
     } catch (error) {
+      this.logger?.warn('control request failed', {
+        endpoint,
+        code: safeErrorCode(error),
+      })
       return fail(error)
     }
   }
@@ -310,8 +321,8 @@ export class PluginControlRuntime {
     })
     let identity = await identities.loadOrCreate(hostname())
     const api = value.role === 'host'
-      ? new HostServerApi(next.serverUrl!, new ServerCredentialStore(identities.directory), fetch, 'host', next.httpServerAllowlist)
-      : new ClientServerApi(next.serverUrl!, new ServerCredentialStore(identities.directory), fetch, next.httpServerAllowlist)
+      ? new HostServerApi(next.serverUrl!, new ServerCredentialStore(identities.directory), fetch, 'host', next.httpServerAllowlist, this.logger)
+      : new ClientServerApi(next.serverUrl!, new ServerCredentialStore(identities.directory), fetch, next.httpServerAllowlist, this.logger)
     let authorization
     if (value.role === 'host' && typeof value.registrationCode === 'string' && value.registrationCode.trim() !== '') {
       authorization = await api.authorizeHostWithCode(identity, value.registrationCode)
@@ -800,6 +811,7 @@ export class PluginControlRuntime {
       }
     }
     // Clear Host policy first so Client logout sees pairingHostOnly === false.
+    this.logger?.info('device logout started', { host: this.host !== undefined, client: this.client !== undefined })
     const hostResult = await runCleanup(this.host?.clearHostAuthorization())
     const clientResult = await runCleanup(this.client?.clearClientAuthorization())
     const runtimes = [clientResult, hostResult]
@@ -817,7 +829,18 @@ export class PluginControlRuntime {
     // A failed revocation must not skip the other role or leave its local
     // credential behind. Report failure only after every cleanup settles.
     const failure = [...runtimes, ...stores].find(result => result.status === 'rejected')
-    if (failure?.status === 'rejected') throw failure.reason
+    if (failure?.status === 'rejected') {
+      this.logger?.warn('device logout failed', {
+        code: safeErrorCode(failure.reason),
+        host: hostResult.status === 'rejected',
+        client: clientResult.status === 'rejected',
+      })
+      throw failure.reason
+    }
+    this.logger?.info('device logout finished', {
+      host: hostResult.status === 'fulfilled',
+      client: clientResult.status === 'fulfilled',
+    })
     if (this.client !== undefined && !this.host?.hostStatus?.()?.pairingHostOnly) {
       await this.client.syncIdentityIfStarted?.()
     }
