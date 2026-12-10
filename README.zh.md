@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="docs/README.md"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-blue?logo=googledocs&amp;logoColor=white" alt="文档"></a>
-  <a href="https://api.birdcoder.com/app"><img src="https://img.shields.io/badge/Web-4D6BFE?logo=googlechrome&amp;logoColor=white" alt="Web"></a>
+  <a href="https://platform.birdcoder.com/app"><img src="https://img.shields.io/badge/Web-4D6BFE?logo=googlechrome&amp;logoColor=white" alt="Web"></a>
   <a href="https://github.com/liguobao/ds-harness-remote/releases/latest"><img src="https://img.shields.io/badge/Android-3DDC84?logo=android&amp;logoColor=white" alt="Android"></a>
   <a href="https://github.com/liguobao/ds-harness-remote/issues/20"><img src="https://img.shields.io/badge/iOS-000000?logo=apple&amp;logoColor=white" alt="iOS"></a>
 </p>
@@ -56,13 +56,13 @@ Harness 始终运行在工作电脑上，原有的工作区、工具和项目配
 | 客户端 | 形态 | 状态 | 说明 |
 | --- | --- | --- | --- |
 | DSH 插件 | Remote 侧栏 | 已支持 | 主控、被控任君差遣~ |
-| Web | 浏览器页面 | 已支持 | 打开 [https://api.birdcoder.com](https://api.birdcoder.com)，复用 Harness 原生界面 |
+| Web | 浏览器页面 | 已支持 | 打开 [https://platform.birdcoder.com](https://platform.birdcoder.com)，复用 Harness 原生界面 |
 | Android | 原生 App | 已支持 | 从 [Releases](https://github.com/liguobao/ds-harness-remote/releases/latest) 下载 APK，见 [Android 说明](apps/android/README.md) |
 | HarmonyOS | 原生 App | 已支持 | 从 [Releases](https://github.com/liguobao/ds-harness-remote/releases/latest) 下载 |
 | DSH Go | C佬精品 | 已支持 | 详情见：[ccch1mneyyy/dsh-go: 手机上直接跑，也能遥控你电脑上的 DSH。](https://github.com/ccch1mneyyy/dsh-go)
 | iOS | TestFlight 内测 | 内测 | 未公开上架，入口见 [issue #20](https://github.com/liguobao/ds-harness-remote/issues/20) |
 | dsh-TUI | 独立 Host 组合包 + CLI | 核心真机验收通过 | 安装同版本 `ds-harness-remote-tui`，见[验证版本与边界](docs/compatibility.md)；安装脚本不会为它自动创建 Web 服务 |
-| Linux  | 云服务器  | 已支持 | [官网](https://api.birdcoder.com/)登录后一键安装。
+| Linux  | 云服务器  | 已支持 | [官网](https://platform.birdcoder.com/)登录后一键安装。
 
 多个客户端可以同时连接同一个 Host，RPC 与数据流按连接隔离。
 
@@ -81,7 +81,7 @@ DSH 0.2.2 起，npm 安装支持在插件页检查版本和一键更新；热更
 
 ### Linux 一键安装
 
-见官网首页[https://api.birdcoder.com](https://api.birdcoder.com/)，登陆后获取一键安装授权码安装即可。
+见官网首页[https://platform.birdcoder.com](https://platform.birdcoder.com/)，登陆后获取一键安装授权码安装即可。
 
 ### 原生Android 客户端
 
@@ -123,7 +123,7 @@ DSH 0.2.2 起，npm 安装支持在插件页检查版本和一键更新；热更
   <img src="docs/images/desktop-showcase-zh.png" alt="桌面端远程会话、P2P 端到端加密链路状态面板与多引擎远程工作台" width="100%">
 </p>
 
-注意：如果想关闭当前电脑远控其他主机功能，可在[https://api.birdcoder.com/](https://api.birdcoder.com/) 「主机列表」中，打开「仅被控」开关，开启「仅被控」后当前设备无法看到账号下其他设备，Web端、其他客户端依旧可以远程当前设备。
+注意：如果想关闭当前电脑远控其他主机功能，可在[https://platform.birdcoder.com/](https://platform.birdcoder.com/) 「主机列表」中，打开「仅被控」开关，开启「仅被控」后当前设备无法看到账号下其他设备，Web端、其他客户端依旧可以远程当前设备。
 
 ### Android
 

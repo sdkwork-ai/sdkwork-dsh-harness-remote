@@ -483,6 +483,7 @@ export class HostPluginRuntime {
       identityKey: this.identity.publicKey,
       ...(this.harnessVersion === undefined ? {} : { harnessVersion: this.harnessVersion }),
     }, async (result, authorization) => { await this.serverApi!.adoptPairing(result, authorization); if (!this.closed) this.serverConnection?.reconnect() }, fetch, this.config.httpServerAllowlist)
+    this.pairing.setPlatformUrl(this.config.platformUrl ?? this.config.serverUrl!)
   }
 
   async pairingControl(action: 'start' | 'status' | 'confirm' | 'cancel', input: { sessionId?: string; verificationCode?: string }): Promise<HostPairingView | undefined> {

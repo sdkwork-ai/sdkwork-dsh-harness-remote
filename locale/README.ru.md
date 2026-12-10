@@ -1,6 +1,6 @@
 # DS Harness Remote
 
-[Сайт](https://api.birdcoder.com/) · [Веб-клиент](https://api.birdcoder.com/app) · [Бета для iOS](https://github.com/liguobao/ds-harness-remote/issues/20) · [Скачать для Android](https://github.com/liguobao/ds-harness-remote/releases/latest)
+[Сайт](https://platform.birdcoder.com/) · [Веб-клиент](https://platform.birdcoder.com/app) · [Бета для iOS](https://github.com/liguobao/ds-harness-remote/issues/20) · [Скачать для Android](https://github.com/liguobao/ds-harness-remote/releases/latest)
 
 Продолжайте работать с DeepSeek Harness на рабочем компьютере с другого компьютера, из браузера или с телефона через **прямое P2P-подключение**. Рабочие области, сессии, инструменты и настройки проектов остаются на исходном компьютере.
 
@@ -15,7 +15,7 @@
 ## Начало работы
 
 1. Установите и включите плагин на рабочем компьютере, затем откройте **Remote** на боковой панели и войдите.
-2. Войдите в тот же аккаунт через Remote на другом компьютере, в [браузерном клиенте](https://api.birdcoder.com/app), в [приложении для iOS (бета)](https://github.com/liguobao/ds-harness-remote/issues/20), в [приложении для Android](https://github.com/liguobao/ds-harness-remote/releases/latest) или в [DSH Go](https://github.com/ccch1mneyyy/dsh-go).
+2. Войдите в тот же аккаунт через Remote на другом компьютере, в [браузерном клиенте](https://platform.birdcoder.com/app), в [приложении для iOS (бета)](https://github.com/liguobao/ds-harness-remote/issues/20), в [приложении для Android](https://github.com/liguobao/ds-harness-remote/releases/latest) или в [DSH Go](https://github.com/ccch1mneyyy/dsh-go).
 3. Выберите хост в сети и рабочую область. Рабочий компьютер должен оставаться включённым и подключённым к интернету.
 
 [DSH Go](https://github.com/ccch1mneyyy/dsh-go) — сторонний Android-клиент DeepSeek Harness. Он может запускать DSH прямо на телефоне или подключаться к DSH на компьютере через этот плагин.

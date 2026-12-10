@@ -11,6 +11,8 @@ import { z } from 'zod'
  * environment. Future OEM domains therefore need no code change here.
  */
 export const DEFAULT_REMOTE_SERVER_URL = 'https://api.birdcoder.com'
+/** Web/platform origin used for invitation, pairing and Remote Web links. */
+export const DEFAULT_PLATFORM_URL = 'https://platform.birdcoder.com'
 export const DEFAULT_DETACHED_APPROVAL_GRACE_SEC = 300
 export const MAX_DETACHED_APPROVAL_GRACE_SEC = 600
 
@@ -23,6 +25,8 @@ export interface Config {
   enabled?: boolean
   role?: 'host' | 'client' | 'both'
   serverUrl?: string
+  /** Web/platform origin for browser-facing links; the API stays on serverUrl. */
+  platformUrl?: string
   /** Additional hosts or CIDR ranges that may use HTTP for a self-hosted Server. */
   httpServerAllowlist?: string[]
   deviceName?: string
@@ -91,6 +95,7 @@ export interface ResolvedConfig {
   enabled: boolean
   role: 'host' | 'client' | 'both'
   serverUrl?: string
+  platformUrl?: string
   httpServerAllowlist: string[]
   deviceName: string
   forceRelay: boolean
@@ -131,6 +136,7 @@ export const entryConfigSchema: s<Config> = s.object({
   enabled: s.boolean(),
   role: s.union(['host', 'client', 'both'] as const),
   serverUrl: s.string(),
+  platformUrl: s.string(),
   httpServerAllowlist: s.array(s.string()),
   deviceName: s.string(),
   terminal: s.object({ enabled: s.boolean() }),
@@ -189,6 +195,7 @@ const configSchema = z.object({
   enabled: z.boolean().optional(),
   role: z.enum(['host', 'client', 'both']).optional(),
   serverUrl: z.string().url().optional(),
+  platformUrl: z.string().url().optional(),
   httpServerAllowlist: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
   deviceName: z.string().trim().min(1).max(80).optional(),
   terminal: z.object({ enabled: z.boolean().optional() }).strict().optional(),
@@ -231,6 +238,10 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     parsed.httpServerAllowlist ?? parseHttpServerAllowlistEnv(env.DSH_REMOTE_HTTP_SERVER_ALLOWLIST),
   )
   const serverUrl = configuredServerUrl === undefined ? undefined : normalizeServerUrl(configuredServerUrl, httpServerAllowlist)
+  const platformUrl = normalizeServerUrl(
+    parsed.platformUrl ?? env.DSH_REMOTE_PLATFORM_URL ?? DEFAULT_PLATFORM_URL,
+    httpServerAllowlist,
+  )
   const initialDelayMs = reconnect.initialDelayMs ?? 4_000
   const maxDelayMs = reconnect.maxDelayMs ?? 30_000
   if (maxDelayMs < initialDelayMs) {
@@ -240,6 +251,7 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     enabled: parsed.enabled ?? true,
     role: parsed.role ?? 'host',
     ...(serverUrl === undefined ? {} : { serverUrl }),
+    platformUrl,
     httpServerAllowlist,
     deviceName: parsed.deviceName ?? env.DSH_REMOTE_DEVICE_NAME ?? hostname(),
     hostControl: { enabled: parsed.hostControl?.enabled ?? true },

@@ -994,6 +994,7 @@ function editableConfig(config: ResolvedConfig): Config {
     enabled: config.enabled,
     role: config.role,
     ...(config.serverUrl === undefined ? {} : { serverUrl: config.serverUrl }),
+    platformUrl: config.platformUrl,
     httpServerAllowlist: config.httpServerAllowlist,
     terminal: config.terminal,
     remoteTools: config.remoteTools,

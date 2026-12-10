@@ -70662,6 +70662,7 @@ defineMethod("transform", [
 
 // packages/plugin/src/config.ts
 var DEFAULT_REMOTE_SERVER_URL = "https://api.birdcoder.com";
+var DEFAULT_PLATFORM_URL = "https://platform.birdcoder.com";
 var DEFAULT_DETACHED_APPROVAL_GRACE_SEC = 300;
 var MAX_DETACHED_APPROVAL_GRACE_SEC = 600;
 function clampDetachedApprovalGraceSec(value) {
@@ -70672,6 +70673,7 @@ var entryConfigSchema = Schema.object({
   enabled: Schema.boolean(),
   role: Schema.union(["host", "client", "both"]),
   serverUrl: Schema.string(),
+  platformUrl: Schema.string(),
   httpServerAllowlist: Schema.array(Schema.string()),
   deviceName: Schema.string(),
   terminal: Schema.object({ enabled: Schema.boolean() }),
@@ -70718,6 +70720,7 @@ var configSchema = external_exports.object({
   enabled: external_exports.boolean().optional(),
   role: external_exports.enum(["host", "client", "both"]).optional(),
   serverUrl: external_exports.string().url().optional(),
+  platformUrl: external_exports.string().url().optional(),
   httpServerAllowlist: external_exports.array(external_exports.string().trim().min(1).max(128)).max(64).optional(),
   deviceName: external_exports.string().trim().min(1).max(80).optional(),
   terminal: external_exports.object({ enabled: external_exports.boolean().optional() }).strict().optional(),
@@ -70754,6 +70757,10 @@ function resolveConfig(input4 = {}, env = process.env) {
     parsed.httpServerAllowlist ?? parseHttpServerAllowlistEnv(env.DSH_REMOTE_HTTP_SERVER_ALLOWLIST)
   );
   const serverUrl = configuredServerUrl === void 0 ? void 0 : normalizeServerUrl(configuredServerUrl, httpServerAllowlist);
+  const platformUrl = normalizeServerUrl(
+    parsed.platformUrl ?? env.DSH_REMOTE_PLATFORM_URL ?? DEFAULT_PLATFORM_URL,
+    httpServerAllowlist
+  );
   const initialDelayMs = reconnect.initialDelayMs ?? 4e3;
   const maxDelayMs = reconnect.maxDelayMs ?? 3e4;
   if (maxDelayMs < initialDelayMs) {
@@ -70763,6 +70770,7 @@ function resolveConfig(input4 = {}, env = process.env) {
     enabled: parsed.enabled ?? true,
     role: parsed.role ?? "host",
     ...serverUrl === void 0 ? {} : { serverUrl },
+    platformUrl,
     httpServerAllowlist,
     deviceName: parsed.deviceName ?? env.DSH_REMOTE_DEVICE_NAME ?? hostname3(),
     hostControl: { enabled: parsed.hostControl?.enabled ?? true },
@@ -112842,6 +112850,7 @@ function editableConfig(config2) {
     enabled: config2.enabled,
     role: config2.role,
     ...config2.serverUrl === void 0 ? {} : { serverUrl: config2.serverUrl },
+    platformUrl: config2.platformUrl,
     httpServerAllowlist: config2.httpServerAllowlist,
     terminal: config2.terminal,
     remoteTools: config2.remoteTools,
@@ -114025,14 +114034,20 @@ var HostPairing = class {
     this.adopt = adopt;
     this.fetcher = fetcher;
     this.serverUrl = normalizeServerUrl(serverUrl, httpServerAllowlist);
+    this.platformUrl = this.serverUrl;
     this.store = new ServerCredentialStore(directory);
     this.path = join19(directory, "host-pairing.json");
   }
   path;
   store;
   serverUrl;
+  platformUrl;
   lifetime = new AbortController();
   queue = Promise.resolve();
+  /** Web/platform origin used only for browser-facing pairing links. */
+  setPlatformUrl(value) {
+    this.platformUrl = normalizeServerUrl(value);
+  }
   close() {
     this.lifetime.abort();
   }
@@ -114189,7 +114204,7 @@ var HostPairing = class {
       expiresAt: s.session.expiresAt,
       serverUrl: this.serverUrl,
       hostFingerprint: fullFingerprint(this.identity.publicKey),
-      ...s.state === "created" ? { qrPayload: s.qrFormat === "fragment-ticket-v1" ? `${this.serverUrl}/pair#v1.${s.session.scanSecret}` : JSON.stringify({ type: "dsh.remote.pairing", ...s.session, serverUrl: this.serverUrl }) } : {},
+      ...s.state === "created" ? { qrPayload: s.qrFormat === "fragment-ticket-v1" ? `${this.platformUrl}/pair#v1.${s.session.scanSecret}` : JSON.stringify({ type: "dsh.remote.pairing", ...s.session, serverUrl: this.serverUrl, platformUrl: this.platformUrl }) } : {},
       ...s.mobile ? { mobile: { deviceId: s.mobile.deviceId, name: s.mobile.name, fingerprint: fullFingerprint(s.mobile.identityKey) } } : {},
       ...reason ? { failureReason: reason } : {},
       canRetry: s.submission !== void 0 && active.has(s.state),
@@ -120253,6 +120268,7 @@ var HostPluginRuntime = class {
       await this.serverApi.adoptPairing(result, authorization);
       if (!this.closed) this.serverConnection?.reconnect();
     }, fetch, this.config.httpServerAllowlist);
+    this.pairing.setPlatformUrl(this.config.platformUrl ?? this.config.serverUrl);
   }
   async pairingControl(action, input4) {
     if (this.pairing === void 0 || this.closed) throw new ServerApiError("SERVER_NOT_CONFIGURED", "Configure and save the Server URL before pairing.", false);

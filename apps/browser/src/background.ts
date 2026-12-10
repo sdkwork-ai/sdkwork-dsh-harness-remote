@@ -14,6 +14,7 @@ import type { Credentials, DeviceIdentity } from './types.js'
 const IDENTITY_KEY = 'dshRemote.identity.v1'
 const CREDENTIALS_KEY = 'dshRemote.credentials.v1'
 const DEFAULT_SERVER_URL = 'https://api.birdcoder.com'
+const DEFAULT_PLATFORM_URL = 'https://platform.birdcoder.com'
 
 async function storageGet<T>(key: string): Promise<T | undefined> {
   const result = await chrome.storage.local.get(key)
@@ -95,7 +96,7 @@ class Background {
     const api = new ServerApi(DEFAULT_SERVER_URL)
     const identity = this.identity ?? await this.loadIdentity()
     this.identity = identity
-    const webToken = await readWebAccountToken(api.baseUrl)
+    const webToken = await readWebAccountToken()
     const credentials = await new ServerApi(api.baseUrl, webToken).exchangeBrowserAuthorization(identity)
     if (authEpoch !== this.authEpoch) {
       await new ServerApi(credentials.serverUrl, credentials.accessToken).removeSelf().catch(() => undefined)
@@ -187,7 +188,7 @@ class Background {
       if (!host.online) throw new Error(`${host.name} is offline.`)
       const credentials = this.credentials
       if (credentials === undefined) throw new Error('Authorize this launcher first.')
-      const launchUrl = new URL(`/app/remote/${encodeURIComponent(host.deviceId)}`, credentials.serverUrl).toString()
+      const launchUrl = new URL(`/app/remote/${encodeURIComponent(host.deviceId)}`, DEFAULT_PLATFORM_URL).toString()
       await chrome.tabs.create({ url: launchUrl })
     } catch (error) {
       this.state.notice = `${errorMessage(error)} Try again.`
@@ -250,15 +251,15 @@ function errorMessage(error: unknown): string {
   return error instanceof Error && error.message.trim() ? error.message : 'Something went wrong.'
 }
 
-async function readWebAccountToken(serverUrl: string): Promise<string> {
-  const origin = new URL(serverUrl).origin
+async function readWebAccountToken(): Promise<string> {
+  const origin = new URL(DEFAULT_PLATFORM_URL).origin
   const tabs = await chrome.tabs.query({})
   const tab = tabs.find(candidate => {
     if (candidate.id === undefined || candidate.url === undefined) return false
     try { return new URL(candidate.url).origin === origin } catch { return false }
   })
   if (tab?.id === undefined) {
-    await chrome.tabs.create({ url: new URL('/app/remote', origin).toString() })
+    await chrome.tabs.create({ url: new URL('/app/remote', DEFAULT_PLATFORM_URL).toString() })
     throw new Error('Sign in to Remote Web, then authorize again.')
   }
   const results = await chrome.scripting.executeScript({

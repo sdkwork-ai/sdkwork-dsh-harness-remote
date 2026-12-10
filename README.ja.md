@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="docs/README.md"><img src="https://img.shields.io/badge/%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88-blue?logo=googledocs&amp;logoColor=white" alt="ドキュメント"></a>
-  <a href="https://api.birdcoder.com/app"><img src="https://img.shields.io/badge/Web-4D6BFE?logo=googlechrome&amp;logoColor=white" alt="Web"></a>
+  <a href="https://platform.birdcoder.com/app"><img src="https://img.shields.io/badge/Web-4D6BFE?logo=googlechrome&amp;logoColor=white" alt="Web"></a>
   <a href="https://github.com/liguobao/ds-harness-remote/releases/latest"><img src="https://img.shields.io/badge/Android-3DDC84?logo=android&amp;logoColor=white" alt="Android"></a>
   <a href="https://github.com/liguobao/ds-harness-remote/issues/20"><img src="https://img.shields.io/badge/iOS-000000?logo=apple&amp;logoColor=white" alt="iOS"></a>
 </p>
@@ -56,13 +56,13 @@ DeepSeek Harness デスクトップ版に対応しています。最新リリー
 | クライアント | 形式 | 状態 | 備考 |
 | --- | --- | --- | --- |
 | DSH プラグイン | Remote サイドバー | 対応 | 他のデバイスを操作する側にも、操作される Host 側にも自由に使えます！ |
-| Web | ブラウザーページ | 対応 | [https://api.birdcoder.com](https://api.birdcoder.com) を開きます。ネイティブの Harness UI を再利用します |
+| Web | ブラウザーページ | 対応 | [https://platform.birdcoder.com](https://platform.birdcoder.com) を開きます。ネイティブの Harness UI を再利用します |
 | Android | ネイティブアプリ | 対応 | [Releases](https://github.com/liguobao/ds-harness-remote/releases/latest) から APK をダウンロードできます。[Android ガイド](apps/android/README.md)を参照してください |
 | HarmonyOS | ネイティブアプリ | 対応済み | [Releases](https://github.com/liguobao/ds-harness-remote/releases/latest) からダウンロード |
 | DSH Go | ccch1mneyyy 氏の力作 | 対応済み | 詳細：[ccch1mneyyy/dsh-go: スマートフォンで直接実行したり、パソコン上の DSH をリモート操作したりできます。](https://github.com/ccch1mneyyy/dsh-go) |
 | iOS | TestFlight ベータ | ベータ | 一般公開はまだ行っていません。[Issue #20](https://github.com/liguobao/ds-harness-remote/issues/20) を参照してください |
 | dsh-TUI | 独立 Host バンドル + CLI | 主要な実機検証済み | 同じバージョンの `ds-harness-remote-tui` を導入。[検証範囲](docs/compatibility.md)を参照。Web サービスは自動作成されません |
-| Linux | クラウドサーバー | 対応 | [公式サイト](https://api.birdcoder.com/)にログインすると、ワンコマンドでインストールできます。 |
+| Linux | クラウドサーバー | 対応 | [公式サイト](https://platform.birdcoder.com/)にログインすると、ワンコマンドでインストールできます。 |
 
 複数のクライアントから同じ Host に同時接続できます。RPC 呼び出しとストリームは接続ごとに分離されます。
 
@@ -80,7 +80,7 @@ DSH 0.2.2 以降では、npm からインストールしたプラグインのバ
 
 ### Linux ワンコマンドインストール
 
-[公式サイト](https://api.birdcoder.com/)にログインし、ワンコマンドインストール用の認可コードを取得してインストールしてください。
+[公式サイト](https://platform.birdcoder.com/)にログインし、ワンコマンドインストール用の認可コードを取得してインストールしてください。
 
 ### ネイティブ Android クライアント
 
@@ -119,7 +119,7 @@ DSH 0.2.2 以降では、npm からインストールしたプラグインのバ
   <img src="docs/images/desktop-showcase-en.png" alt="P2P 暗号化ルート診断とマルチ Agent ワークスペース選択を備えたデスクトップ版リモート画面" width="100%">
 </p>
 
-このパソコンから他の Host を操作できないようにするには、[https://api.birdcoder.com/](https://api.birdcoder.com/) のホスト一覧で「被操作専用（仅被控）」を有効にしてください。このデバイスからは同じアカウントの他のデバイスが見えなくなりますが、Web や他のクライアントからこのデバイスへのリモート接続は引き続き利用できます。
+このパソコンから他の Host を操作できないようにするには、[https://platform.birdcoder.com/](https://platform.birdcoder.com/) のホスト一覧で「被操作専用（仅被控）」を有効にしてください。このデバイスからは同じアカウントの他のデバイスが見えなくなりますが、Web や他のクライアントからこのデバイスへのリモート接続は引き続き利用できます。
 
 ### Android
 

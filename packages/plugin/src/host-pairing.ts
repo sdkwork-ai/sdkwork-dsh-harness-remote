@@ -36,13 +36,17 @@ export class HostPairing {
     private readonly path: string;
     private readonly store: ServerCredentialStore;
     private readonly serverUrl: string;
+    private platformUrl: string;
     private readonly lifetime = new AbortController();
     private queue: Promise<unknown> = Promise.resolve();
     constructor(serverUrl: string, directory: string, private readonly identity: HostIdentity, private readonly descriptor: Record<string, unknown>, private readonly adopt: (value: PairingCredentials, authorization: PairingAuthorization) => Promise<void>, private readonly fetcher: FetchImplementation = fetch, httpServerAllowlist: readonly string[] = []) {
         this.serverUrl = normalizeServerUrl(serverUrl, httpServerAllowlist);
+        this.platformUrl = this.serverUrl;
         this.store = new ServerCredentialStore(directory);
         this.path = join(directory, 'host-pairing.json');
     }
+    /** Web/platform origin used only for browser-facing pairing links. */
+    setPlatformUrl(value: string): void { this.platformUrl = normalizeServerUrl(value); }
     close(): void { this.lifetime.abort(); }
     async discard(): Promise<void> { this.close(); await this.queue.catch(() => undefined); await rm(this.path, { force: true }); }
     private serial<T>(fn: () => Promise<T>): Promise<T> { const task = this.queue.catch(() => undefined).then(fn); this.queue = task; return task; }
@@ -179,7 +183,7 @@ export class HostPairing {
     }
     private view(s: Saved, reason?: string | null): HostPairingView {
         return { sessionId: s.session.sessionId, state: s.state, expiresAt: s.session.expiresAt, serverUrl: this.serverUrl, hostFingerprint: fullFingerprint(this.identity.publicKey),
-            ...(s.state === 'created' ? { qrPayload: s.qrFormat === 'fragment-ticket-v1' ? `${this.serverUrl}/pair#v1.${s.session.scanSecret}` : JSON.stringify({ type: 'dsh.remote.pairing', ...s.session, serverUrl: this.serverUrl }) } : {}),
+            ...(s.state === 'created' ? { qrPayload: s.qrFormat === 'fragment-ticket-v1' ? `${this.platformUrl}/pair#v1.${s.session.scanSecret}` : JSON.stringify({ type: 'dsh.remote.pairing', ...s.session, serverUrl: this.serverUrl, platformUrl: this.platformUrl }) } : {}),
             ...(s.mobile ? { mobile: { deviceId: s.mobile.deviceId, name: s.mobile.name, fingerprint: fullFingerprint(s.mobile.identityKey) } } : {}),
             ...(reason ? { failureReason: reason } : {}), canRetry: s.submission !== undefined && active.has(s.state), localSaved: s.localSaved };
     }

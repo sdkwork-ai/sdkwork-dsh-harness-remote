@@ -1,6 +1,6 @@
 # DS Harness Remote
 
-[官方网站](https://api.birdcoder.com/) · [Web 客户端](https://api.birdcoder.com/app) · [iOS 内测](https://github.com/liguobao/ds-harness-remote/issues/20) · [Android 下载](https://github.com/liguobao/ds-harness-remote/releases/latest)
+[官方网站](https://platform.birdcoder.com/) · [Web 客户端](https://platform.birdcoder.com/app) · [iOS 内测](https://github.com/liguobao/ds-harness-remote/issues/20) · [Android 下载](https://github.com/liguobao/ds-harness-remote/releases/latest)
 
 通过 **P2P 网络直连**，从另一台电脑、浏览器或手机，继续使用工作电脑上的 DeepSeek Harness。工作区、会话、工具和项目配置仍保留在原来的电脑上。
 
@@ -15,7 +15,7 @@
 ## 开始使用
 
 1. 在工作电脑安装并启用插件，打开侧栏 **Remote** 登录账号。
-2. 在另一台电脑的 Remote、[浏览器](https://api.birdcoder.com/app)、[iOS 客户端（内测）](https://github.com/liguobao/ds-harness-remote/issues/20)、[Android 客户端](https://github.com/liguobao/ds-harness-remote/releases/latest)或 [DSH Go](https://github.com/ccch1mneyyy/dsh-go) 登录同一账号。
+2. 在另一台电脑的 Remote、[浏览器](https://platform.birdcoder.com/app)、[iOS 客户端（内测）](https://github.com/liguobao/ds-harness-remote/issues/20)、[Android 客户端](https://github.com/liguobao/ds-harness-remote/releases/latest)或 [DSH Go](https://github.com/ccch1mneyyy/dsh-go) 登录同一账号。
 3. 选择在线主机和工作区，继续对话。工作电脑需保持运行并联网。
 
 [DSH Go](https://github.com/ccch1mneyyy/dsh-go) 是第三方 DeepSeek Harness Android 客户端，既可在手机本机运行 DSH，也可通过本插件远程连接电脑上的 DSH。
