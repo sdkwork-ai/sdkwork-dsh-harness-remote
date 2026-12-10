@@ -70661,7 +70661,7 @@ defineMethod("transform", [
 ], ({ inner }, isInner) => inner.toString(isInner));
 
 // packages/plugin/src/config.ts
-var DEFAULT_REMOTE_SERVER_URL = "https://dsh.r2049.cn";
+var DEFAULT_REMOTE_SERVER_URL = "https://api.birdcoder.com";
 var DEFAULT_DETACHED_APPROVAL_GRACE_SEC = 300;
 var MAX_DETACHED_APPROVAL_GRACE_SEC = 600;
 function clampDetachedApprovalGraceSec(value) {
@@ -70749,7 +70749,7 @@ function resolveConfig(input4 = {}, env = process.env) {
   const codexEnabled = codexBackend?.enabled ?? parsed.codex?.enabled ?? true;
   const acpEnabled = parsed.acp?.enabled ?? true;
   const reconnect = typeof parsed.reconnect === "object" ? parsed.reconnect : {};
-  const configuredServerUrl = parsed.serverUrl ?? env.DSH_REMOTE_SERVER;
+  const configuredServerUrl = parsed.serverUrl ?? env.DSH_REMOTE_SERVER ?? env.SDKWORK_BIRDCODER_PLATFORM_API_GATEWAY_HTTP_URL;
   const httpServerAllowlist = normalizeHttpServerAllowlist(
     parsed.httpServerAllowlist ?? parseHttpServerAllowlistEnv(env.DSH_REMOTE_HTTP_SERVER_ALLOWLIST)
   );
@@ -71087,7 +71087,11 @@ var HostServerApi = class {
       return;
     }
     try {
-      await this.request("/api/v1/devices/self", { method: "DELETE" });
+      if (this.hasIamSession()) {
+        await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(identity3.deviceId)}`, { method: "DELETE" });
+      } else {
+        await this.request("/api/v1/devices/self", { method: "DELETE" });
+      }
     } finally {
       await this.clearAuthorization();
     }
@@ -71353,7 +71357,7 @@ var HostServerApi = class {
       signal?.throwIfAborted();
       const query = new URLSearchParams({ limit: "50" });
       if (cursor3 !== void 0) query.set("cursor", cursor3);
-      const result = await this.request(`/api/v1/devices?${query}`, { signal });
+      const result = this.hasIamSession() ? await this.iamRequest(`/app/v3/api/ai/devices?${query}`, { signal }) : await this.request(`/api/v1/devices?${query}`, { signal });
       if (!Array.isArray(result.items)) throw new ServerApiError("INVALID_MESSAGE", "The Server returned an invalid device list.", false);
       const page = result.items.map(parseHostDevice);
       const next = result.nextCursor;
@@ -71370,7 +71374,7 @@ var HostServerApi = class {
     } while (cursor3 !== void 0);
   }
   async deviceFor(peerDeviceId, signal) {
-    const result = await this.request(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal });
+    const result = this.hasIamSession() ? await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(peerDeviceId)}`, { signal }) : await this.request(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal });
     return parseAuthorizedPeer(result);
   }
   async discoverHostGateway(identity3) {
@@ -71382,8 +71386,13 @@ var HostServerApi = class {
     return lane === "pro" ? this.proGatewayBaseUrl : void 0;
   }
   get proGatewayBaseUrl() {
-    if (this.baseUrl === "https://test-dsh.r2049.cn") return "https://test-pro.r2049.cn";
-    if (this.baseUrl === "https://dsh.r2049.cn") return "https://pro.r2049.cn";
+    const configured = process.env.DSH_REMOTE_PRO_SERVER?.trim();
+    if (configured !== void 0 && configured.length > 0) {
+      try {
+        return normalizeServerUrl(configured);
+      } catch {
+      }
+    }
     return this.baseUrl;
   }
   async discoverGatewayLane(path, signal) {
@@ -71578,6 +71587,24 @@ var HostServerApi = class {
       return this.publicRequest(path, init, next.accessToken, baseUrl);
     }
   }
+  /**
+   * Authenticated app-api call using the embedding application's IAM session.
+   *
+   * Used for the account-scoped device surfaces the plugin shares with the
+   * SDKWork app-api authority (list/detail/revoke). The tunnel keeps using the
+   * device token; this path never persists the IAM pair.
+   */
+  async iamRequest(path, init = {}) {
+    const session2 = this.iamSession;
+    if (session2 === void 0) {
+      throw new ServerApiError("IAM_SESSION_REQUIRED", "Sign in through the application before reading account devices.", false);
+    }
+    const body = await this.publicRequest(path, init, void 0, void 0, {
+      Authorization: `Bearer ${session2.authToken}`,
+      "Access-Token": session2.accessToken
+    });
+    return unwrapIamResponse(body);
+  }
   async publicRequest(path, init, accessToken, baseUrl = this.baseUrl, extraHeaders) {
     const controller = new AbortController();
     const timer2 = setTimeout(() => controller.abort(), 1e4);
@@ -71657,9 +71684,14 @@ var ClientServerApi = class extends HostServerApi {
   async discoverPeerGateway(hostId, signal) {
     const lane = await this.discoverGatewayLane("/api/v1/routing/hosts/" + encodeURIComponent(hostId), signal);
     if (lane === "pro") return this.proGatewayBaseUrl;
-    if (lane === "standard") {
-      if (this.baseUrl === "https://test-pro.r2049.cn") return "https://test-dsh.r2049.cn";
-      if (this.baseUrl === "https://pro.r2049.cn") return "https://dsh.r2049.cn";
+    if (lane === "standard" && this.baseUrl === this.proGatewayBaseUrl) {
+      const standard = process.env.DSH_REMOTE_SERVER?.trim();
+      if (standard !== void 0 && standard.length > 0) {
+        try {
+          return normalizeServerUrl(standard);
+        } catch {
+        }
+      }
     }
     return this.baseUrl;
   }

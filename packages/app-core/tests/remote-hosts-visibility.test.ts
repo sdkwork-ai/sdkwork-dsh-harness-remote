@@ -14,13 +14,13 @@ describe('remote host local visibility', () => {
   })
 
   it('scopes hidden host lists strictly by server origin and account', () => {
-    const officialA = hostListScope({ baseUrl: 'https://dsh.r2049.cn', account: 'a@example.com' })
-    const officialB = hostListScope({ baseUrl: 'https://dsh.r2049.cn', account: 'b@example.com' })
+    const officialA = hostListScope({ baseUrl: 'https://api.birdcoder.com', account: 'a@example.com' })
+    const officialB = hostListScope({ baseUrl: 'https://api.birdcoder.com', account: 'b@example.com' })
     const selfHostedA = hostListScope({ baseUrl: 'https://remote.example.com', account: 'a@example.com' })
 
     expect(officialA).not.toBe('')
     expect(officialA).not.toBe(officialB)
     expect(officialA).not.toBe(selfHostedA)
-    expect(hostListScope({ baseUrl: 'https://dsh.r2049.cn' })).toBe('')
+    expect(hostListScope({ baseUrl: 'https://api.birdcoder.com' })).toBe('')
   })
 })

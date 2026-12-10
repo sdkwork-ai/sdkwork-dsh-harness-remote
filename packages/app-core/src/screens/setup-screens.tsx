@@ -50,7 +50,7 @@ import { strings as zhCN, type LanguagePreference } from '../locales/i18n'
 import type { BusySendMode, QuickPromptActionMode } from '../services/storage'
 
 /** Default DSH Remote Server; a build can override it via EXPO_PUBLIC_DSH_REMOTE_SERVER. */
-const defaultServerUrl = 'https://dsh.r2049.cn'
+const defaultServerUrl = 'https://api.birdcoder.com'
 const updateUrl = 'https://github.com/liguobao/ds-harness-remote/releases/latest'
 const testFlightUrl = 'https://testflight.apple.com/join/aSkJfmUJ'
 const releaseApiUrl = 'https://api.github.com/repos/liguobao/ds-harness-remote/releases/latest'

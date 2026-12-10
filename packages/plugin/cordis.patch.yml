@@ -8,7 +8,7 @@
       config:
         enabled: true
         role: host
-        serverUrl: https://dsh.r2049.cn
+        serverUrl: https://api.birdcoder.com
         codex:
           enabled: true
           binary: codex

@@ -13,8 +13,8 @@ const identity: DeviceIdentity = {
 
 describe('Remote Server API compatibility', () => {
   it('discovers each target independently and sends TURN to its verified gateway', async () => {
-    const primary = 'https://dsh.r2049.cn'
-    const peer = 'https://pro.r2049.cn'
+    const primary = 'https://api.birdcoder.com'
+    const peer = 'https://pro.api.birdcoder.com'
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ lane: 'standard' }))
       .mockResolvedValueOnce(jsonResponse({ lane: 'pro', apiBaseUrl: peer, deviceWsUrl: 'wss://pro.r2049.cn/ws/v1/connect' }))

@@ -752,8 +752,8 @@ describe('session restore state machine', () => {
     } })), prepareScenario1)
   })
   it('reuses the assigned Host gateway until a connection attempt fails', async () => {
-    const primary = 'https://test-dsh.r2049.cn'
-    const pro = 'https://test-pro.r2049.cn'
+    const primary = 'https://api-test.birdcoder.com'
+    const pro = 'https://api-test-pro.birdcoder.com'
     // Seed a route written by a prior process; the new connection starts cold.
     const saved = new Map([[JSON.stringify([primary, null, null, 'host']), pro]])
     storage.loadHostGateway.mockImplementation(async key => saved.get(key) ?? null)
@@ -794,8 +794,8 @@ describe('session restore state machine', () => {
   })
 
   it('automatically rediscovers Pro when a cold connection uses a cached standard route', async () => {
-    const standard = 'https://test-dsh.r2049.cn'
-    const pro = 'https://test-pro.r2049.cn'
+    const standard = 'https://api-test.birdcoder.com'
+    const pro = 'https://api-test-pro.birdcoder.com'
     let saved: string | null = standard
     storage.loadHostGateway.mockImplementation(async () => saved)
     storage.saveHostGateway.mockImplementation(async (_, value) => { saved = value })

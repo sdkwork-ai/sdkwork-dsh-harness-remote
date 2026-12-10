@@ -3,18 +3,33 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { generateKeyPair } from '@dsh-remote/crypto'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { IdentityStore, type HostIdentity } from '../src/identity-store.js'
 import type { SafeLogger } from '../src/logging.js'
 import { ClientServerApi, HostServerApi } from '../src/server-api.js'
 import { ServerCredentialStore } from '../src/server-credentials.js'
 
 const directories: string[] = []
+const previousProServer = process.env.DSH_REMOTE_PRO_SERVER
+const previousStandardServer = process.env.DSH_REMOTE_SERVER
 
 const cleanupContract1 = async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })))
 }
 afterEach(cleanupContract1)
+
+beforeEach(() => {
+  // The OEM pro lane is configuration, not a hard-coded r2049 mapping.
+  process.env.DSH_REMOTE_SERVER = 'https://api-test.birdcoder.com'
+  process.env.DSH_REMOTE_PRO_SERVER = 'https://api-test-pro.birdcoder.com'
+})
+
+afterEach(() => {
+  if (previousStandardServer === undefined) delete process.env.DSH_REMOTE_SERVER
+  else process.env.DSH_REMOTE_SERVER = previousStandardServer
+  if (previousProServer === undefined) delete process.env.DSH_REMOTE_PRO_SERVER
+  else process.env.DSH_REMOTE_PRO_SERVER = previousProServer
+})
 
 describe('HostServerApi', () => {
   it('discovers on the issuing server, scopes TURN to Pro and falls back only for a missing route', async () => {
@@ -22,8 +37,8 @@ describe('HostServerApi', () => {
     directories.push(directory)
     const identity = hostIdentity()
     const store = new ServerCredentialStore(directory)
-    const primary = 'https://test-dsh.r2049.cn'
-    const pro = 'https://test-pro.r2049.cn'
+    const primary = 'https://api-test.birdcoder.com'
+    const pro = 'https://api-test-pro.birdcoder.com'
     await store.save({ serverUrl: primary, deviceId: identity.deviceId, authorizationMethod: 'account', ...tokens() })
     const route = (base: string) => ({ lane: 'pro', apiBaseUrl: base, deviceWsUrl: base.replace('https:', 'wss:') + '/ws/v1/connect' })
     const fetcher = vi.fn<typeof fetch>()
@@ -53,12 +68,12 @@ describe('HostServerApi', () => {
     expect(fetcher.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true)
   })
 
-  it.each(['https://test-dsh.r2049.cn', 'https://test-pro.r2049.cn'])(
+  it.each(['https://api-test.birdcoder.com', 'https://api-test-pro.birdcoder.com'])(
     'discovers the selected Host on the issuing server %s for each Client connection', async issuer => {
       const directory = await mkdtemp(join(tmpdir(), 'dsh-client-discovery-'))
       directories.push(directory)
-      const primary = 'https://test-dsh.r2049.cn'
-      const pro = 'https://test-pro.r2049.cn'
+      const primary = 'https://api-test.birdcoder.com'
+      const pro = 'https://api-test-pro.birdcoder.com'
       const route = (lane: 'standard' | 'pro', base: string) => ({ lane, apiBaseUrl: base,
         deviceWsUrl: base.replace('https:', 'wss:') + '/ws/v1/connect' })
       const identity = hostIdentity()
@@ -95,8 +110,8 @@ describe('HostServerApi', () => {
   it('reuses the assigned lane across restarts until invalidated', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-host-gateway-cache-'))
     directories.push(directory)
-    const primary = 'https://test-dsh.r2049.cn'
-    const pro = 'https://test-pro.r2049.cn'
+    const primary = 'https://api-test.birdcoder.com'
+    const pro = 'https://api-test-pro.birdcoder.com'
     const identity = hostIdentity()
     const store = new ServerCredentialStore(directory)
     const start = Date.now()
@@ -105,7 +120,7 @@ describe('HostServerApi', () => {
       ...tokens({ accessTokenExpiresAt: start + 31 * day, refreshTokenExpiresAt: start + 32 * day }) })
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(json({ lane: 'standard', ttlSeconds: 15 }))
-      .mockResolvedValueOnce(json({ lane: 'pro', apiBaseUrl: pro, deviceWsUrl: 'wss://test-pro.r2049.cn/ws/v1/connect' }))
+      .mockResolvedValueOnce(json({ lane: 'pro', apiBaseUrl: pro, deviceWsUrl: 'wss://api-test-pro.birdcoder.com/ws/v1/connect' }))
     const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
     const startHost = () => new HostServerApi(primary, new ServerCredentialStore(directory), fetcher)
     try {
@@ -127,7 +142,7 @@ describe('HostServerApi', () => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-'))
     directories.push(directory)
     const identity = hostIdentity()
-    const serverUrl = 'https://dsh.r2049.cn'
+    const serverUrl = 'https://api.birdcoder.com'
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(json(tokens()))
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
     const api = new HostServerApi(serverUrl, new ServerCredentialStore(directory), fetchMock, 'host', [], logger as unknown as SafeLogger)
@@ -162,13 +177,13 @@ describe('HostServerApi', () => {
     const identity = hostIdentity()
     const store = new ServerCredentialStore(directory)
     await store.save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: identity.deviceId,
       authorizationMethod: 'account',
       ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
     })
     const fetchMock = vi.fn<typeof fetch>()
-    const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+    const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
     await expect(api.authenticate(identity)).rejects.toMatchObject({ code: 'SERVER_CREDENTIALS_LOCK_DIRECTORY', retryable: false })
     expect(fetchMock).not.toHaveBeenCalled()
   })
@@ -220,13 +235,13 @@ describe('HostServerApi', () => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-pairing-discovery-'))
     directories.push(directory)
     for (const capability of [undefined, false, 'dsh-pairing-v2', 'dsh-pairing-v1']) {
-      const api = new HostServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory),
+      const api = new HostServerApi('https://api.birdcoder.com', new ServerCredentialStore(directory),
         vi.fn(async () => json({ items: [], capabilities: { devicePairing: capability } })) as unknown as typeof fetch)
       expect((await api.oauthProviders()).some(item => item.devicePairing === true)).toBe(capability === 'dsh-pairing-v1')
     }
   })
 
-  it('authorizes Host enrollment through account, code or owned-role credentials', async () => {
+  it('authorizes Host enrollment through the IAM session, a code, or an owned-role credential', async () => {
     await runScenarios(
       [
         {
@@ -251,7 +266,7 @@ describe('HostServerApi', () => {
               throw new Error(`unexpected request: ${url}`)
             }) as unknown as typeof fetch
             const store = new ServerCredentialStore(directory)
-            const api = new HostServerApi('https://dsh.r2049.cn/', store, fetchMock)
+            const api = new HostServerApi('https://api.birdcoder.com/', store, fetchMock)
             api.setHarnessVersion('0.1.0-rc.8')
             const identity = hostIdentity()
 
@@ -261,7 +276,7 @@ describe('HostServerApi', () => {
             })
             await api.deviceFor('client-1')
 
-            expect(calls[0]?.url).toBe('https://dsh.r2049.cn/app/v3/api/ai/devices/register')
+            expect(calls[0]?.url).toBe('https://api.birdcoder.com/app/v3/api/ai/devices/register')
             expect(calls[0]?.init?.headers).toMatchObject({
               Authorization: 'Bearer iam-auth-token',
               'Access-Token': 'iam-access-token',
@@ -272,7 +287,8 @@ describe('HostServerApi', () => {
               device: { deviceId: identity.deviceId, role: 'host', identityKey: identity.publicKey },
             })
             expect(registeredDevice.device).toHaveProperty('harnessVersion', '0.1.0-rc.8')
-            expect(calls[1]?.init?.headers).toMatchObject({ Authorization: 'Bearer access-token-value' })
+            expect(calls[1]?.url).toBe('https://api.birdcoder.com/app/v3/api/ai/devices/client-1')
+            expect(calls[1]?.init?.headers).toMatchObject({ Authorization: 'Bearer iam-auth-token' })
             const stored = await readFile(join(directory, 'server-credentials.json'), 'utf8')
             expect(stored).toContain('iam_session')
             expect(stored).not.toContain('iam-auth-token')
@@ -281,7 +297,7 @@ describe('HostServerApi', () => {
               expect((await stat(join(directory, 'server-credentials.json'))).mode & 0o777).toBe(0o600)
             }
 
-            const reloaded = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const reloaded = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             await reloaded.authenticate(identity)
             expect(fetchMock).toHaveBeenCalledTimes(2)
             expect(reloaded.currentAuthorization()).toMatchObject({
@@ -296,7 +312,7 @@ describe('HostServerApi', () => {
             directories.push(directory)
             const fetchMock = vi.fn(async () => json(tokens())) as unknown as typeof fetch
             const store = new ServerCredentialStore(directory)
-            const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             api.setHarnessVersion('0.1.0-rc.8')
             const identity = hostIdentity()
 
@@ -305,7 +321,7 @@ describe('HostServerApi', () => {
             })
 
             expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe(
-              'https://dsh.r2049.cn/api/v1/devices/register-with-code',
+              'https://api.birdcoder.com/api/v1/devices/register-with-code',
             )
             expect(JSON.parse(String(vi.mocked(fetchMock).mock.calls[0]?.[1]?.body))).toMatchObject({
               code: 'ABCD-EFGH',
@@ -316,7 +332,7 @@ describe('HostServerApi', () => {
                 harnessVersion: '0.1.0-rc.8',
               },
             })
-            await expect(store.load('https://dsh.r2049.cn', identity.deviceId)).resolves.toMatchObject({
+            await expect(store.load('https://api.birdcoder.com', identity.deviceId)).resolves.toMatchObject({
               authorizationMethod: 'host_registration_code',
             })
           },
@@ -328,7 +344,7 @@ describe('HostServerApi', () => {
             directories.push(directory)
             const fetchMock = vi.fn(async () => json(tokens())) as unknown as typeof fetch
             const store = new ServerCredentialStore(directory)
-            const api = new ClientServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const api = new ClientServerApi('https://api.birdcoder.com', store, fetchMock)
             api.setHarnessVersion('0.1.0-rc.8')
             const identity = hostIdentity()
 
@@ -340,7 +356,7 @@ describe('HostServerApi', () => {
             })
 
             expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe(
-              'https://dsh.r2049.cn/api/v1/devices/register-owned-role',
+              'https://api.birdcoder.com/api/v1/devices/register-owned-role',
             )
             expect(vi.mocked(fetchMock).mock.calls[0]?.[1]?.headers).toMatchObject({
               Authorization: 'Bearer authorizing-device-token',
@@ -350,7 +366,7 @@ describe('HostServerApi', () => {
               device: { deviceId: identity.deviceId, role: 'client' },
             })
             expect(registeredDevice.device).not.toHaveProperty('harnessVersion')
-            await expect(store.load('https://dsh.r2049.cn', identity.deviceId)).resolves.toMatchObject({
+            await expect(store.load('https://api.birdcoder.com', identity.deviceId)).resolves.toMatchObject({
               authorizationMethod: 'owned_device',
               account: 'owner@example.com',
             })
@@ -369,24 +385,24 @@ describe('HostServerApi', () => {
     const identity = hostIdentity()
     const store = new ServerCredentialStore(directory)
     await store.save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: identity.deviceId,
       authorizationMethod: 'account',
       account: 'owner@example.com',
       ...tokens(),
     })
     const fetchMock = vi.fn(async () => json({ deviceId: identity.deviceId })) as unknown as typeof fetch
-    const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+    const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
     api.bindIdentity(identity)
 
     await api.revokeCurrentDevice()
 
-    expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe('https://dsh.r2049.cn/api/v1/devices/self')
+    expect(String(vi.mocked(fetchMock).mock.calls[0]?.[0])).toBe('https://api.birdcoder.com/api/v1/devices/self')
     expect(vi.mocked(fetchMock).mock.calls[0]?.[1]).toMatchObject({
       method: 'DELETE',
       headers: { Authorization: 'Bearer access-token-value' },
     })
-    await expect(store.load('https://dsh.r2049.cn', identity.deviceId)).resolves.toBeUndefined()
+    await expect(store.load('https://api.birdcoder.com', identity.deviceId)).resolves.toBeUndefined()
   })
 
   it('reports account authorization when a fresh Host cannot register anonymously', async () => {
@@ -395,7 +411,7 @@ describe('HostServerApi', () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       error: { code: 'ACCOUNT_AUTH_REQUIRED', message: 'host registration requires account login', retryable: false },
     }), { status: 401, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch
-    const api = new HostServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
+    const api = new HostServerApi('https://api.birdcoder.com', new ServerCredentialStore(directory), fetchMock)
 
     await expect(api.authenticate(hostIdentity())).rejects.toMatchObject({ code: 'ACCOUNT_AUTH_REQUIRED', retryable: false })
   })
@@ -478,12 +494,12 @@ describe('HostServerApi', () => {
       const identity = hostIdentity()
       const store = new ServerCredentialStore(directory)
       await store.save({
-        serverUrl: 'https://dsh.r2049.cn',
+        serverUrl: 'https://api.birdcoder.com',
         deviceId: identity.deviceId,
         authorizationMethod: 'account',
         ...tokens(scenario.expiredAccess ? { accessTokenExpiresAt: Date.now() - 1 } : {}),
       })
-      const api = new ClientServerApi('https://dsh.r2049.cn', store, vi.fn(async () => {
+      const api = new ClientServerApi('https://api.birdcoder.com', store, vi.fn(async () => {
         if (scenario.response instanceof Error) throw scenario.response
         return scenario.response.clone()
       }) as unknown as typeof fetch)
@@ -491,7 +507,7 @@ describe('HostServerApi', () => {
       await expect(api.listDevices()).rejects.toMatchObject({
         code: scenario.code, ...('retryable' in scenario ? { retryable: scenario.retryable } : {}),
       })
-      await expect(store.load('https://dsh.r2049.cn', identity.deviceId)).resolves.toMatchObject({
+      await expect(store.load('https://api.birdcoder.com', identity.deviceId)).resolves.toMatchObject({
         accessToken: 'access-token-value',
         refreshToken: 'refresh-token-value',
       })
@@ -509,7 +525,7 @@ describe('HostServerApi', () => {
             const identity = hostIdentity()
             const store = new ServerCredentialStore(directory)
             await store.save({
-              serverUrl: 'https://dsh.r2049.cn',
+              serverUrl: 'https://api.birdcoder.com',
               deviceId: identity.deviceId,
               authorizationMethod: 'account',
               account: 'host@example.com',
@@ -518,12 +534,12 @@ describe('HostServerApi', () => {
             const fetchMock = vi.fn(async () =>
               json(tokens({ accessToken: 'rotated-access-value', refreshToken: 'rotated-refresh-value' })),
             ) as unknown as typeof fetch
-            const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
 
             await expect(api.authenticate(identity)).resolves.toMatchObject({
               accessToken: 'rotated-access-value',
             })
-            await expect(store.load('https://dsh.r2049.cn', identity.deviceId)).resolves.toMatchObject({
+            await expect(store.load('https://api.birdcoder.com', identity.deviceId)).resolves.toMatchObject({
               account: 'host@example.com',
             })
             expect(JSON.parse(String(vi.mocked(fetchMock).mock.calls[0]?.[1]?.body))).toMatchObject({
@@ -540,7 +556,7 @@ describe('HostServerApi', () => {
             const identity = hostIdentity()
             const store = new ServerCredentialStore(directory)
             await store.save({
-              serverUrl: 'https://dsh.r2049.cn',
+              serverUrl: 'https://api.birdcoder.com',
               deviceId: identity.deviceId,
               authorizationMethod: 'owned_device',
               ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
@@ -551,9 +567,9 @@ describe('HostServerApi', () => {
                 tokens({ accessToken: 'rotated-access-value', refreshToken: 'rotated-refresh-value' }),
               )
             }) as unknown as typeof fetch
-            const first = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const first = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             const second = new HostServerApi(
-              'https://dsh.r2049.cn',
+              'https://api.birdcoder.com',
               new ServerCredentialStore(directory),
               fetchMock,
             )
@@ -574,7 +590,7 @@ describe('HostServerApi', () => {
             const identity = hostIdentity()
             const store = new ServerCredentialStore(directory)
             await store.save({
-              serverUrl: 'https://dsh.r2049.cn',
+              serverUrl: 'https://api.birdcoder.com',
               deviceId: identity.deviceId,
               authorizationMethod: 'account',
               ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
@@ -585,7 +601,7 @@ describe('HostServerApi', () => {
                 tokens({ accessToken: 'rotated-access-value', refreshToken: 'rotated-refresh-value' }),
               )
             }) as unknown as typeof fetch
-            const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             api.bindIdentity(identity)
             const results = await Promise.all([
               api.refreshCredentials('access-token-value'),
@@ -604,7 +620,7 @@ describe('HostServerApi', () => {
             const identity = hostIdentity()
             const store = new ServerCredentialStore(directory)
             await store.save({
-              serverUrl: 'https://dsh.r2049.cn',
+              serverUrl: 'https://api.birdcoder.com',
               deviceId: identity.deviceId,
               authorizationMethod: 'owned_device',
               ...tokens({
@@ -632,7 +648,7 @@ describe('HostServerApi', () => {
                   }),
                 ),
               )
-            const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             await expect(api.authenticate(identity)).resolves.toMatchObject({
               accessToken: 'rotated-access-step-2',
               refreshToken: 'rotated-refresh-step-2',
@@ -665,9 +681,9 @@ describe('HostServerApi', () => {
                   }),
                 ),
               )
-            const secondApi = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const secondApi = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             await store.save({
-              serverUrl: 'https://dsh.r2049.cn',
+              serverUrl: 'https://api.birdcoder.com',
               deviceId: identity.deviceId,
               authorizationMethod: 'owned_device',
               ...tokens({
@@ -682,7 +698,7 @@ describe('HostServerApi', () => {
               phase: 'credential_refresh',
             })
             expect(fetchMock).toHaveBeenCalledTimes(2)
-            await expect(store.load('https://dsh.r2049.cn', identity.deviceId)).resolves.toMatchObject({
+            await expect(store.load('https://api.birdcoder.com', identity.deviceId)).resolves.toMatchObject({
               refreshToken: 'rotated-refresh-step-4',
             })
           },
@@ -695,7 +711,7 @@ describe('HostServerApi', () => {
             const identity = hostIdentity()
             const store = new ServerCredentialStore(directory)
             await store.save({
-              serverUrl: 'https://dsh.r2049.cn',
+              serverUrl: 'https://api.birdcoder.com',
               deviceId: identity.deviceId,
               authorizationMethod: 'account',
               ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
@@ -703,7 +719,7 @@ describe('HostServerApi', () => {
             const fetchMock = vi.fn(async () =>
               errorJson('AUTH_INVALID', 'refresh token reuse detected', 401),
             ) as unknown as typeof fetch
-            const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+            const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
             await expect(api.authenticate(identity)).rejects.toMatchObject({
               code: 'AUTH_INVALID',
               phase: 'credential_refresh',
@@ -725,7 +741,7 @@ describe('HostServerApi', () => {
     directories.push(directory)
     const fetchMock = vi.fn(async () => json(tokens())) as unknown as typeof fetch
     const identity = hostIdentity()
-    const api = new ClientServerApi('https://dsh.r2049.cn', new ServerCredentialStore(directory), fetchMock)
+    const api = new ClientServerApi('https://api.birdcoder.com', new ServerCredentialStore(directory), fetchMock)
 
     await api.authorizeWithSdkworkTokens(identity, {
       authToken: 'iam-auth-token',
@@ -788,17 +804,17 @@ it('preserves credentials through gateway failures and recovers on the next atte
       directories.push(directory)
       const identity = hostIdentity()
       const store = new ServerCredentialStore(directory)
-      const initial = await store.save({ serverUrl: 'https://dsh.r2049.cn', deviceId: identity.deviceId,
+      const initial = await store.save({ serverUrl: 'https://api.birdcoder.com', deviceId: identity.deviceId,
         authorizationMethod: 'account', ...tokens({ accessTokenExpiresAt: Date.now() - 1 }) })
       const fetchMock = vi.fn()
         .mockResolvedValueOnce(new Response('<html>gateway unavailable</html>', { status }))
         .mockResolvedValueOnce(json(tokens({ refreshToken: 'recovered-refresh-value' })))
-      const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+      const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
       await expect(api.authenticate(identity)).rejects.toMatchObject({
         code: status === 429 ? 'RATE_LIMITED' : 'CONNECTION_FAILED', status,
         retryable: true, phase: 'credential_refresh', reason: 'invalid_json',
       })
-      expect(await store.load('https://dsh.r2049.cn', identity.deviceId)).toEqual(initial)
+      expect(await store.load('https://api.birdcoder.com', identity.deviceId)).toEqual(initial)
       expect((await api.authenticate(identity)).refreshToken).toBe('recovered-refresh-value')
       const bodies = fetchMock.mock.calls.map(call => JSON.parse(call[1].body as string))
       expect(bodies.every(body => body.refreshToken === initial.refreshToken)).toBe(true)
@@ -811,9 +827,9 @@ it('does not treat a 503 authorization-shaped envelope as permanent authorizatio
   directories.push(directory)
   const identity = hostIdentity()
   const store = new ServerCredentialStore(directory)
-  await store.save({ serverUrl: 'https://dsh.r2049.cn', deviceId: identity.deviceId,
+  await store.save({ serverUrl: 'https://api.birdcoder.com', deviceId: identity.deviceId,
     authorizationMethod: 'account', ...tokens({ accessTokenExpiresAt: Date.now() - 1 }) })
-  const api = new HostServerApi('https://dsh.r2049.cn', store,
+  const api = new HostServerApi('https://api.birdcoder.com', store,
     vi.fn(async () => errorJson('AUTH_INVALID', 'server internal failure', 503)) as unknown as typeof fetch)
   await expect(api.authenticate(identity)).rejects.toMatchObject({
     code: 'CONNECTION_FAILED', retryable: true, status: 503, phase: 'credential_refresh', reason: 'http_error',
@@ -825,14 +841,14 @@ it('uses newly saved credentials after a delayed refresh rejection without retry
   directories.push(directory)
   const identity = hostIdentity()
   const store = new ServerCredentialStore(directory)
-  const initial = await store.save({ serverUrl: 'https://dsh.r2049.cn', deviceId: identity.deviceId,
+  const initial = await store.save({ serverUrl: 'https://api.birdcoder.com', deviceId: identity.deviceId,
     authorizationMethod: 'account', ...tokens({ accessTokenExpiresAt: Date.now() - 1 }) })
   const newer = { ...initial, ...tokens({ accessToken: 'newer-access-token-value', refreshToken: 'newer-refresh-token-value' }) }
   const fetchMock = vi.fn(async () => {
     await store.save(newer)
     return errorJson('AUTH_INVALID', 'obsolete refresh token', 401)
   })
-  const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock as unknown as typeof fetch)
+  const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock as unknown as typeof fetch)
   expect((await api.authenticate(identity)).refreshToken).toBe(newer.refreshToken)
   expect(fetchMock).toHaveBeenCalledTimes(1)
 })
@@ -855,17 +871,17 @@ it('retries unstructured authorization responses but preserves explicit protocol
     directories.push(directory)
     const identity = hostIdentity()
     const store = new ServerCredentialStore(directory)
-    const initial = await store.save({ serverUrl: 'https://dsh.r2049.cn', deviceId: identity.deviceId,
+    const initial = await store.save({ serverUrl: 'https://api.birdcoder.com', deviceId: identity.deviceId,
       authorizationMethod: 'account', ...tokens({ accessTokenExpiresAt: Date.now() - 1 }) })
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(row.body, { status: row.status }))
       .mockResolvedValueOnce(json(tokens({ refreshToken: 'recovered-refresh-value' })))
-    const api = new HostServerApi('https://dsh.r2049.cn', store, fetchMock)
+    const api = new HostServerApi('https://api.birdcoder.com', store, fetchMock)
     await expect(api.authenticate(identity)).rejects.toMatchObject({
       code: row.terminal ?? (row.limited ? 'RATE_LIMITED' : 'CONNECTION_FAILED'), retryable: row.terminal === undefined,
       status: row.status, phase: 'credential_refresh', reason: row.reason ?? 'http_error',
     })
-    expect(await store.load('https://dsh.r2049.cn', identity.deviceId)).toEqual(initial)
+    expect(await store.load('https://api.birdcoder.com', identity.deviceId)).toEqual(initial)
     if (row.terminal === undefined) {
       expect((await api.authenticate(identity)).refreshToken).toBe('recovered-refresh-value')
       expect(fetchMock).toHaveBeenCalledTimes(2)
@@ -884,7 +900,7 @@ it.each(['refresh response', 'disk write'])('clears authorization during a pendi
   directories.push(directory)
   const identity = hostIdentity()
   const store = new ServerCredentialStore(directory)
-  const url = 'https://dsh.r2049.cn'
+  const url = 'https://api.birdcoder.com'
   await store.save({ serverUrl: url, deviceId: identity.deviceId, authorizationMethod: 'account', ...tokens() })
   const started = deferredSignal()
   const resume = deferredSignal()
@@ -916,7 +932,7 @@ it.each(['logout', 'new identity'])('discards an outstanding stored policy read 
   directories.push(directory)
   const store = new ServerCredentialStore(directory)
   const identity = hostIdentity()
-  const url = 'https://dsh.r2049.cn'
+  const url = 'https://api.birdcoder.com'
   const previous = await store.save({ serverUrl: url, deviceId: identity.deviceId, authorizationMethod: 'account',
     pairingRestricted: true, ...tokens() })
   const api = new HostServerApi(url, store)
@@ -949,7 +965,7 @@ describe('Host background authorization', () => {
       directories.push(directory)
       const identity = hostIdentity()
       const store = new ServerCredentialStore(directory)
-      const serverUrl = 'https://dsh.r2049.cn'
+      const serverUrl = 'https://api.birdcoder.com'
       if (reason !== 'credentials_missing') {
         await store.save({
           serverUrl: reason === 'server_url_mismatch' ? 'https://other.example' : serverUrl,
@@ -971,7 +987,7 @@ describe('Host background authorization', () => {
     directories.push(directory)
     const identity = hostIdentity()
     const store = new ServerCredentialStore(directory)
-    const serverUrl = 'https://dsh.r2049.cn'
+    const serverUrl = 'https://api.birdcoder.com'
     await store.save({ serverUrl, deviceId: identity.deviceId, authorizationMethod: 'account',
       ...tokens({ accessTokenExpiresAt: Date.now() - 1, refreshTokenExpiresAt: Date.now() + 10_000 }) })
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json(tokens()))
@@ -984,7 +1000,7 @@ it('keeps a new grant when the old control connection reports revocation', async
   const directory = await mkdtemp(join(tmpdir(), 'dsh-stale-revocation-'))
   directories.push(directory)
   const store = new ServerCredentialStore(directory)
-  const url = 'https://dsh.r2049.cn'
+  const url = 'https://api.birdcoder.com'
   const identity = hostIdentity()
   const old = await store.save({ serverUrl: url, deviceId: identity.deviceId, authorizationMethod: 'account', ...tokens() })
   const api = new HostServerApi(url, store)
@@ -1003,7 +1019,7 @@ it.each(['logout', 'logout from another instance', 'identity switch'])('discards
   const directory = await mkdtemp(join(tmpdir(), 'dsh-stale-grant-'))
   directories.push(directory)
   const store = new ServerCredentialStore(directory)
-  const url = 'https://dsh.r2049.cn'
+  const url = 'https://api.birdcoder.com'
   const identity = hostIdentity()
   const started = deferredSignal()
   const resume = deferredSignal()

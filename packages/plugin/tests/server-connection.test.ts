@@ -37,8 +37,8 @@ class FakeWebSocket {
 
 describe('HostServerConnection', () => {
   it('rediscovers before reconnecting and follows a changed assignment with the same identity', async () => {
-    const primary = 'https://test-dsh.r2049.cn'
-    const discover = vi.fn().mockResolvedValueOnce('https://test-pro.r2049.cn').mockResolvedValueOnce(undefined)
+    const primary = 'https://api-test.birdcoder.com'
+    const discover = vi.fn().mockResolvedValueOnce('https://api-test-pro.birdcoder.com').mockResolvedValueOnce(undefined)
     const forgetHostGateway = vi.fn(async () => {})
     const api = { baseUrl: primary, forgetHostGateway, discoverHostGateway: discover, authenticate: async () => ({ accessToken: 'token' }) }
     const sockets: FakeWebSocket[] = []
@@ -55,7 +55,7 @@ describe('HostServerConnection', () => {
       sockets[0]!.close(1013, 'rediscover gateway')
       await vi.waitFor(() => expect(sockets).toHaveLength(2))
       expect(open.mock.calls.map(([url]) => url)).toEqual([
-        'wss://test-pro.r2049.cn/ws/v1/connect', 'wss://test-dsh.r2049.cn/ws/v1/connect',
+        'wss://api-test-pro.birdcoder.com/ws/v1/connect', 'wss://api-test.birdcoder.com/ws/v1/connect',
       ])
       expect(discover.mock.calls).toEqual([[identity], [identity]])
       expect(forgetHostGateway).toHaveBeenCalledTimes(1)
@@ -299,7 +299,7 @@ describe('HostServerConnection', () => {
       close: vi.fn(async () => undefined),
     } as unknown as ConnectionController
     const api = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
       refreshCredentials: vi.fn(),
@@ -487,7 +487,7 @@ describe('HostServerConnection', () => {
       close: vi.fn(async () => undefined),
     } as unknown as ConnectionController
     const api = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
       deviceFor: vi.fn(async () => ({
@@ -587,7 +587,7 @@ describe('HostServerConnection', () => {
   it('stops reconnecting until account authorization is supplied', async () => {
     const keys = generateKeyPair(new Uint8Array(32).fill(13))
     const api = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => {
         throw new ServerApiError('ACCOUNT_AUTH_REQUIRED', 'account login required', false, 401)
@@ -616,7 +616,7 @@ describe('HostServerConnection', () => {
     let socketIndex = 0
     const createWebSocket = vi.fn(() => sockets[socketIndex++]!)
     const api = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
     } as unknown as HostServerApi
@@ -678,7 +678,7 @@ describe('HostServerConnection', () => {
             const sockets: FakeWebSocket[] = []
             let refreshed = false
             const api = {
-              baseUrl: 'https://dsh.r2049.cn',
+              baseUrl: 'https://api.birdcoder.com',
               forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
               authenticate: vi.fn(async () => ({
                 accessToken: refreshed ? 'new-access-value' : 'old-access-value',
@@ -882,7 +882,7 @@ describe('HostServerConnection', () => {
                 accessToken = 'new-access-value'
               })
             const api = {
-              baseUrl: 'https://dsh.r2049.cn',
+              baseUrl: 'https://api.birdcoder.com',
               forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
               authenticate: vi.fn(async () => ({ accessToken })),
               refreshCredentials,
@@ -950,7 +950,7 @@ describe('HostServerConnection', () => {
     let channel: AuthenticatedPeerChannel | undefined
     const server = new HostServerConnection(
       config(), { schemaVersion: 1, deviceId: 'host-1', name: 'Host', fingerprint: 'HOST', ...hostKeys },
-      {} as IdentityStore, { baseUrl: 'https://dsh.r2049.cn' } as HostServerApi,
+      {} as IdentityStore, { baseUrl: 'https://api.birdcoder.com' } as HostServerApi,
       { accept: vi.fn(async (value: AuthenticatedPeerChannel) => { channel = value }), close: vi.fn(async () => undefined) } as unknown as ConnectionController,
       logger(), () => socket,
     )
@@ -994,7 +994,7 @@ describe('HostServerConnection', () => {
       config(),
       { schemaVersion: 1, deviceId: 'host-rtc', name: 'Host', fingerprint: 'HOST', ...keys },
       { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      { baseUrl: 'https://dsh.r2049.cn' } as HostServerApi,
+      { baseUrl: 'https://api.birdcoder.com' } as HostServerApi,
       { closeConnection } as unknown as ConnectionController,
       logger(),
       () => new FakeWebSocket(),
@@ -1021,7 +1021,7 @@ describe('HostServerConnection', () => {
       config(),
       { schemaVersion: 1, deviceId: 'host-rtc', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
       { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      { baseUrl: 'https://dsh.r2049.cn', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
+      { baseUrl: 'https://api.birdcoder.com', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
       connections,
       logger(),
       () => socket,
@@ -1056,7 +1056,7 @@ describe('HostServerConnection', () => {
       { ...cfg, forceRelay: false },
       { schemaVersion: 1, deviceId: 'host-rtc', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
       { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      { baseUrl: 'https://dsh.r2049.cn', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
+      { baseUrl: 'https://api.birdcoder.com', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
       connections, logger(), () => socket, async () => undefined,
     )
     const requests: Array<{ connectionId: string; requestId: string; ticket: string }> = []
@@ -1097,7 +1097,7 @@ describe('HostServerConnection', () => {
       { ...cfg, forceRelay: false, reconnect: { ...cfg.reconnect, enabled: true, initialDelayMs: 20, maxDelayMs: 120 } },
       { schemaVersion: 1, deviceId: 'host-rtc', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
       { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      { baseUrl: 'https://dsh.r2049.cn', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })), refreshCredentials: vi.fn(async () => undefined) } as unknown as HostServerApi,
+      { baseUrl: 'https://api.birdcoder.com', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })), refreshCredentials: vi.fn(async () => undefined) } as unknown as HostServerApi,
       { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
       logger(),
       () => { const socket = new FakeWebSocket(); sockets.push(socket); return socket },
@@ -1179,7 +1179,7 @@ describe('HostServerConnection', () => {
           { ...cfg, forceRelay: false, reconnect: { ...cfg.reconnect, enabled: true, initialDelayMs: 100, maxDelayMs: 400, jitter: 0 } },
           { schemaVersion: 1, deviceId: 'host-shutdown', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
           { trustedPeer: vi.fn() } as unknown as IdentityStore,
-          { baseUrl: 'https://dsh.r2049.cn', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
+          { baseUrl: 'https://api.birdcoder.com', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
           { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
           logger(), () => { const socket = new FakeWebSocket(); sockets.push(socket); return socket }, async () => undefined,
         )
@@ -1221,7 +1221,7 @@ describe('HostServerConnection', () => {
       { ...cfg, forceRelay: false, reconnect: { ...cfg.reconnect, enabled: true } },
       { schemaVersion: 1, deviceId: 'host-rtc', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
       { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      { baseUrl: 'https://dsh.r2049.cn', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
+      { baseUrl: 'https://api.birdcoder.com', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
       { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
       logger(), () => { const socket = new FakeWebSocket(); sockets.push(socket); return socket }, async () => undefined,
     )
@@ -1276,7 +1276,7 @@ describe('HostServerConnection', () => {
       config(),
       { schemaVersion: 1, deviceId: 'host-negotiating', name: 'Host', fingerprint: 'HOST', ...keys },
       { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      { baseUrl: 'https://dsh.r2049.cn' } as HostServerApi,
+      { baseUrl: 'https://api.birdcoder.com' } as HostServerApi,
       { closeConnection } as unknown as ConnectionController,
       logger(),
       () => new FakeWebSocket(),
@@ -1505,7 +1505,7 @@ function config(): ResolvedConfig {
     loopback: { ports: [] },
     enabled: true,
     role: 'host',
-    serverUrl: 'https://dsh.r2049.cn',
+    serverUrl: 'https://api.birdcoder.com',
     deviceName: 'Host',
     forceRelay: true,
     rotatePinnedPeerKey: false,
@@ -1543,7 +1543,7 @@ describe('pinned peer identity rotation', () => {
     const peer = { ...stalePin, publicKey: NEW_KEY }
     const socket = new FakeWebSocket()
     const api = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
       refreshCredentials: vi.fn(),
@@ -1642,7 +1642,7 @@ it('reconnects after temporary 1013 handshakes without spending another credenti
     const sockets: FakeWebSocket[] = []
     let accessToken = 'old-access-value'
     const api = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => ({ accessToken })),
       refreshCredentials: vi.fn(async () => { accessToken = 'new-access-value' }),
@@ -1684,7 +1684,7 @@ it('keeps reconnecting through non-protocol gateway 401 responses and becomes on
     }
     const store = new ServerCredentialStore(directory)
     const initial = await store.save({
-      serverUrl: 'https://dsh.r2049.cn', deviceId: identity.deviceId, authorizationMethod: 'account',
+      serverUrl: 'https://api.birdcoder.com', deviceId: identity.deviceId, authorizationMethod: 'account',
       accessToken: 'old-access-token-value', accessTokenExpiresAt: Date.now() - 1,
       refreshToken: 'old-refresh-token-value', refreshTokenExpiresAt: Date.now() + 86400000,
     })
@@ -1699,10 +1699,10 @@ it('keeps reconnecting through non-protocol gateway 401 responses and becomes on
     ]
     const fetcher = vi.fn(async (url: RequestInfo | URL) => {
       if (String(url).endsWith('/api/v1/routing/host')) return new Response('', { status: 404 })
-      expect(await store.load('https://dsh.r2049.cn', identity.deviceId)).toEqual(initial)
+      expect(await store.load('https://api.birdcoder.com', identity.deviceId)).toEqual(initial)
       return responses.shift()!
     })
-    const api = new HostServerApi('https://dsh.r2049.cn', store, fetcher)
+    const api = new HostServerApi('https://api.birdcoder.com', store, fetcher)
     const sockets: FakeWebSocket[] = []
     const logs = logger()
     server = new HostServerConnection(
@@ -1720,7 +1720,7 @@ it('keeps reconnecting through non-protocol gateway 401 responses and becomes on
     expect(fetcher).toHaveBeenCalledTimes(5)
     expect(responses).toHaveLength(0)
     expect(logs.warn).not.toHaveBeenCalledWith('server control connection failed', expect.objectContaining({ code: 'AUTH_INVALID' }))
-    expect((await store.load('https://dsh.r2049.cn', identity.deviceId))?.refreshToken).toBe('recovered-refresh-token')
+    expect((await store.load('https://api.birdcoder.com', identity.deviceId))?.refreshToken).toBe('recovered-refresh-token')
   } finally {
     await server?.stop()
     await rm(directory, { recursive: true, force: true })
@@ -1732,7 +1732,7 @@ it('reconnects when the control WebSocket goes silent beyond 3x heartbeatInterva
   const sockets: FakeWebSocket[] = []
   const logs = logger()
   const api = {
-    baseUrl: 'https://dsh.r2049.cn',
+    baseUrl: 'https://api.birdcoder.com',
     forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
     authenticate: vi.fn(async () => ({ accessToken: 'access-token' })),
   } as unknown as HostServerApi
@@ -1795,7 +1795,7 @@ it('completes watchdog reconnect and stop even when an async control frame handl
   const sockets: FakeWebSocket[] = []
   let resolveDeviceLookup: ((value: unknown) => void) | undefined
   const api = {
-    baseUrl: 'https://dsh.r2049.cn',
+    baseUrl: 'https://api.birdcoder.com',
     forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
     authenticate: vi.fn(async () => ({ accessToken: 'access-token' })),
     deviceFor: vi.fn(() => new Promise(resolve => { resolveDeviceLookup = resolve })),
@@ -1945,7 +1945,7 @@ it('automatically recovers from a stalled CONNECTING upgrade or stalled 4002 cre
   let resolveRefresh: (() => void) | undefined
   let resolveSlowLookup: ((value: unknown) => void) | undefined
   const api = {
-    baseUrl: 'https://dsh.r2049.cn',
+    baseUrl: 'https://api.birdcoder.com',
     forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
     authenticate: vi.fn(async () => ({ accessToken: 'access-token' })),
     refreshCredentials: vi.fn(() => new Promise<void>(resolve => { resolveRefresh = resolve })),
@@ -2068,7 +2068,7 @@ it('stops sending remaining fragments when a relay tunnel is dropped mid-send', 
     config(),
     { schemaVersion: 1, deviceId: 'host-frag', name: 'Host', fingerprint: 'HOST', ...hostKeys },
     { trustedPeer: () => undefined } as unknown as IdentityStore,
-    { baseUrl: 'https://dsh.r2049.cn' } as HostServerApi,
+    { baseUrl: 'https://api.birdcoder.com' } as HostServerApi,
     {
       accept: vi.fn(async (ch: AuthenticatedPeerChannel) => { accepted = ch }),
       closeConnection: vi.fn(async () => false),
@@ -2166,7 +2166,7 @@ it('retires the old Relay data socket after WebRTC upgrade drain so idle close c
     close: vi.fn(async () => undefined),
   } as unknown as ConnectionController
   const api = {
-    baseUrl: 'https://dsh.r2049.cn',
+    baseUrl: 'https://api.birdcoder.com',
     forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
     authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
     deviceFor: vi.fn(async () => ({
@@ -2349,7 +2349,7 @@ it('closes the draining WebRTC PeerConnection when the remote peer closes the dr
     close: vi.fn(async () => undefined),
   } as unknown as ConnectionController
   const api = {
-    baseUrl: 'https://dsh.r2049.cn',
+    baseUrl: 'https://api.birdcoder.com',
     discoverHostGateway: async () => undefined,
     forgetHostGateway: async () => {},
     authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
@@ -2552,7 +2552,7 @@ it('attaches the assigned Relay data socket and ControlLease when handleRtcFaile
     identity,
     { trustedPeer: () => peer } as unknown as IdentityStore,
     {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
       authenticate: vi.fn(async () => ({ accessToken: 'access-token-value' })),
       deviceFor: vi.fn(async () => ({
@@ -2658,7 +2658,7 @@ it('does not send connection.lease.request on a reconnecting Host socket before 
     { ...config(), forceRelay: false, reconnect: { enabled: true, initialDelayMs: 5, maxDelayMs: 10, jitter: 0 } },
     { schemaVersion: 1, deviceId: 'host-lease-gate', name: 'Host', fingerprint: 'HOST', ...hostKeys },
     { trustedPeer: () => undefined } as unknown as IdentityStore,
-    { baseUrl: 'https://dsh.r2049.cn', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
+    { baseUrl: 'https://api.birdcoder.com', forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined, authenticate: vi.fn(async () => ({ accessToken: 'access-token' })) } as unknown as HostServerApi,
     { accept: vi.fn(async () => undefined), close: vi.fn(async () => undefined), closeConnection: vi.fn(async () => true) } as unknown as ConnectionController,
     logger(),
     () => { const ws = new FakeWebSocket(); sockets.push(ws); return ws },

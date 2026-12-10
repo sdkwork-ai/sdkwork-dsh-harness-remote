@@ -284,8 +284,8 @@ it('persists encrypted scoped hiddenHosts, isolates accounts, prunes removed dev
   }
 
   const a = await load()
-  const scopeA = a.hostListScope({ baseUrl: 'https://dsh.r2049.cn', account: 'alice@example.com' })
-  const scopeB = a.hostListScope({ baseUrl: 'https://dsh.r2049.cn', account: 'bob@example.com' })
+  const scopeA = a.hostListScope({ baseUrl: 'https://api.birdcoder.com', account: 'alice@example.com' })
+  const scopeB = a.hostListScope({ baseUrl: 'https://api.birdcoder.com', account: 'bob@example.com' })
   expect(a.hostListScope(undefined)).toBe('')
 
   a.hideOfflineHost(scopeA, 'retired-win-rc1')

@@ -271,7 +271,11 @@ export class HostServerApi {
       return
     }
     try {
-      await this.request<unknown>('/api/v1/devices/self', { method: 'DELETE' })
+      if (this.hasIamSession()) {
+        await this.iamRequest<unknown>(`/app/v3/api/ai/devices/${encodeURIComponent(identity.deviceId)}`, { method: 'DELETE' })
+      } else {
+        await this.request<unknown>('/api/v1/devices/self', { method: 'DELETE' })
+      }
     } finally {
       await this.clearAuthorization()
     }
@@ -581,7 +585,9 @@ export class HostServerApi {
       signal?.throwIfAborted()
       const query = new URLSearchParams({ limit: '50' })
       if (cursor !== undefined) query.set('cursor', cursor)
-      const result = await this.request<{ items?: unknown; nextCursor?: unknown }>(`/api/v1/devices?${query}`, { signal })
+      const result = this.hasIamSession()
+        ? await this.iamRequest<{ items?: unknown; nextCursor?: unknown }>(`/app/v3/api/ai/devices?${query}`, { signal })
+        : await this.request<{ items?: unknown; nextCursor?: unknown }>(`/api/v1/devices?${query}`, { signal })
       if (!Array.isArray(result.items)) throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid device list.', false)
       const page = result.items.map(parseHostDevice)
       const next = result.nextCursor
@@ -601,7 +607,9 @@ export class HostServerApi {
   }
 
   async deviceFor(peerDeviceId: string, signal?: AbortSignal): Promise<AuthorizedPeerDevice> {
-    const result = await this.request<unknown>(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal })
+    const result = this.hasIamSession()
+      ? await this.iamRequest<unknown>(`/app/v3/api/ai/devices/${encodeURIComponent(peerDeviceId)}`, { signal })
+      : await this.request<unknown>(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal })
     return parseAuthorizedPeer(result)
   }
 
@@ -615,8 +623,14 @@ export class HostServerApi {
   }
 
   protected get proGatewayBaseUrl(): string {
-    if (this.baseUrl === 'https://test-dsh.r2049.cn') return 'https://test-pro.r2049.cn'
-    if (this.baseUrl === 'https://dsh.r2049.cn') return 'https://pro.r2049.cn'
+    const configured = process.env.DSH_REMOTE_PRO_SERVER?.trim()
+    if (configured !== undefined && configured.length > 0) {
+      try {
+        return normalizeServerUrl(configured)
+      } catch {
+        // A malformed OEM override must not break the standard lane.
+      }
+    }
     return this.baseUrl
   }
 
@@ -843,6 +857,25 @@ export class HostServerApi {
     }
   }
 
+  /**
+   * Authenticated app-api call using the embedding application's IAM session.
+   *
+   * Used for the account-scoped device surfaces the plugin shares with the
+   * SDKWork app-api authority (list/detail/revoke). The tunnel keeps using the
+   * device token; this path never persists the IAM pair.
+   */
+  private async iamRequest<TResult>(path: string, init: RequestInit = {}): Promise<TResult> {
+    const session = this.iamSession
+    if (session === undefined) {
+      throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before reading account devices.', false)
+    }
+    const body = await this.publicRequest<unknown>(path, init, undefined, undefined, {
+      Authorization: `Bearer ${session.authToken}`,
+      'Access-Token': session.accessToken,
+    })
+    return unwrapIamResponse<TResult>(body)
+  }
+
   private async publicRequest<TResult>(
     path: string,
     init: RequestInit,
@@ -938,9 +971,15 @@ export class ClientServerApi extends HostServerApi {
   async discoverPeerGateway(hostId: string, signal?: AbortSignal): Promise<string> {
     const lane = await this.discoverGatewayLane('/api/v1/routing/hosts/' + encodeURIComponent(hostId), signal)
     if (lane === 'pro') return this.proGatewayBaseUrl
-    if (lane === 'standard') {
-      if (this.baseUrl === 'https://test-pro.r2049.cn') return 'https://test-dsh.r2049.cn'
-      if (this.baseUrl === 'https://pro.r2049.cn') return 'https://dsh.r2049.cn'
+    if (lane === 'standard' && this.baseUrl === this.proGatewayBaseUrl) {
+      const standard = process.env.DSH_REMOTE_SERVER?.trim()
+      if (standard !== undefined && standard.length > 0) {
+        try {
+          return normalizeServerUrl(standard)
+        } catch {
+          // Fall through to the issuing origin when the OEM standard origin is invalid.
+        }
+      }
     }
     return this.baseUrl
   }

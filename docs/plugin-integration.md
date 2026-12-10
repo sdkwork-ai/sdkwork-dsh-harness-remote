@@ -25,8 +25,12 @@ Host 接入分为两层认证：
 插件默认 Server：
 
 ```text
-https://dsh.r2049.cn
+https://api.birdcoder.com
 ```
+
+该默认值来自 OEM 绑定（BirdCoder 生产 binding 的 `apiBaseUrl`）。嵌入应用可通过
+`serverUrl`、`DSH_REMOTE_SERVER` 或 `SDKWORK_BIRDCODER_PLATFORM_API_GATEWAY_HTTP_URL`
+覆盖；Pro 线路可用 `DSH_REMOTE_PRO_SERVER` 指定。未来更换 OEM 域名不需要修改插件代码。
 
 同时允许用户输入自定义部署地址，例如：
 
@@ -293,7 +297,7 @@ deviceId，避免用户把当前 Harness 连接回自身。
 
 ```json
 {
-  "serverUrl": "https://dsh.r2049.cn",
+  "serverUrl": "https://api.birdcoder.com",
   "authorizationMethod": "iam_session",
   "account": "user@example.com",
   "deviceId": "0198...",
@@ -364,7 +368,7 @@ Windows Harness Host 的锁恢复仍待目标平台验证。Windows 上不明 PI
 连接：
 
 ```text
-wss://dsh.r2049.cn/ws/v1/connect
+wss://api.birdcoder.com/ws/v1/connect
 ```
 
 自定义 Server 则从 HTTPS origin 派生 `wss` URL。access token 必须放在首个 `hello` frame 中，禁止放在 URL query：

@@ -32,7 +32,7 @@ describe('HostServerApi startup authorization hydration', () => {
     const identity = await new IdentityStore({ directory, role: 'host' }).loadOrCreate('test-host')
     const store = new ServerCredentialStore(directory)
     await store.save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: identity.deviceId,
       authorizationMethod: 'account',
       account: 'host@example.com',
@@ -45,7 +45,7 @@ describe('HostServerApi startup authorization hydration', () => {
     const offlineFetch = vi.fn<typeof fetch>(async () => {
       throw new Error('network down')
     })
-    const api = new HostServerApi('https://dsh.r2049.cn', store, offlineFetch, 'host')
+    const api = new HostServerApi('https://api.birdcoder.com', store, offlineFetch, 'host')
     api.bindIdentity(identity)
     await api.loadStoredPolicy()
 
@@ -66,7 +66,7 @@ describe('HostServerApi startup authorization hydration', () => {
     const identity = await new IdentityStore({ directory, role: 'host' }).loadOrCreate('test-host')
     const store = new ServerCredentialStore(directory)
     await store.save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: identity.deviceId,
       authorizationMethod: 'account',
       account: 'expired@example.com',
@@ -76,7 +76,7 @@ describe('HostServerApi startup authorization hydration', () => {
       refreshTokenExpiresAt: 1,
     })
 
-    const api = new HostServerApi('https://dsh.r2049.cn', store, fetch, 'host')
+    const api = new HostServerApi('https://api.birdcoder.com', store, fetch, 'host')
     api.bindIdentity(identity)
     await api.loadStoredPolicy()
 
@@ -88,7 +88,7 @@ describe('PluginControlRuntime host.reconnect recovery', () => {
   it('restores persisted hostControl when host.reconnect is invoked while disabled', async () => {
     const directory = await temporaryDirectory()
     const settings = settingsBinding({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       role: 'host',
       hostControl: { enabled: false },
     })

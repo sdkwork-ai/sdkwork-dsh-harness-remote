@@ -3,7 +3,14 @@ import type { Volatile, VolatileSnapshot } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 
-export const DEFAULT_REMOTE_SERVER_URL = 'https://dsh.r2049.cn'
+/**
+ * Default Remote Server origin for the BirdCoder OEM.
+ *
+ * The value is only a fallback: an embedding application selects its own OEM
+ * origin through `serverUrl`, `DSH_REMOTE_SERVER`, or the OEM platform gateway
+ * environment. Future OEM domains therefore need no code change here.
+ */
+export const DEFAULT_REMOTE_SERVER_URL = 'https://api.birdcoder.com'
 export const DEFAULT_DETACHED_APPROVAL_GRACE_SEC = 300
 export const MAX_DETACHED_APPROVAL_GRACE_SEC = 600
 
@@ -217,7 +224,9 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
   const codexEnabled = codexBackend?.enabled ?? parsed.codex?.enabled ?? true
   const acpEnabled = parsed.acp?.enabled ?? true
   const reconnect = typeof parsed.reconnect === 'object' ? parsed.reconnect : {}
-  const configuredServerUrl = parsed.serverUrl ?? env.DSH_REMOTE_SERVER
+  const configuredServerUrl = parsed.serverUrl
+    ?? env.DSH_REMOTE_SERVER
+    ?? env.SDKWORK_BIRDCODER_PLATFORM_API_GATEWAY_HTTP_URL
   const httpServerAllowlist = normalizeHttpServerAllowlist(
     parsed.httpServerAllowlist ?? parseHttpServerAllowlistEnv(env.DSH_REMOTE_HTTP_SERVER_ALLOWLIST),
   )

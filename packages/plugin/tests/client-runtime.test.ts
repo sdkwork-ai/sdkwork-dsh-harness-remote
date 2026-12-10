@@ -187,8 +187,8 @@ describe('ClientModeRuntime Host account control', () => {
       loadOrCreate: async () => identity, trustedPeer: () => undefined,
       trustPeer: async (input: unknown) => ({ ...input as object, trustedAt: 1, fingerprint: 'HOST' }),
     } as unknown as IdentityStore
-    const primary = 'https://test-dsh.r2049.cn'
-    const pro = 'https://test-pro.r2049.cn'
+    const primary = 'https://api-test.birdcoder.com'
+    const pro = 'https://api-test-pro.birdcoder.com'
     const discoverPeerGateway = vi.fn().mockResolvedValueOnce(pro).mockResolvedValueOnce(primary)
     const turnCredentials = vi.fn(async () => [])
     const server = { baseUrl: primary, bindIdentity() {}, listDevices: async () => [host],
@@ -204,7 +204,7 @@ describe('ClientModeRuntime Host account control', () => {
       const connecting = (runtime as unknown as { connect(id: string): Promise<{ client: RemoteClientCore }> }).connect('host-1')
       await vi.advanceTimersByTimeAsync(41000)
       connected = await connecting
-      expect(sockets.map(socket => socket.url)).toEqual(Array(3).fill('wss://test-pro.r2049.cn/ws/v1/connect'))
+      expect(sockets.map(socket => socket.url)).toEqual(Array(3).fill('wss://api-test-pro.birdcoder.com/ws/v1/connect'))
       for (const socket of sockets) {
         const hello = socket.sent.find(frame => frame.type === 'hello')
         expect(hello?.payload).toMatchObject({ role: 'client',
@@ -234,7 +234,7 @@ describe('ClientModeRuntime Host account control', () => {
       await vi.advanceTimersByTimeAsync(41000)
       const candidate = await background
       expect(discoverPeerGateway.mock.calls.map(([target]) => target)).toEqual(['host-1', 'host-1'])
-      expect(sockets.slice(3).map(socket => socket.url)).toEqual(Array(3).fill('wss://test-dsh.r2049.cn/ws/v1/connect'))
+      expect(sockets.slice(3).map(socket => socket.url)).toEqual(Array(3).fill('wss://api-test.birdcoder.com/ws/v1/connect'))
       expect(turnCredentials).toHaveBeenCalledWith('connection-5', primary)
       expect(state.connectionProgress).toBe(progress)
       expect(state.connectionProgressRun).toBe(run)
@@ -1542,7 +1542,7 @@ describe('ClientModeRuntime Host account control', () => {
     const replacement = generateKeyPair(new Uint8Array(32).fill(22))
     let identityKey = first.publicKey
     const server = {
-      baseUrl: 'https://dsh.r2049.cn',
+      baseUrl: 'https://api.birdcoder.com',
       bindIdentity: vi.fn(),
       devicePages: async function* () { yield [{
         deviceId: 'host-device-1',
@@ -1718,7 +1718,7 @@ function config(): ResolvedConfig {
     loopback: { ports: [] },
     enabled: true,
     role: 'both',
-    serverUrl: 'https://dsh.r2049.cn',
+    serverUrl: 'https://api.birdcoder.com',
     deviceName: 'Local Harness',
     forceRelay: false,
     rotatePinnedPeerKey: false,

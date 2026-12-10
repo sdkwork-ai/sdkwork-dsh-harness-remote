@@ -44,11 +44,11 @@ describe('Remote CLI', () => {
     directories.push(dshHome)
     const env = { DSH_HOME: dshHome }
     const root = new IdentityStore({ env }).directory
-    const directory = serverStorageDirectory(root, 'https://dsh.r2049.cn', 'host')
+    const directory = serverStorageDirectory(root, 'https://api.birdcoder.com', 'host')
     const identities = new IdentityStore({ directory, env })
     const original = await identities.loadOrCreate('CLI test Host')
     await new ServerCredentialStore(directory).save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: original.deviceId,
       authorizationMethod: 'account',
       account: 'host@example.com',
@@ -71,7 +71,7 @@ describe('Remote CLI', () => {
     expect(revoke).toHaveBeenCalledOnce()
     const rotated = JSON.parse(await readFile(join(directory, 'device.json'), 'utf8')) as { deviceId: string }
     expect(rotated.deviceId).not.toBe(original.deviceId)
-    await expect(new ServerCredentialStore(directory).load('https://dsh.r2049.cn', rotated.deviceId))
+    await expect(new ServerCredentialStore(directory).load('https://api.birdcoder.com', rotated.deviceId))
       .resolves.toBeUndefined()
     expect(output.text).toContain('local device identity was rotated')
   })
@@ -81,10 +81,10 @@ describe('Remote CLI', () => {
     directories.push(dshHome)
     const env = { DSH_HOME: dshHome }
     const root = join(dshHome, 'remote')
-    const directory = serverStorageDirectory(root, 'https://dsh.r2049.cn', 'host')
+    const directory = serverStorageDirectory(root, 'https://api.birdcoder.com', 'host')
     const identity = await new IdentityStore({ directory, env }).loadOrCreate('CLI status Host')
     await new ServerCredentialStore(directory).save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: identity.deviceId,
       authorizationMethod: 'account',
       account: 'status@example.com',
@@ -128,13 +128,13 @@ describe('Remote CLI', () => {
     directories.push(dshHome)
     const env = { DSH_HOME: dshHome }
     const legacyRoot = join(dshHome, 'remote')
-    const hostLegacyDir = serverStorageDirectory(legacyRoot, 'https://dsh.r2049.cn', 'host')
-    const clientLegacyDir = serverStorageDirectory(legacyRoot, 'https://dsh.r2049.cn', 'client')
+    const hostLegacyDir = serverStorageDirectory(legacyRoot, 'https://api.birdcoder.com', 'host')
+    const clientLegacyDir = serverStorageDirectory(legacyRoot, 'https://api.birdcoder.com', 'client')
     const originalHost = await new IdentityStore({ directory: hostLegacyDir, env, role: 'host' }).loadOrCreate('Host')
     const originalClient = await new IdentityStore({ directory: clientLegacyDir, env, role: 'client' }).loadOrCreate('Client')
     await writeFile(join(clientLegacyDir, 'device.key'), 'corrupted-client-key\n')
     await new ServerCredentialStore(clientLegacyDir).save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: originalClient.deviceId,
       authorizationMethod: 'owned_device',
       ...tokens(),
@@ -147,8 +147,8 @@ describe('Remote CLI', () => {
     expect(output.text).toContain('Remote client identity was reset')
 
     const canonicalRoot = join(dshHome, 'ds-harness-remote')
-    const hostCanonicalDir = serverStorageDirectory(canonicalRoot, 'https://dsh.r2049.cn', 'host')
-    const clientCanonicalDir = serverStorageDirectory(canonicalRoot, 'https://dsh.r2049.cn', 'client')
+    const hostCanonicalDir = serverStorageDirectory(canonicalRoot, 'https://api.birdcoder.com', 'host')
+    const clientCanonicalDir = serverStorageDirectory(canonicalRoot, 'https://api.birdcoder.com', 'client')
     const preservedHost = JSON.parse(await readFile(join(hostCanonicalDir, 'device.json'), 'utf8')) as { deviceId: string }
     const rotatedClient = JSON.parse(await readFile(join(clientCanonicalDir, 'device.json'), 'utf8')) as { deviceId: string }
     expect(preservedHost.deviceId).toBe(originalHost.deviceId)
@@ -160,13 +160,13 @@ describe('Remote CLI', () => {
     directories.push(dshHome)
     const env = { DSH_HOME: dshHome }
     const root = new IdentityStore({ env }).directory
-    const directory = serverStorageDirectory(root, 'https://dsh.r2049.cn', 'host')
+    const directory = serverStorageDirectory(root, 'https://api.birdcoder.com', 'host')
     const identities = new IdentityStore({ directory, env, role: 'host' })
     const original = await identities.loadOrCreate('CLI test Host')
     // Corrupt the key file
     await writeFile(join(directory, 'device.key'), 'corrupted-private-key\n')
     await new ServerCredentialStore(directory).save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: original.deviceId,
       authorizationMethod: 'account',
       account: 'host@example.com',
@@ -183,13 +183,13 @@ describe('Remote CLI', () => {
     directories.push(dshHome)
     const env = { DSH_HOME: dshHome }
     const root = new IdentityStore({ env }).directory
-    const directory = serverStorageDirectory(root, 'https://dsh.r2049.cn', 'host')
+    const directory = serverStorageDirectory(root, 'https://api.birdcoder.com', 'host')
     const identities = new IdentityStore({ directory, env, role: 'host' })
     const identity = await identities.loadOrCreate('Paired Host')
     const store = new ServerCredentialStore(directory)
     await store.restrictPairingHostOnly()
     await store.save({
-      serverUrl: 'https://dsh.r2049.cn',
+      serverUrl: 'https://api.birdcoder.com',
       deviceId: identity.deviceId,
       authorizationMethod: 'device_pairing',
       account: 'device:paired',
