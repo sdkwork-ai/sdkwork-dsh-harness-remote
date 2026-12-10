@@ -218,6 +218,7 @@ describe('HostServerApi', () => {
       clientVersion: '0.6.10', harnessVersion: '0.2.3',
     })])
     await expect(api.deviceFor('host-1')).resolves.toMatchObject({ deviceId: 'host-1', role: 'host' })
+    await expect(api.presenceFor('host-1')).resolves.toMatchObject({ online: true })
     for (const { url, init } of calls) {
       expect(url.startsWith('https://api.birdcoder.com/app/v3/api/ai/devices')).toBe(true)
       expect(init?.headers).toMatchObject({

@@ -664,7 +664,9 @@ export class HostServerApi {
   }
 
   async presenceFor(deviceId: string, signal?: AbortSignal): Promise<{ online: boolean; lastSeenAt?: number }> {
-    const result = await this.request<Record<string, unknown>>(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal })
+    const result = this.hasIamSession()
+      ? await this.iamRequest<Record<string, unknown>>(`/app/v3/api/ai/devices/${encodeURIComponent(deviceId)}`, { signal })
+      : await this.request<Record<string, unknown>>(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal })
     if (typeof result.online !== 'boolean'
       || (result.lastSeenAt !== null && result.lastSeenAt !== undefined && !Number.isSafeInteger(result.lastSeenAt))) {
       throw new ServerApiError('INVALID_MESSAGE', 'The Server returned invalid device presence.', false)

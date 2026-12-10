@@ -71423,7 +71423,7 @@ var HostServerApi = class {
     return result.iceServers.map(parseIceServer);
   }
   async presenceFor(deviceId, signal) {
-    const result = await this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal });
+    const result = this.hasIamSession() ? await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(deviceId)}`, { signal }) : await this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal });
     if (typeof result.online !== "boolean" || result.lastSeenAt !== null && result.lastSeenAt !== void 0 && !Number.isSafeInteger(result.lastSeenAt)) {
       throw new ServerApiError("INVALID_MESSAGE", "The Server returned invalid device presence.", false);
     }
