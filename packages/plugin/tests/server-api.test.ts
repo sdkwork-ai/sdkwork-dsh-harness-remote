@@ -188,6 +188,45 @@ describe('HostServerApi', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it('reads account devices and a peer identity from the app-api authority with IAM tokens', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-app-devices-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const host = {
+      deviceId: 'host-1',
+      role: 'host',
+      name: 'Studio',
+      platform: 'darwin',
+      membershipId: 'tenant:100001',
+      online: true,
+      clientVersion: '0.6.10',
+      harnessVersion: '0.2.3',
+    }
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, init })
+      if (url.includes('/app/v3/api/ai/devices?')) return json({ items: [host], nextCursor: null })
+      if (url.endsWith('/app/v3/api/ai/devices/host-1')) return json({ ...host, identityKey: generateKeyPair(new Uint8Array(32).fill(7)).publicKey })
+      throw new Error(`unexpected request: ${url}`)
+    }) as unknown as typeof fetch
+    const api = new HostServerApi('https://api.birdcoder.com', new ServerCredentialStore(directory), fetchMock)
+    api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+
+    await expect(api.listDevices()).resolves.toEqual([expect.objectContaining({
+      deviceId: 'host-1', membershipId: 'tenant:100001', online: true,
+      clientVersion: '0.6.10', harnessVersion: '0.2.3',
+    })])
+    await expect(api.deviceFor('host-1')).resolves.toMatchObject({ deviceId: 'host-1', role: 'host' })
+    for (const { url, init } of calls) {
+      expect(url.startsWith('https://api.birdcoder.com/app/v3/api/ai/devices')).toBe(true)
+      expect(init?.headers).toMatchObject({
+        Authorization: 'Bearer iam-auth-token',
+        'Access-Token': 'iam-access-token',
+      })
+    }
+  })
+
   it('cancels runtime-owned HTTP work through response consumption and rejects requests after close', async () => {
     await runScenarios([
       { name: 'close before response headers', body: false, timeout: false },
