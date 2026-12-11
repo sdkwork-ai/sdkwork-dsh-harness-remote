@@ -7,10 +7,12 @@
 ### 中文
 
 - **身份与登录** · 插件不再提供账号登录、注册、二次验证与 OAuth 登录，也不再渲染任何自有界面：侧边栏 Remote 面板、模式切换对话框、插件设置卡、Header/Workspace 动作与二维码面板均已移除，`client.account.*` 与 `host.account.login` 接口一并移除。浏览器半只保留通信桥：通过 Cordis 服务 `ctx.sdkworkTokenManager` 读取宿主应用的 SDKWork IAM 双 token（`authToken` + `accessToken`），经 loopback 控制路由 `account.tokens.set` 交给 Host，仅用于 `POST /app/v3/api/ai/devices/register`；Host 随后只用返回的设备令牌建立 Control WebSocket 与轮换，IAM token 不落盘、不写日志。没有 IAM 会话时插件保持未授权并等待，CLI 只保留设备注册码 `register`。
+- **连接诊断** · 浏览器控制台直接输出 WebSocket 连接情况：页面自身的 WebSocket 开启、关闭与错误（URL 只保留 origin 与路径，查询串不输出），Remote 连接状态切换，以及通过 loopback 读取并镜像的 Host 插件日志尾部，使 Host→Server 控制通道与 Client 网关事件在页面控制台可见。Host 日志端点不可用时自动退避，不会刷屏。日志沿用 `[ds-harness-remote]` 前缀与脱敏规则，`?dshRemoteDebug=1` 仍只控制浏览器侧详细日志。
 
 ### English
 
 - **Identity and sign-in** · The plugin no longer offers account sign-in, registration, 2FA, or OAuth, and it renders no UI of its own: the sidebar panel, mode-switch dialog, plugin settings card, header/workspace actions, and QR panel are gone, together with the `client.account.*` and `host.account.login` endpoints. The browser half is a headless bridge: it reads the embedding application's SDKWork IAM dual tokens (`authToken` + `accessToken`) from the Cordis service `ctx.sdkworkTokenManager` and forwards them over `account.tokens.set` to the Host, which uses them only for `POST /app/v3/api/ai/devices/register`. The Host then keeps only the returned device token pair for the Control WebSocket and rotation; IAM tokens are never persisted or logged. Without an IAM session the plugin stays unauthorized and waits; the CLI keeps only the device registration `register` command.
+- **Connection diagnostics** · The browser console now prints WebSocket connection status directly: open, close, and error events for the page's own sockets (URLs keep origin and pathname only; query strings are never printed), Remote status transitions, and a loopback-read mirror of the Host plugin log tail so the Host→Server control channel and client-mode gateway events are visible from the page. An unavailable Host log endpoint backs off instead of flooding the console. Lines keep the `[ds-harness-remote]` prefix and redaction; `?dshRemoteDebug=1` still gates verbose browser-side lines.
 
 ## 0.6.9 — 2026-12-01
 

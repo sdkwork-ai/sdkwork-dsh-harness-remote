@@ -463,6 +463,220 @@
     };
   }
 
+  // packages/plugin/src/client/console-diagnostics.ts
+  var PATCHED = Symbol.for("ds-harness-remote/websocket-diagnostics");
+  function createConsoleDiagnostics(options) {
+    let log2 = options.log, page2 = normalizePage(options.page), pollIntervalMs = Math.max(250, options.pollIntervalMs ?? 2e3), firstReadRows = Math.max(0, options.firstReadRows ?? 20), now = options.now ?? (() => Date.now()), readHostLogs = options.readHostLogs, seen = /* @__PURE__ */ new Map(), firstReadPending = !0, pollTimer, polling = !1, failureCount = 0, nextAttemptAt = 0, started = !1, removeWebSocketObserver, lastStatusSignature, remember = (fingerprint) => {
+      for (seen.set(fingerprint, !0); seen.size > 2e3; ) {
+        let oldest = seen.keys().next().value;
+        if (oldest === void 0) break;
+        seen.delete(oldest);
+      }
+    }, printRow = (row) => {
+      let fields = { level: row.level.toUpperCase(), line: row.text };
+      row.level === "error" ? log2.error("host log", fields) : row.level === "warn" ? log2.warn("host log", fields) : log2.info("host log", fields);
+    }, applySnapshot = (snapshot) => {
+      if (typeof snapshot != "object" || snapshot === null) return;
+      let record = snapshot, rows = readHostLogRows(record.entries);
+      if (rows.length === 0 && firstReadPending) {
+        firstReadPending = !1, log2.info("following Host diagnostics in the page console", { buffered: 0 });
+        return;
+      }
+      if (firstReadPending) {
+        firstReadPending = !1;
+        let buffered = typeof record.totalBuffered == "number" ? record.totalBuffered : rows.length, logLevel = typeof record.logLevel == "string" ? sanitizeText(record.logLevel) : void 0;
+        log2.info("following Host diagnostics in the page console", {
+          buffered,
+          ...logLevel === void 0 ? {} : { logLevel }
+        });
+        for (let row of firstReadRows === 0 ? [] : rows.slice(-firstReadRows)) printRow(row);
+        for (let row of rows) remember(row.fingerprint);
+        return;
+      }
+      let printed = 0, dropped = 0;
+      for (let row of rows)
+        if (!seen.has(row.fingerprint)) {
+          if (remember(row.fingerprint), printed >= 50) {
+            dropped += 1;
+            continue;
+          }
+          printed += 1, printRow(row);
+        }
+      dropped > 0 && log2.warn("Host diagnostics dropped from the page console", { dropped });
+    }, poll = async () => {
+      if (!(readHostLogs === void 0 || polling) && !(now() < nextAttemptAt)) {
+        polling = !0;
+        try {
+          let snapshot = await readHostLogs();
+          applySnapshot(snapshot), failureCount = 0, nextAttemptAt = 0;
+        } catch (error) {
+          failureCount += 1;
+          let backoffMs = Math.min(3e4, pollIntervalMs * 2 ** Math.min(failureCount - 1, 4));
+          nextAttemptAt = now() + backoffMs, failureCount === 1 ? log2.debug("Host diagnostics read failed; retrying", { code: errorCode(error), retryInMs: backoffMs }) : failureCount % 5 === 0 && log2.warn("Host diagnostics unavailable in the page console; retrying", {
+            attempts: failureCount,
+            retryInMs: backoffMs,
+            code: errorCode(error)
+          });
+        } finally {
+          polling = !1;
+        }
+      }
+    };
+    return { start: () => {
+      if (started) return () => {
+      };
+      started = !0, removeWebSocketObserver = installWebSocketDiagnostics(log2, page2, now);
+      let onOnline = () => {
+        log2.info("page network online");
+      }, onOffline = () => {
+        log2.warn("page network offline");
+      };
+      try {
+        page2.addEventListener?.("online", onOnline), page2.addEventListener?.("offline", onOffline);
+      } catch {
+      }
+      return readHostLogs !== void 0 && (pollTimer = setInterval(() => {
+        poll();
+      }, pollIntervalMs), poll()), log2.info("page console diagnostics active", {
+        pageWebSocket: removeWebSocketObserver !== void 0,
+        hostLogMirror: readHostLogs !== void 0
+      }), () => {
+        pollTimer !== void 0 && (clearInterval(pollTimer), pollTimer = void 0);
+        try {
+          page2.removeEventListener?.("online", onOnline), page2.removeEventListener?.("offline", onOffline);
+        } catch {
+        }
+        removeWebSocketObserver?.(), removeWebSocketObserver = void 0, started = !1;
+      };
+    }, observeStatus: (status) => {
+      if (status === void 0 || typeof status != "object") return;
+      let rtc = status.network?.webRtc, hostError = status.host?.error === void 0 ? void 0 : sanitizeText(status.host.error), startupError = status.startupError?.code === void 0 ? void 0 : sanitizeText(status.startupError.code), target = status.target?.deviceId === void 0 ? void 0 : shortId(status.target.deviceId), fields = {
+        mode: status.mode,
+        connected: status.connected === !0,
+        available: status.available,
+        transport: status.transport,
+        controlChannelState: status.network?.controlChannelState,
+        phase: status.connectionProgress?.phase,
+        rtcMode: rtc?.mode,
+        rtcConnectionState: rtc?.connectionState,
+        hostOnline: status.host?.online,
+        hostReconnecting: status.host?.reconnecting,
+        ...hostError === void 0 ? {} : { hostError },
+        ...startupError === void 0 ? {} : { startupError },
+        ...target === void 0 ? {} : { target }
+      }, signature = JSON.stringify(fields);
+      if (signature === lastStatusSignature) return;
+      let first = lastStatusSignature === void 0;
+      lastStatusSignature = signature;
+      let event = first ? "remote status observed" : "remote status changed";
+      hostError !== void 0 || startupError !== void 0 ? log2.warn(event, fields) : log2.info(event, fields);
+    } };
+  }
+  function installWebSocketDiagnostics(log2, page2, now = () => Date.now()) {
+    let target = normalizePage(page2), Original = target.WebSocket;
+    if (typeof Original != "function") {
+      log2.debug("page WebSocket unavailable; connection lifecycle logging skipped");
+      return;
+    }
+    if (Original[PATCHED] === !0) return;
+    let OriginalConstructor = Original, attempts = /* @__PURE__ */ new Map(), observe = (socket) => {
+      let url = socket.url;
+      if (typeof url != "string") return;
+      let described = describeWebSocketUrl(url);
+      if (described === void 0) return;
+      let attempt = (attempts.get(described.origin) ?? 0) + 1;
+      attempts.set(described.origin, attempt);
+      let startedAt = now(), openedAt, listen = (type, listener) => {
+        try {
+          socket.addEventListener?.(type, listener);
+        } catch {
+        }
+      };
+      attempt === 1 ? log2.debug("websocket connecting", { ...described, attempt }) : log2.info("websocket reconnect attempt", { ...described, attempt }), listen("open", () => {
+        openedAt = now(), log2.info("websocket open", { ...described, attempt, connectMs: openedAt - startedAt });
+      }), listen("error", () => {
+        log2.warn("websocket error", { ...described, attempt, elapsedMs: now() - startedAt });
+      }), listen("close", (event) => {
+        let detail = typeof event == "object" && event !== null ? event : {}, code = typeof detail.code == "number" && Number.isInteger(detail.code) ? detail.code : void 0, reason = typeof detail.reason == "string" && detail.reason.length > 0 ? sanitizeText(detail.reason) : void 0, fields = {
+          ...described,
+          attempt,
+          wasOpen: openedAt !== void 0,
+          ...code === void 0 ? {} : { code },
+          ...reason === void 0 ? {} : { reason },
+          elapsedMs: now() - startedAt
+        };
+        code === void 0 || code === 1e3 || code === 1001 || code === 1005 ? log2.info("websocket closed", fields) : log2.warn("websocket closed", fields);
+      });
+    };
+    class DiagnosticWebSocket extends OriginalConstructor {
+      constructor(...args) {
+        super(...args);
+        try {
+          observe(this);
+        } catch {
+        }
+      }
+    }
+    try {
+      Object.defineProperty(DiagnosticWebSocket, "name", { value: "WebSocket", configurable: !0 }), Object.defineProperty(DiagnosticWebSocket, PATCHED, { value: !0 });
+    } catch {
+    }
+    try {
+      target.WebSocket = DiagnosticWebSocket;
+    } catch {
+      log2.warn("page WebSocket is read-only; connection lifecycle logging skipped");
+      return;
+    }
+    return () => {
+      target.WebSocket === DiagnosticWebSocket && (target.WebSocket = Original);
+    };
+  }
+  function normalizePage(value) {
+    return typeof value == "object" && value !== null ? value : {};
+  }
+  function describeWebSocketUrl(raw) {
+    try {
+      let url = new URL(raw);
+      return url.protocol !== "ws:" && url.protocol !== "wss:" ? void 0 : { origin: url.origin === "null" ? `${url.protocol}//${url.host}` : url.origin, route: sanitizeText(url.pathname) };
+    } catch {
+      return;
+    }
+  }
+  function readHostLogRows(value) {
+    if (!Array.isArray(value)) return [];
+    let rows = [];
+    for (let raw of value.slice(-100)) {
+      if (typeof raw != "object" || raw === null) continue;
+      let record = raw;
+      if (typeof record.line != "string" || record.line.length === 0) continue;
+      let level = record.level === "debug" || record.level === "warn" || record.level === "error" ? record.level : "info", timestamp = typeof record.timestamp == "string" ? record.timestamp : "";
+      rows.push({
+        level,
+        text: truncate(record.line.replace(/[\r\n]+/g, " ").trimEnd(), 2e3),
+        // `seq` restarts with the Host process, so the timestamp and text pair the
+        // dedupe key instead; it survives restarts and log rotation.
+        fingerprint: `${timestamp}\0${record.line}`
+      });
+    }
+    return rows;
+  }
+  function sanitizeText(value) {
+    return truncate(value.replace(/[\r\n\t]+/g, " ").trim(), 160);
+  }
+  function truncate(value, max) {
+    return value.length <= max ? value : `${value.slice(0, max)}\u2026`;
+  }
+  function shortId(value) {
+    return value.length <= 12 ? value : `${value.slice(0, 8)}\u2026`;
+  }
+  function errorCode(error) {
+    if (typeof error == "object" && error !== null) {
+      let code = error.code;
+      if (typeof code == "string" && code.length > 0 && code.length <= 64) return code;
+    }
+    return "UNKNOWN";
+  }
+
   // packages/plugin/src/client.ts
   var clientModuleId = "ds-harness-remote", controlRouteBackoffStepsMs = [1e3, 2e3, 5e3, 1e4, 3e4], tokenSyncIntervalMs = 5e3, log = createClientLogger("client"), isHostcTunnel = /\.(?:hostc|tun|tun-test)\.4ba\.io\.?$/.test(page.location?.hostname ?? ""), originalPluginFetch = page.fetch, lanOrigin = page.location?.protocol === "http:" && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(page.location.hostname), verifiedLanOrigin = !1, readyPluginSessions, pluginSessions = new Promise((resolve) => {
     readyPluginSessions = resolve;
@@ -532,7 +746,18 @@
             () => installRemoteUploadCarrier(service, statusFeed, originalPluginFetch.bind(page), pageDocument.baseURI),
             "ds-harness-remote: attachment upload carrier"
           );
-        }), ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), "ds-harness-remote: carrier recovery"), ctx.inject(["sdkworkTokenManager"], (tokenCtx) => {
+        }), ctx.effect(() => () => statusFeed.close(), "ds-harness-remote: status stream"), ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => {
+          log.warn("page carrier recovered; reconnecting the Harness stream"), ctx.connection.reconnect?.();
+        }), "ds-harness-remote: carrier recovery");
+        let diagnostics = createConsoleDiagnostics({
+          log,
+          page,
+          readHostLogs: isHostcTunnel ? void 0 : async () => unwrapControlResult(
+            await ctx.connection.rpc.call(CONTROL_RPC_PREFIX, "settings.logs.get", { filter: "all", limit: 100 }),
+            "The Remote log request failed."
+          )
+        });
+        ctx.effect(() => diagnostics.start(), "ds-harness-remote: console diagnostics"), ctx.effect(() => statusFeed.subscribe((status) => diagnostics.observeStatus(status)), "ds-harness-remote: console status diagnostics"), ctx.inject(["sdkworkTokenManager"], (tokenCtx) => {
           let manager = tokenCtx.get("sdkworkTokenManager");
           if (manager === void 0) {
             log.warn("sdkworkTokenManager unavailable; device registration waits");

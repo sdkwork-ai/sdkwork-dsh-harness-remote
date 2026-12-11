@@ -336,7 +336,7 @@ DS Bot 是一个基于 DeepSeek Harness（简称 dsh）的 bot 插件，插件�
 
 Android：复现问题后打开 **设置 → 诊断 → 导出连接日志**，选择文件夹保存 `.txt`。日志保留本次 App 进程启动以来最近 500 条连接诊断；重启 App 后清空，不包含凭据和会话内容。
 
-Host：在插件配置中设置 `logLevel: debug`（Remote 已无自有界面）。日志带 `[ds-harness-remote]` 前缀，Desktop 可在 `desktop.log` 查找。浏览器控制台可在应用 URL 加 `?dshRemoteDebug=1`，或执行 `localStorage.setItem('ds-harness-remote:debug', '1')`；每行都带 `[ds-harness-remote]` 前缀，token 值会被脱敏。
+Host：在插件配置中设置 `logLevel: debug`（Remote 已无自有界面）。日志带 `[ds-harness-remote]` 前缀，Desktop 可在 `desktop.log` 查找。浏览器控制台默认打印页面 WebSocket 的连接、断开与错误，Remote 连接状态切换，并镜像 Host 插件日志尾部（Host→Server 控制通道与 Client 网关事件都在 Host 进程里发生）；在应用 URL 加 `?dshRemoteDebug=1`，或执行 `localStorage.setItem('ds-harness-remote:debug', '1')` 可再开启浏览器侧详细日志。每行都带 `[ds-harness-remote]` 前缀，URL 只保留 origin，token 值会被脱敏。
 
 ## 项目声明与商标
 

@@ -20,6 +20,7 @@ import type { StatusFeed } from './status-stream.js'
 import { createStatusFeed } from './status-stream.js'
 import { subscribeRemoteRecovery } from './client-recovery.js'
 import { createClientLogger } from './client/logger.js'
+import { createConsoleDiagnostics } from './client/console-diagnostics.js'
 
 declare global {
   interface Window {
@@ -147,7 +148,27 @@ window.__ModuleLoader__.load({
           'ds-harness-remote: attachment upload carrier')
       })
       ctx.effect(() => () => statusFeed.close(), 'ds-harness-remote: status stream')
-      ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => ctx.connection.reconnect?.()), 'ds-harness-remote: carrier recovery')
+      ctx.effect(() => subscribeRemoteRecovery(statusFeed, () => {
+        log.warn('page carrier recovered; reconnecting the Harness stream')
+        ctx.connection.reconnect?.()
+      }), 'ds-harness-remote: carrier recovery')
+
+      // Connection diagnostics in the page console: WebSocket lifecycle, Host
+      // status transitions, and the Host plugin log tail (Server control socket
+      // and client-mode gateway events happen in the Host process). The mirror
+      // is skipped on a HostC tunnel page, which blocks the loopback route.
+      const diagnostics = createConsoleDiagnostics({
+        log,
+        page: window,
+        readHostLogs: isHostcTunnel
+          ? undefined
+          : async () => unwrapControlResult<unknown>(
+            await ctx.connection.rpc.call(CONTROL_RPC_PREFIX, 'settings.logs.get', { filter: 'all', limit: 100 }),
+            'The Remote log request failed.',
+          ),
+      })
+      ctx.effect(() => diagnostics.start(), 'ds-harness-remote: console diagnostics')
+      ctx.effect(() => statusFeed.subscribe(status => diagnostics.observeStatus(status)), 'ds-harness-remote: console status diagnostics')
 
       // The ONE credential source: the embedding application's global SDKWork
       // TokenManager. `inject` is scoped, so a standalone install without IAM
