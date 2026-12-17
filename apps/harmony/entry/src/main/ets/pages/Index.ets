@@ -1,3 +1,5 @@
+import { ImageLoad } from '../util/ImageLoad';
+import { LocalFileLink, parseLocalFileLink } from '../util/LocalFileLink';
 import { PluginSettingOperation, PluginSettingsForm } from '../net/PluginSettings';
 import { PluginSettingsPage } from '../ui/PluginSettingsPage';
 import { BotCatalogRow } from '../net/BotCatalog';
@@ -30,6 +32,11 @@ import { PromptImagePart } from '../net/HarnessClient';
 import { RtcBridge } from '../services/RtcBridge';
 import { heartbeatBodyOf } from '../services/Heartbeat';
 import { isVisibleSession } from '../util/SessionVisibility';
+import {
+  STREAMING_CURSOR, appendPendingQuote, canSendComposer, composePromptWithQuotes, extractSelectedQuote,
+  formatQuoteSummary, pendingQuoteCardKey, removeExpandedQuoteIndex, removePendingQuoteAt,
+  stripTrailingStreamingCursor, toggleExpandedQuoteIndex
+} from '../util/ComposerQuotes';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { ServerSetupScreen } from '../ui/ServerSetupScreen';
@@ -44,6 +51,9 @@ import BuildProfile from 'BuildProfile';
 
 const MEMBERSHIP_PRICING_URL: string = 'https://dsh.r2049.cn/pricing';
 const RELEASES_URL: string = 'https://github.com/liguobao/ds-harness-remote/releases/latest';
+const ASK_AGENT_MENU_ID: string = 'dsh_ask_agent';
+const COMPOSER_INPUT_ID: string = 'composer_prompt_input';
+const EXPANDED_COMPOSER_INPUT_ID: string = 'expanded_composer_prompt_input';
 
 class SessionFolder {
   key: string;
@@ -187,6 +197,8 @@ struct Index {
   @State promptPanelOpen: boolean = false;
   /** 执行轨迹面板：把本次会话里的工具调用按顺序列成时间线。 */
   @State trajectoryOpen: boolean = false;
+  /** 新建会话时选择工作区。 */
+  @State newSessionSheetOpen: boolean = false;
   /** 新建工作区面板。 */
   @State workspaceCreateOpen: boolean = false;
   /** 文本文件预览面板。 */
@@ -254,6 +266,7 @@ struct Index {
   @State promptDraftInput: string = '';
   /** 上一次同步到的会话 id，用来判断「切了会话」并搬运草稿。 */
   private lastSyncedSessionId: string = '';
+  private lastSyncedDraftRevision: number = 0;
   private draftSaveTimer: number = -1;
   /** 每个会话自己的「是否跟随底部」：切走再回来不强行把你拽到底部。 */
   private stickBySession: Record<string, boolean> = {};
@@ -313,6 +326,9 @@ struct Index {
   private passwordChallengeServer: string = '';
   @State attachmentMenuOpen: boolean = false;
   @State promptInput: string = '';
+  @State pendingQuotes: string[] = [];
+  @State expandedQuoteIndices: number[] = [];
+  private activeSelectionMessageId: string = '';
   @State qrUrl: string = '';
   @State providers: OAuthProvider[] = [];
   private providersRequested: boolean = false;
@@ -376,6 +392,8 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.cancelDraftSaveTimer();
+    this.images.cancelPending();
     if (this.mainWindow !== undefined) {
       this.mainWindow.off('avoidAreaChange');
       this.mainWindow.off('windowSizeChange');
@@ -734,6 +752,9 @@ struct Index {
       this.messages = this.runtime.messages.slice();
     }
     this.generating = this.runtime.generating;
+    if (this.phase !== PHASE_CHAT || this.currentSessionId !== this.runtime.currentSessionId) {
+      this.images.cancelPending();
+    }
     this.currentSessionId = this.runtime.currentSessionId;
     this.currentSessionTitle = this.runtime.currentSessionTitle;
     this.infoMsg = '';
@@ -797,14 +818,27 @@ struct Index {
       const found: HarnessRemoteSession[] | undefined = this.runtime.searchResults;
       this.sessionSearchResults = found !== undefined ? found : [];
     }
+    // 本地草稿被清空（如设置页清空本地数据）：直接重载，不把旧 UI 状态写回
+    if (this.lastSyncedDraftRevision !== this.runtime.draftRevision) {
+      this.cancelDraftSaveTimer();
+      this.lastSyncedDraftRevision = this.runtime.draftRevision;
+      this.lastSyncedSessionId = this.currentSessionId;
+      this.promptInput = this.runtime.draftOf(this.currentSessionId);
+      this.pendingQuotes = this.runtime.draftQuotesOf(this.currentSessionId);
+      this.expandedQuoteIndices = [];
+    }
     // 切了会话：先把上一段草稿存回去，再把新会话的草稿捞出来
     if (this.lastSyncedSessionId !== this.currentSessionId) {
+      this.cancelDraftSaveTimer();
+      this.activeSelectionMessageId = '';
       if (this.lastSyncedSessionId.length > 0) {
-        this.runtime.saveDraft(this.lastSyncedSessionId, this.promptInput);
+        this.runtime.saveDraft(this.lastSyncedSessionId, this.promptInput, this.pendingQuotes);
         this.stickBySession[this.lastSyncedSessionId] = this.stickToBottom;
       }
       this.lastSyncedSessionId = this.currentSessionId;
       this.promptInput = this.runtime.draftOf(this.currentSessionId);
+      this.pendingQuotes = this.runtime.draftQuotesOf(this.currentSessionId);
+      this.expandedQuoteIndices = [];
       const restored: boolean | undefined = this.stickBySession[this.currentSessionId];
       this.stickToBottom = restored === undefined ? true : restored;
       if (!this.stickToBottom) {
@@ -840,7 +874,9 @@ struct Index {
         this.pluginSelected = '';
       }
     }
+    const hostChanged: boolean = this.connectedDeviceId !== this.runtime.connectedDeviceId;
     this.connectedDeviceId = this.runtime.connectedDeviceId;
+    if (hostChanged && this.sessionSearchActive) this.clearWorkspaceSearch();
     this.deviceAliases = this.runtime.deviceAliases;
     this.accountEmail = this.runtime.email;
     this.accountServer = this.runtime.serverUrl;
@@ -925,17 +961,187 @@ struct Index {
     }).catch(() => undefined);
   }
 
+  private cancelDraftSaveTimer(): void {
+    if (this.draftSaveTimer >= 0) {
+      clearTimeout(this.draftSaveTimer);
+      this.draftSaveTimer = -1;
+    }
+  }
+
+  private focusComposerInput(): void {
+    const targetId: string = this.composerExpanded ? EXPANDED_COMPOSER_INPUT_ID : COMPOSER_INPUT_ID;
+    setTimeout(() => {
+      try {
+        this.getUIContext().getFocusController().requestFocus(targetId);
+      } catch (error) {
+        // Ignore if input is temporarily unmounted during overlay transitions.
+      }
+    }, 50);
+  }
+
+  private attachQuote(rawText: string, showToast: boolean = false): void {
+    const next: string[] = appendPendingQuote(this.pendingQuotes, rawText);
+    if (next === this.pendingQuotes) {
+      return;
+    }
+    this.cancelDraftSaveTimer();
+    this.pendingQuotes = next;
+    this.runtime.saveDraft(this.currentSessionId, this.promptInput, this.pendingQuotes);
+    if (showToast) {
+      promptAction.showToast({ message: this.tr('已引用到输入框') });
+    }
+    this.focusComposerInput();
+  }
+
+  private removePendingQuote(index: number): void {
+    const next: string[] = removePendingQuoteAt(this.pendingQuotes, index);
+    if (next === this.pendingQuotes) {
+      return;
+    }
+    this.cancelDraftSaveTimer();
+    this.pendingQuotes = next;
+    this.expandedQuoteIndices = removeExpandedQuoteIndex(this.expandedQuoteIndices, index);
+    this.runtime.saveDraft(this.currentSessionId, this.promptInput, this.pendingQuotes);
+  }
+
+  private isQuoteExpanded(index: number): boolean {
+    return this.expandedQuoteIndices.includes(index);
+  }
+
+  private toggleQuoteExpanded(index: number): void {
+    this.expandedQuoteIndices = toggleExpandedQuoteIndex(this.expandedQuoteIndices, index);
+  }
+
+  private handleTextSelectionChange(messageId: string, selectionStart: number, selectionEnd: number): void {
+    const hasSelection: boolean = selectionStart !== selectionEnd && selectionStart >= 0 && selectionEnd >= 0;
+    if (hasSelection) {
+      this.activeSelectionMessageId = messageId;
+    } else if (this.activeSelectionMessageId === messageId) {
+      this.activeSelectionMessageId = '';
+    }
+  }
+
+  private textEditMenuOptions(sourceText: string, stripTrailingCursor: boolean = false): EditMenuOptions {
+    return {
+      onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
+        const askItem: TextMenuItem = {
+          content: this.tr('询问智能体'),
+          id: TextMenuItemId.of(ASK_AGENT_MENU_ID)
+        };
+        return [askItem].concat(menuItems);
+      },
+      onMenuItemClick: (menuItem: TextMenuItem, textRange: TextRange): boolean => {
+        if (!menuItem.id.equals(TextMenuItemId.of(ASK_AGENT_MENU_ID))) {
+          return false;
+        }
+        const start: number = textRange.start !== undefined ? textRange.start : 0;
+        const end: number = textRange.end !== undefined ? textRange.end : sourceText.length;
+        const selected: string = extractSelectedQuote(sourceText, start, end, stripTrailingCursor);
+        this.activeSelectionMessageId = '';
+        if (selected.length > 0) {
+          this.attachQuote(selected, false);
+        }
+        return true;
+      }
+    };
+  }
+
+  @Builder
+  QuotePreviewCard(quote: string, index: number, expanded: boolean) {
+    Row({ space: 6 }) {
+      Row({ space: 6 }) {
+        Column()
+          .width(2.5)
+          .height(expanded ? 16 : 14)
+          .borderRadius(1.5)
+          .backgroundColor(this.pal().primary)
+          .margin({ top: expanded ? 2 : 0 })
+        if (expanded) {
+          Text(quote)
+            .fontSize(this.fs(12))
+            .lineHeight(this.fs(18))
+            .fontColor(this.pal().text)
+            .wordBreak(WordBreak.BREAK_WORD)
+            .textAlign(TextAlign.Start)
+            .layoutWeight(1)
+        } else {
+          Text(formatQuoteSummary(quote, this.isWideLayout() ? 140 : 80))
+            .fontSize(this.fs(12))
+            .lineHeight(this.fs(17))
+            .fontColor(this.pal().text2)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .textAlign(TextAlign.Start)
+            .layoutWeight(1)
+        }
+        Image(expanded ? $r('app.media.ic_chevron_up') : $r('app.media.ic_chevron_down'))
+          .width(12)
+          .height(12)
+          .fillColor(this.pal().text3)
+          .margin({ top: expanded ? 3 : 0 })
+      }
+      .layoutWeight(1)
+      .alignItems(expanded ? VerticalAlign.Top : VerticalAlign.Center)
+      .padding({ top: 2, bottom: 2 })
+      .accessibilityText(expanded ? this.tr('收起引用') : this.tr('展开引用'))
+      .onClick(() => {
+        this.toggleQuoteExpanded(index);
+      })
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.ic_close'))
+          .width(12)
+          .height(12)
+          .fillColor(this.pal().text3)
+      }
+      .width(28)
+      .height(28)
+      .padding(0)
+      .backgroundColor(Color.Transparent)
+      .accessibilityText(this.tr('移除引用'))
+      .onClick(() => {
+        this.removePendingQuote(index);
+      })
+    }
+    .width('100%')
+    .alignItems(expanded ? VerticalAlign.Top : VerticalAlign.Center)
+    .padding({ left: 10, right: 4, top: 4, bottom: 4 })
+    .backgroundColor(this.pal().chip)
+    .borderRadius(10)
+    .border({ width: 1, color: this.pal().border })
+  }
+
+  @Builder
+  PendingQuotesTray() {
+    Scroll() {
+      Column({ space: 6 }) {
+        ForEach(this.pendingQuotes, (quote: string, index: number) => {
+          this.QuotePreviewCard(quote, index, this.isQuoteExpanded(index))
+        }, (quote: string, index: number) => pendingQuoteCardKey(quote, index, this.isQuoteExpanded(index)))
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .constraintSize({ maxHeight: this.isWideLayout() ? 180 : 128 })
+    .scrollBar(BarState.Auto)
+    .padding({ top: 2, bottom: 2 })
+  }
+
   private sendTap(): void {
     if (this.phase !== PHASE_CHAT || this.reconnecting) {
       promptAction.showToast({ message: this.tr('正在重连，连上后再发') });
       return;
     }
     const text: string = this.promptInput;
+    const quotes: string[] = this.pendingQuotes;
     const picked: PickedImage[] = this.pendingImages;
-    if (text.trim().length === 0 && picked.length === 0) {
+    if (!canSendComposer(text, quotes, picked.length)) {
       return;
     }
+    const outgoing: string = composePromptWithQuotes(quotes, text);
+    this.cancelDraftSaveTimer();
     this.promptInput = '';
+    this.pendingQuotes = [];
+    this.expandedQuoteIndices = [];
     this.pendingImages = [];
     const parts: PromptImagePart[] = [];
     for (const image of picked) {
@@ -946,8 +1152,8 @@ struct Index {
       parts.push(part);
     }
     // 发出去就把草稿清掉：onChange 不会因为代码里清空而触发，不清的话切回来还是这段文字
-    this.runtime.saveDraft(this.currentSessionId, '');
-    this.runtime.sendPrompt(text, parts);
+    this.runtime.saveDraft(this.currentSessionId, '', []);
+    this.runtime.sendPrompt(outgoing, parts);
     // 发送后输入框会从多行缩回单行、坞跟着变矮。必须等这一帧布局落定再滚，
     // 否则滚动是按旧高度算的，收回去之后新消息就矮到坞后面去了。
     this.stickToBottom = true;
@@ -1241,9 +1447,15 @@ struct Index {
   }
 
   private visibleSessions(): HarnessRemoteSession[] {
-    const base: HarnessRemoteSession[] = this.sessionSearchActive
-      ? this.sessionSearchResults : this.sessions;
     const query: string = this.sessionSearchActive ? this.sessionSearchInput.trim() : '';
+    let base: HarnessRemoteSession[] = this.sessions;
+    if (this.sessionSearchActive) {
+      const needle: string = query.toLowerCase();
+      const metadata: HarnessRemoteSession[] = this.sessions.filter((session: HarnessRemoteSession) =>
+        (session.title.toLowerCase().includes(needle) || session.cwd.toLowerCase().includes(needle))
+        && !this.sessionSearchResults.some(hit => hit.sessionId === session.sessionId));
+      base = this.sessionSearchResults.concat(metadata);
+    }
     const list: HarnessRemoteSession[] = [];
     for (const session of base) {
       // 空白占位只保留当前打开的那个；subagent 会话不进平铺列表（对齐 Desktop/Android）。
@@ -1431,6 +1643,9 @@ struct Index {
   }
 
   private toggleHeartbeat(item: ChatItem): void {
+    if (this.activeSelectionMessageId === item.id) {
+      this.activeSelectionMessageId = '';
+    }
     if (this.heartbeatOpen(item)) {
       this.heartbeatExpanded = this.heartbeatExpanded.filter((id: string) => id !== item.id);
       return;
@@ -2289,6 +2504,9 @@ struct Index {
       if (this.trajectoryOpen) {
         this.TrajectoryOverlay()
       }
+      if (this.newSessionSheetOpen) {
+        this.NewSessionWorkspaceOverlay()
+      }
       if (this.workspaceCreateOpen) {
         this.WorkspaceCreateOverlay()
       }
@@ -2650,6 +2868,10 @@ struct Index {
                     value: this.tr('清空'),
                     fontColor: this.pal().danger,
                     action: () => {
+                      this.cancelDraftSaveTimer();
+                      this.promptInput = '';
+                      this.pendingQuotes = [];
+                      this.expandedQuoteIndices = [];
                       this.runtime.clearLocalPreferences();
                       promptAction.showToast({ message: this.tr('已清空本地数据') });
                     }
@@ -3954,7 +4176,9 @@ struct Index {
         onCloseTrajectory: () => { this.trajectoryOpen = false; },
         onNewChat: () => {
           this.closeDrawer();
-          this.runtime.createNewSession();
+          // 先刷新工作区列表，再让用户选；连不上时列表为空也只影响可选项。
+          this.runtime.loadWorkspaces().catch(() => undefined);
+          this.newSessionSheetOpen = true;
         }
       })
       if (this.reconnecting) {
@@ -4582,6 +4806,9 @@ struct Index {
           .width('100%')
           .padding({ top: 2, bottom: 2 })
         }
+        if (this.pendingQuotes.length > 0) {
+          this.PendingQuotesTray()
+        }
         Row({ space: this.compactDock() ? 6 : 12 }) {
           // 图片：选相册里的图，压完挂在输入框上方，随下一次发送一起交给主机
           Row() {
@@ -4630,6 +4857,7 @@ struct Index {
                 ? (this.compactDock() ? this.tr('插话发送…') : this.tr('插话发送（长按发送键切换）'))
                 : (this.isWideLayout() ? this.tr('发送消息…（Enter 换行 · Ctrl+Enter 发送）')
                   : this.tr('输入消息…'))) })
+            .id(COMPOSER_INPUT_ID)
             .layoutWeight(1)
             .constraintSize({ minHeight: this.compactDock() ? 44 : 46,
               maxHeight: this.isLandscape ? 160 : (this.isWideLayout() ? 240 : 132) })
@@ -4667,9 +4895,7 @@ struct Index {
                 this.runtime.loadSlashCommands();
               }
               // 草稿落盘做个 400ms 防抖，别每敲一个字就写一次 preferences
-              if (this.draftSaveTimer >= 0) {
-                clearTimeout(this.draftSaveTimer);
-              }
+              this.cancelDraftSaveTimer();
               this.draftSaveTimer = setTimeout(() => {
                 this.draftSaveTimer = -1;
                 this.runtime.saveDraft(this.currentSessionId, this.promptInput);
@@ -4707,8 +4933,8 @@ struct Index {
                 this.runtime.stopGeneration();
               })
           }
-          if (this.generating && this.compactDock() && this.promptInput.trim().length === 0
-            && this.pendingImages.length === 0) {
+          if (this.generating && this.compactDock()
+            && !canSendComposer(this.promptInput, this.pendingQuotes, this.pendingImages.length)) {
             // 手机上生成中且没输入：最右边这颗键直接用成「停止」，垂直居中一颗键，不再另占位
             Column() {
               Column()
@@ -4727,32 +4953,38 @@ struct Index {
               this.runtime.stopGeneration();
             })
           } else {
-          Image($r('app.media.ic_arrow_up'))
-            .width(this.compactDock() ? 36 : 42)
-            .height(this.compactDock() ? 36 : 42)
-            .padding(this.compactDock() ? 9 : 11)
-            .fillColor(this.promptInput.trim().length > 0 || this.pendingImages.length > 0
-              ? this.pal().onInverse : this.pal().text2)
-            .backgroundColor(this.promptInput.trim().length > 0 || this.pendingImages.length > 0
-              ? this.pal().inverse : this.pal().chip)
-            .borderRadius(23)
-            .clip(true)
-            .opacity(this.reconnecting ? 0.45 : 1)
-            // 不给键盘焦点：焦点落到发送键上时，Enter/Space 会变成「发送」，
-            // PC 用户按 Enter 想换行却把消息发出去了。鼠标点它照样能发。
-            .focusable(false)
-            .onClick(() => {
+          // 背景/圆角放在容器上：直接给带 padding 的 Image 设置大圆角 + clip，
+          // 会把箭头本身裁掉一块（有文字变黑底时特别明显）。
+          Column() {
+            Image($r('app.media.ic_send_arrow'))
+              .width(this.compactDock() ? 18 : 20)
+              .height(this.compactDock() ? 18 : 20)
+              .fillColor(canSendComposer(this.promptInput, this.pendingQuotes, this.pendingImages.length)
+                ? this.pal().onInverse : this.pal().text2)
+          }
+          .width(this.compactDock() ? 36 : 42)
+          .height(this.compactDock() ? 36 : 42)
+          .borderRadius(this.compactDock() ? 18 : 21)
+          .backgroundColor(canSendComposer(this.promptInput, this.pendingQuotes, this.pendingImages.length)
+            ? this.pal().inverse : this.pal().chip)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .opacity(this.reconnecting ? 0.45 : 1)
+          // 不给键盘焦点：焦点落到发送键上时，Enter/Space 会变成「发送」，
+          // PC 用户按 Enter 想换行却把消息发出去了。鼠标点它照样能发。
+          .focusable(false)
+          .onClick(() => {
+            this.sendTap();
+          })
+          .onKeyEvent((event: KeyEvent) => {
+            if (event.type === KeyType.Down
+              && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_SPACE)) {
               this.sendTap();
-            })
-            .onKeyEvent((event: KeyEvent) => {
-              if (event.type === KeyType.Down
-                && (event.keyCode === KeyCode.KEYCODE_ENTER || event.keyCode === KeyCode.KEYCODE_SPACE)) {
-                this.sendTap();
-              }
-            })
-            .gesture(LongPressGesture().onAction(() => {
-              this.sendModeOpen = true;
-            }))
+            }
+          })
+          .gesture(LongPressGesture().onAction(() => {
+            this.sendModeOpen = true;
+          }))
           }
         }
         .width('100%')
@@ -5034,6 +5266,10 @@ struct Index {
           }
         },
         onOptions: () => { this.workspaceOptionsOpen = true; },
+        onNewSession: () => {
+          this.runtime.loadWorkspaces().catch(() => undefined);
+          this.newSessionSheetOpen = true;
+        },
         onCreate: () => {
           this.workspacePathInput = '';
           this.workspaceNameDraft = '';
@@ -5045,7 +5281,7 @@ struct Index {
       } else {
       if (connected && this.workspaceSearchOpen) {
         Row({ space: 8 }) {
-          TextInput({ text: this.sessionSearchInput, placeholder: this.tr('搜索会话…') })
+          TextInput({ text: this.sessionSearchInput, placeholder: this.tr('搜索会话或消息…') })
             .layoutWeight(1)
             .height(36)
             .fontSize(this.fs(13))
@@ -5055,7 +5291,9 @@ struct Index {
             .borderRadius(10)
             .border({ width: 1, color: this.pal().border })
             .padding({ left: 12, right: 12 })
+            .maxLength(500)
             .onChange((value: string) => {
+              this.runtime.searchSessions('');
               this.sessionSearchInput = value;
               this.sessionSearchActive = value.trim().length > 0;
               // 每敲一个字就走一次中继 RPC 太贵（一次 400~600ms），加 250ms 防抖
@@ -5241,38 +5479,70 @@ struct Index {
   }
 
   private openCatalogSession(session: HarnessRemoteSession): void {
+    const bodyMatch: boolean = this.sessionSearchActive
+      && this.sessionSearchResults.some(hit => hit.sessionId === session.sessionId);
+    const query: string = bodyMatch ? this.sessionSearchInput : '';
+    const hostId: string = this.connectedDeviceId;
     this.closeDrawer();
-    this.runtime.openSession(session.sessionId);
+    if (query.trim().length === 0) {
+      this.runtime.openSession(session.sessionId);
+      return;
+    }
+    this.runtime.openSearchResult(session.sessionId, query, session.searchSnippet).then((messageId: string) => {
+      if (this.connectedDeviceId !== hostId || this.currentSessionId !== session.sessionId) return;
+      if (messageId.length === 0) {
+        this.inSessionQuery = query;
+        this.inSessionSearchOpen = true;
+        return;
+      }
+      this.stickToBottom = false;
+      setTimeout(() => {
+        if (this.connectedDeviceId === hostId && this.currentSessionId === session.sessionId) {
+          this.scrollToMessage(messageId);
+        }
+      }, 260);
+    });
   }
 
   @Builder
   SessionCatalogRow(session: HarnessRemoteSession) {
     Row({ space: 6 }) {
       Button({ type: ButtonType.Normal }) {
-        Row({ space: 6 }) {
-          if (session.running) {
-            Column().width(6).height(6).borderRadius(3).backgroundColor(this.pal().success)
+        Column({ space: 3 }) {
+          Row({ space: 6 }) {
+            if (session.running) {
+              Column().width(6).height(6).borderRadius(3).backgroundColor(this.pal().success)
+            }
+            Text(formatSessionTitle(session))
+              .layoutWeight(1)
+              .fontSize(this.fs(14))
+              .fontColor(this.pal().text)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (sessionBackendBadge(session.sessionId).length > 0) {
+              Text(sessionBackendBadge(session.sessionId)).fontSize(10).fontColor(this.pal().text2)
+            }
+            if (this.runtime.hasDraft(session.sessionId)) {
+              Text(this.tr('草稿')).fontSize(10).fontColor(this.pal().text2)
+            }
+            Text(this.sessionAge(session.updatedAt))
+              .fontSize(this.fs(11))
+              .fontColor(this.pal().text3)
           }
-          Text(formatSessionTitle(session))
-            .layoutWeight(1)
-            .fontSize(this.fs(14))
-            .fontColor(this.pal().text)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (sessionBackendBadge(session.sessionId).length > 0) {
-            Text(sessionBackendBadge(session.sessionId)).fontSize(10).fontColor(this.pal().text2)
+          .width('100%')
+          if (this.sessionSearchActive && session.searchSnippet.length > 0) {
+            Text(session.searchSnippet)
+              .width('100%')
+              .fontSize(this.fs(12))
+              .fontColor(this.pal().text3)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
-          if (this.runtime.draftOf(session.sessionId).length > 0) {
-            Text(this.tr('草稿')).fontSize(10).fontColor(this.pal().text2)
-          }
-          Text(this.sessionAge(session.updatedAt))
-            .fontSize(this.fs(11))
-            .fontColor(this.pal().text3)
         }
         .width('100%')
       }
       .layoutWeight(1)
-      .height(this.compactRows() ? 42 : 48)
+      .height(this.sessionSearchActive && session.searchSnippet.length > 0 ? 64 : (this.compactRows() ? 42 : 48))
       .padding(0)
       .backgroundColor(Color.Transparent)
       .onClick(() => { this.openCatalogSession(session); })
@@ -6337,6 +6607,11 @@ struct Index {
                   .fontSize(this.fs(this.heartbeatOpen(item) ? 12 : 15))
                   .fontColor(this.pal().text)
                   .textAlign(TextAlign.Start)
+                  .copyOption(CopyOptions.LocalDevice)
+                  .editMenuOptions(this.textEditMenuOptions(this.heartbeatOpen(item) ? item.text : this.heartbeatBody(item)))
+                  .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                    this.handleTextSelectionChange(item.id, selectionStart, selectionEnd);
+                  })
                 Text(this.heartbeatOpen(item) ? this.tr('收起巡检原文') : this.tr('查看巡检原文'))
                   .fontSize(this.fs(11))
                   .fontColor('rgba(255,255,255,0.78)')
@@ -6349,6 +6624,11 @@ struct Index {
                   .fontSize(this.fs(15))
                   .fontColor(this.pal().text)
                   .textAlign(TextAlign.Start)
+                  .copyOption(CopyOptions.LocalDevice)
+                  .editMenuOptions(this.textEditMenuOptions(item.text))
+                  .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                    this.handleTextSelectionChange(item.id, selectionStart, selectionEnd);
+                  })
               }
             }
             if (item.files.length > 0) {
@@ -6398,7 +6678,8 @@ struct Index {
           this.offerMessageActions(item);
         }))
         .onMouse((event: MouseEvent) => {
-          if (event.action === MouseAction.Press && event.button === MouseButton.Right) {
+          if (event.action === MouseAction.Press && event.button === MouseButton.Right
+            && this.activeSelectionMessageId !== item.id) {
             this.offerMessageActions(item);
           }
         })
@@ -6483,11 +6764,13 @@ struct Index {
 
   /** 轻量 Markdown 渲染：代码块、标题、行内代码与粗体标记不再裸露。 */
   @Builder
-  MarkdownText(text: string, streaming: boolean) {
+  MarkdownText(text: string, streaming: boolean, messageId: string = '') {
     Column({ space: 5 }) {
-      ForEach(markdownLines(streaming ? text + '▍' : text), (line: MdLine, index: number) => {
-        if (line.table.length > 0) {
-          this.MarkdownTable(line.table, line.columnWidths)
+      ForEach(markdownLines(text, streaming), (line: MdLine, index: number) => {
+        if (line.fileCard) {
+          this.FileCardRow(line)
+        } else if (line.table.length > 0) {
+          this.MarkdownTable(line.table, line.columnWidths, messageId, line.hasStreamingCursor)
         } else if (line.imageSrc.length > 0) {
           this.MdImage(line)
         } else if (line.code) {
@@ -6503,8 +6786,14 @@ struct Index {
             .textAlign(TextAlign.Start)
             // 代码行：可选中，也可以长按整行复制（子组件的长按优先于消息菜单）
             .copyOption(CopyOptions.LocalDevice)
+            .editMenuOptions(this.textEditMenuOptions(line.text, line.hasStreamingCursor))
+            .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+              this.handleTextSelectionChange(messageId, selectionStart, selectionEnd);
+            })
             .gesture(LongPressGesture().onAction(() => {
-              const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, line.text);
+              const copiedText: string = line.hasStreamingCursor
+                ? stripTrailingStreamingCursor(line.text) : line.text;
+              const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, copiedText);
               pasteboard.getSystemPasteboard().setData(data).then(() => {
                 promptAction.showToast({ message: this.tr('已复制该行') });
               }).catch(() => undefined);
@@ -6520,16 +6809,33 @@ struct Index {
               .layoutWeight(1)
               .wordBreak(WordBreak.BREAK_ALL)
               .textAlign(TextAlign.Start)
+              .copyOption(CopyOptions.LocalDevice)
+              .editMenuOptions(this.textEditMenuOptions(line.text, line.hasStreamingCursor))
+              .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                this.handleTextSelectionChange(messageId, selectionStart, selectionEnd);
+              })
           }
           .width('100%')
         } else if (line.linkUrl.length > 0) {
+          // 本地文件链接（含行内出现的）用正文样式：整行可点，但不要整行变蓝下划线。
           Text(line.text)
             .fontSize(this.fs(15))
-            .fontColor(this.pal().primary)
-            .decoration({ type: TextDecorationType.Underline, color: this.pal().primary })
+            .fontColor(parseLocalFileLink(line.linkUrl) !== undefined ? this.pal().text : this.pal().primary)
+            .decoration({
+              type: parseLocalFileLink(line.linkUrl) !== undefined
+                ? TextDecorationType.None : TextDecorationType.Underline,
+              color: this.pal().primary
+            })
             .width('100%')
             .textAlign(TextAlign.Start)
             .onClick(() => {
+              // 本地文件路径不能交给 openLink：系统没有关联应用，只会弹「暂无可用打开方式」。
+              const local: LocalFileLink | undefined = parseLocalFileLink(line.linkUrl);
+              if (local !== undefined) {
+                this.openFilePreview(local.path, local.line > 0 ? local.line : 1);
+                this.filePreviewOpen = true;
+                return;
+              }
               const context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
               context.openLink(line.linkUrl).catch(() => {
                 promptAction.showToast({ message: this.tr('无法打开链接') });
@@ -6544,16 +6850,24 @@ struct Index {
             .wordBreak(WordBreak.NORMAL)
             .textAlign(TextAlign.Start)
             .copyOption(CopyOptions.LocalDevice)
+            .editMenuOptions(this.textEditMenuOptions(line.text, line.hasStreamingCursor))
+            .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+              this.handleTextSelectionChange(messageId, selectionStart, selectionEnd);
+            })
         }
-      }, (line: MdLine, index: number) => line.table.length > 0
-        ? index + ':' + JSON.stringify(line.table) : index.toString())
+      }, (line: MdLine, index: number) => line.imageSrc.length > 0
+        ? 'img:' + index + ':' + this.imageVersion
+        : (line.table.length > 0
+          ? 'tbl:' + index + ':' + (line.hasStreamingCursor ? '1' : '0') + ':' + JSON.stringify(line.table)
+          : index + ':' + (line.code ? 'c' : (line.bullet ? 'b' : (line.heading ? 'h' : 'p')))
+            + ':' + (line.hasStreamingCursor ? '1' : '0') + ':' + line.text))
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
-  MarkdownTable(rows: string[][], widths: number[]) {
+  MarkdownTable(rows: string[][], widths: number[], messageId: string = '', streamingTail: boolean = false) {
     Scroll() {
       Column() {
         ForEach(rows, (cells: string[], rowIndex: number) => {
@@ -6567,12 +6881,19 @@ struct Index {
                 .padding(8)
                 .wordBreak(WordBreak.BREAK_WORD)
                 .copyOption(CopyOptions.LocalDevice)
-            }, (cell: string, columnIndex: number) => columnIndex.toString())
+                .editMenuOptions(this.textEditMenuOptions(cell,
+                  streamingTail && rowIndex === rows.length - 1 && columnIndex === cells.length - 1))
+                .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                  this.handleTextSelectionChange(messageId, selectionStart, selectionEnd);
+                })
+            }, (cell: string, columnIndex: number) => columnIndex + ':'
+              + (streamingTail && rowIndex === rows.length - 1 && columnIndex === cells.length - 1 ? '1' : '0')
+              + ':' + cell)
           }
           .alignItems(VerticalAlign.Top)
           .backgroundColor(rowIndex === 0 ? this.pal().inputBg : Color.Transparent)
           .border({ width: { bottom: 1 }, color: this.pal().border })
-        }, (cells: string[], rowIndex: number) => rowIndex.toString())
+        }, (cells: string[], rowIndex: number) => rowIndex + ':' + JSON.stringify(cells))
       }
     }
     .width('100%')
@@ -6582,7 +6903,7 @@ struct Index {
 
   /** 点开图片：全屏查看，双指缩放 / 拖动 / 双击复位。 */
   private openPreview(src: string): void {
-    if (!isRemoteImage(src) && !this.images.has(src)) {
+    if (!(isRemoteImage(src) && parseHostImage(src) === undefined) && !this.images.has(src)) {
       // 慢链路下 300ms 定时器会落空，改成立即开、overlay 自己显示 loading
       this.loadMdImage(src);
     }
@@ -6609,7 +6930,7 @@ struct Index {
         .onClick(() => {
           this.previewActive = false;
         })
-      if (isRemoteImage(this.previewSrc)) {
+      if (isRemoteImage(this.previewSrc) && parseHostImage(this.previewSrc) === undefined) {
         Image(this.previewSrc)
           .width('100%')
           .height('100%')
@@ -6684,7 +7005,7 @@ struct Index {
             )
           )
       }
-      if (!isRemoteImage(this.previewSrc) && !this.previewReady()) {
+      if (!(isRemoteImage(this.previewSrc) && parseHostImage(this.previewSrc) === undefined) && !this.previewReady()) {
         Column({ space: 10 }) {
           LoadingProgress()
             .width(28)
@@ -6724,11 +7045,69 @@ struct Index {
     .height('100%')
   }
 
+  /** 文件卡片的类型标签：按链接目标路径的扩展名判断（链接文字可能不是文件名）。 */
+  private fileCardKind(line: MdLine): string {
+    const target: LocalFileLink | undefined = parseLocalFileLink(line.linkUrl);
+    return fileKindLabel(target !== undefined ? target.path : line.text);
+  }
+
+  /** 本地文件链接：渲染成可点击的文件卡片（图标 + 文件名 + 类型 + 打开）。 */
+  @Builder
+  FileCardRow(line: MdLine) {
+    Row({ space: 10 }) {
+      Column() {
+        Image($r('app.media.ic_file'))
+          .width(18)
+          .height(18)
+          .fillColor(this.pal().primary)
+      }
+      .width(36)
+      .height(36)
+      .borderRadius(8)
+      .backgroundColor(this.pal().inputBg)
+      .justifyContent(FlexAlign.Center)
+
+      Column({ space: 2 }) {
+        Text(line.text)
+          .fontSize(this.fs(14))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.pal().text)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(this.fileCardKind(line) + ' · ' + this.tr('点击预览'))
+          .fontSize(this.fs(11))
+          .fontColor(this.pal().text3)
+          .maxLines(1)
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Text(this.tr('打开') + ' ›')
+        .fontSize(this.fs(12))
+        .fontColor(this.pal().primary)
+    }
+    .width('100%')
+    .constraintSize({ maxWidth: 460 })
+    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .backgroundColor(this.pal().chip)
+    .borderRadius(12)
+    .border({ width: 1, color: this.pal().border })
+    .onClick(() => {
+      const local: LocalFileLink | undefined = parseLocalFileLink(line.linkUrl);
+      if (local !== undefined) {
+        this.openFilePreview(local.path, local.line > 0 ? local.line : 1);
+        this.filePreviewOpen = true;
+      }
+    })
+  }
+
   /** 消息里的图片：远端链接直接交给 Image，主机本地路径走 workspaceFiles/readBytes。 */
   @Builder
   MdImage(line: MdLine) {
     Column({ space: 4 }) {
-      if (isRemoteImage(line.imageSrc)) {
+      if (isRemoteImage(line.imageSrc) && parseHostImage(line.imageSrc) === undefined) {
         Image(line.imageSrc)
           .width('100%')
           .constraintSize({ maxHeight: 420 })
@@ -6757,6 +7136,11 @@ struct Index {
             Text(t('图片加载失败'))
               .fontSize(12)
               .fontColor(this.pal().text2)
+            Text(this.images.errorOf(line.imageSrc))
+              .fontSize(10)
+              .fontColor(this.pal().danger)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(line.imageSrc)
               .fontSize(10)
               .fontColor(this.pal().text3)
@@ -6804,28 +7188,51 @@ struct Index {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .onAppear(() => {
-      this.loadMdImage(line.imageSrc);
+      // 已失败的不再自动重试，否则「失败→重建→重新加载」会永远停在“加载中”；重试交给按钮。
+      if (this.images.errorOf(line.imageSrc).length === 0) {
+        this.loadMdImage(line.imageSrc);
+      }
     })
   }
 
-  /** 懒加载：只对主机本地路径发请求，远端链接由 Image 自己拉。 */
+  /** 懒加载：主机本地路径走 readBytes；Host 127.0.0.1 图片走 loopback；真远端由 Image 自己拉。 */
   private loadMdImage(src: string): void {
-    if (src.length === 0 || isRemoteImage(src)) {
+    if (src.length === 0) {
+      return;
+    }
+    const host: HostImageTarget | undefined = parseHostImage(src);
+    if (host === undefined && isRemoteImage(src)) {
       return;
     }
     if (this.images.has(src) || this.images.isPending(src)) {
       return;
     }
-    this.images.markPending(src);
-    this.runtime.readImageBase64(src).then((base64: string) => {
+    const task: ImageLoad = new ImageLoad(() => {
+      this.images.fail(src, this.tr('加载超时（Host 无响应）'));
+      this.imageVersion = this.imageVersion + 1;
+    });
+    this.images.markPending(src, task);
+    const load: Promise<string> = host !== undefined
+      ? this.runtime.readHostImage(host.port, host.path, task)
+      : this.runtime.readImageBase64(src);
+    load.then((base64: string) => {
+      task.progress();
       if (base64.length === 0) {
         throw new Error('empty');
       }
       return decodeBase64Image(base64);
     }).then((pixel: PixelMap) => {
+      if (task.settled) {
+        return;
+      }
+      task.finish();
       this.images.put(src, pixel);
       this.imageVersion = this.imageVersion + 1;
     }).catch((error: Error) => {
+      if (task.settled) {
+        return;
+      }
+      task.finish();
       this.images.fail(src, errorMessage(error));
       this.imageVersion = this.imageVersion + 1;
     });
@@ -6921,11 +7328,7 @@ struct Index {
           .backgroundColor(this.pal().chip)
           .borderRadius(7)
           .onClick(() => {
-            const quoted: string = item.text.split('\n')
-              .map((line: string) => '> ' + line).join('\n') + '\n\n';
-            this.promptInput = quoted + this.promptInput;
-            this.runtime.saveDraft(this.currentSessionId, this.promptInput);
-            promptAction.showToast({ message: this.tr('已引用到输入框') });
+            this.attachQuote(item.text, true);
           })
       }
       if (item.text.length > 0) {
@@ -6958,6 +7361,7 @@ struct Index {
 
   /** 长按消息：复制正文 / 从这里分叉（分叉不再占用长按默认动作）。 */
   private offerMessageActions(item: ChatItem): void {
+    this.activeSelectionMessageId = '';
     this.messageActionText = item.text.length > 0 ? item.text : item.summary;
     this.messageActionKind = item.kind;
     this.messageActionSeq = item.seq;
@@ -7120,11 +7524,16 @@ struct Index {
               .maxLines(8)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .textAlign(TextAlign.Start)
+              .copyOption(CopyOptions.LocalDevice)
+              .editMenuOptions(this.textEditMenuOptions(item.reasoning))
+              .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+                this.handleTextSelectionChange(item.id, selectionStart, selectionEnd);
+              })
           }
           if (item.text.length > 0 && this.heartbeatBody(item).length > 0) {
             // 巡检心跳：默认只显示可读正文，标签原文折叠起来
             this.MarkdownText(this.heartbeatOpen(item) ? item.text : this.heartbeatBody(item),
-              item.streaming)
+              item.streaming, item.id)
             Text(this.heartbeatOpen(item) ? this.tr('收起巡检原文') : this.tr('查看巡检原文'))
               .fontSize(this.fs(11))
               .fontColor(this.pal().primary)
@@ -7140,21 +7549,27 @@ struct Index {
                 .fontColor(this.pal().primary)
                 .padding({ top: 2, bottom: 2 })
                 .onClick(() => {
+                  if (this.activeSelectionMessageId === item.id) {
+                    this.activeSelectionMessageId = '';
+                  }
                   this.revealedSecrets = this.revealedSecrets.concat([item.id]);
                 })
             }
             // 长回复先折叠到 18 行，避免一条消息把整屏占满
             if (this.isLongCollapsed(item)) {
-              this.MarkdownText(this.collapseText(this.bubbleText(item)), item.streaming)
+              this.MarkdownText(this.collapseText(this.bubbleText(item)), item.streaming, item.id)
               Text(this.tr('展开全文') + ' · ' + this.textLineCount(item.text) + this.tr(' 行'))
                 .fontSize(this.fs(11))
                 .fontColor(this.pal().primary)
                 .padding({ top: 2, bottom: 2 })
                 .onClick(() => {
+                  if (this.activeSelectionMessageId === item.id) {
+                    this.activeSelectionMessageId = '';
+                  }
                   this.expandedMessages = this.expandedMessages.concat([item.id]);
                 })
             } else {
-              this.MarkdownText(this.bubbleText(item), item.streaming)
+              this.MarkdownText(this.bubbleText(item), item.streaming, item.id)
             }
           }
           if (!item.streaming && item.text.length > 0) {
@@ -7185,7 +7600,8 @@ struct Index {
           this.offerMessageActions(item);
         }))
         .onMouse((event: MouseEvent) => {
-          if (event.action === MouseAction.Press && event.button === MouseButton.Right) {
+          if (event.action === MouseAction.Press && event.button === MouseButton.Right
+            && this.activeSelectionMessageId !== item.id) {
             this.offerMessageActions(item);
           }
         })
@@ -7262,11 +7678,8 @@ struct Index {
           })
         }
         this.MessageActionRow('❝', this.tr('引用到输入框'), false, () => {
-          const quoted: string = this.messageActionText.split('\n')
-            .map((line: string) => '> ' + line).join('\n') + '\n\n';
-          this.promptInput = quoted + this.promptInput;
-          this.runtime.saveDraft(this.currentSessionId, this.promptInput);
           this.messageActionsOpen = false;
+          this.attachQuote(this.messageActionText, true);
         })
         if (this.messageActionSeq > 0 && this.runtime.currentSessionId.length > 0) {
           this.MessageActionRow('⑂', this.tr('从这里分叉'), false, () => {
@@ -8151,8 +8564,12 @@ struct Index {
             .onClick(() => { this.composerExpanded = false; })
         }
         .width('100%')
+        if (this.pendingQuotes.length > 0) {
+          this.PendingQuotesTray()
+        }
         TextArea({ text: this.promptInput,
           placeholder: this.tr('输入消息…') })
+          .id(EXPANDED_COMPOSER_INPUT_ID)
           .layoutWeight(1)
           .width('100%')
           .onKeyEvent((event: KeyEvent) => {
@@ -8172,6 +8589,7 @@ struct Index {
           .fontSize(this.fs(16))
           .padding(4)
           .onChange((value: string) => {
+            this.cancelDraftSaveTimer();
             this.promptInput = value;
             this.runtime.saveDraft(this.currentSessionId, value);
           })
@@ -8182,7 +8600,7 @@ struct Index {
               .fontColor(this.pal().text3)
           }
           Blank()
-          if (this.generating && this.promptInput.trim().length === 0 && this.pendingImages.length === 0) {
+          if (this.generating && !canSendComposer(this.promptInput, this.pendingQuotes, this.pendingImages.length)) {
             Button({ type: ButtonType.Circle }) {
               Image($r('app.media.ic_stop'))
                 .width(18)
@@ -8197,7 +8615,7 @@ struct Index {
               .onClick(() => { this.runtime.stopGeneration(); })
           } else {
             Button({ type: ButtonType.Circle }) {
-              Image($r('app.media.ic_arrow_up'))
+              Image($r('app.media.ic_send_arrow'))
                 .width(20)
                 .height(20)
                 .fillColor(Color.White)
@@ -8207,7 +8625,7 @@ struct Index {
               .padding(0)
               .backgroundColor(this.pal().primary)
               .accessibilityText(this.tr('发送'))
-              .enabled(this.promptInput.trim().length > 0 || this.pendingImages.length > 0)
+              .enabled(canSendComposer(this.promptInput, this.pendingQuotes, this.pendingImages.length))
               .onClick(() => {
                 this.composerExpanded = false;
                 this.sendTap();
@@ -8225,6 +8643,116 @@ struct Index {
       .transition(TransitionEffect.translate({ y: 380 })
         .combine(TransitionEffect.opacity(0))
         .animation({ duration: 200, curve: Curve.Friction }))
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  /** 新建会话前选工作区：默认沿用上一个会话，或从主机工作区列表里挑。 */
+  @Builder
+  NewSessionWorkspaceOverlay() {
+    Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.pal().backdrop)
+        .onClick(() => {
+          this.newSessionSheetOpen = false;
+        })
+      Column({ space: 10 }) {
+        this.SheetTitle(this.tr('新建会话'), () => { this.newSessionSheetOpen = false; })
+        Text(this.tr('选择工作区（会话创建后不能修改）'))
+          .fontSize(this.fs(11))
+          .fontColor(this.pal().text3)
+          .width('100%')
+        Row({ space: 10 }) {
+          Column({ space: 2 }) {
+            Text(this.tr('当前工作区'))
+              .fontSize(this.fs(14))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.pal().text)
+            Text(this.tr('沿用上一个会话的目录'))
+              .fontSize(this.fs(11))
+              .fontColor(this.pal().text3)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+          Text('›')
+            .fontSize(this.fs(16))
+            .fontColor(this.pal().text3)
+        }
+        .width('100%')
+        .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+        .backgroundColor(this.pal().inputBg)
+        .borderRadius(12)
+        .onClick(() => {
+          this.runtime.setSelectedWorkspace('');
+          this.newSessionSheetOpen = false;
+          this.closeDrawer();
+          this.runtime.createNewSession();
+        })
+        if (this.workspaces.length > 0) {
+          Scroll() {
+            Column({ space: 6 }) {
+              ForEach(this.workspaces, (ws: HarnessWorkspace) => {
+                Row({ space: 10 }) {
+                  Column({ space: 2 }) {
+                    Text(ws.title.length > 0 ? ws.title : ws.path)
+                      .fontSize(this.fs(14))
+                      .fontColor(this.pal().text)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                    Text(ws.path)
+                      .fontSize(this.fs(11))
+                      .fontColor(this.pal().text3)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                  if (ws.workspaceId === this.runtime.selectedWorkspaceId) {
+                    Text('✓')
+                      .fontSize(this.fs(14))
+                      .fontColor(this.pal().primary)
+                  }
+                }
+                .width('100%')
+                .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+                .backgroundColor(this.pal().inputBg)
+                .borderRadius(12)
+                .onClick(() => {
+                  this.runtime.setSelectedWorkspace(ws.workspaceId);
+                  this.newSessionSheetOpen = false;
+                  this.closeDrawer();
+                  this.runtime.createNewSession();
+                })
+              }, (ws: HarnessWorkspace) => ws.workspaceId)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .constraintSize({ maxHeight: 300 })
+        } else {
+          Text(this.tr('主机还没配置工作区，将沿用当前工作区'))
+            .fontSize(this.fs(11))
+            .fontColor(this.pal().text3)
+            .width('100%')
+        }
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 420 })
+      .padding({ left: 16, right: 16, top: 14, bottom: 18 })
+      .backgroundColor(this.pal().panel)
+      .borderRadius({ topLeft: 20, topRight: 20 })
+      .border({ width: { top: 0.5 }, color: this.pal().borderStrong })
+      .transition(TransitionEffect.translate({ y: 320 })
+        .combine(TransitionEffect.opacity(0))
+        .animation({ duration: 220, curve: Curve.Friction }))
     }
     .width('100%')
     .height('100%')
@@ -9086,7 +9614,7 @@ function questionOutcomeLabel(outcome: string): string {
 class MarkdownImageCache {
   private pixels: Map<string, PixelMap> = new Map<string, PixelMap>();
   private failures: Map<string, string> = new Map<string, string>();
-  private pending: Map<string, boolean> = new Map<string, boolean>();
+  private pending: Map<string, ImageLoad> = new Map<string, ImageLoad>();
 
   has(key: string): boolean {
     return this.pixels.has(key);
@@ -9110,8 +9638,13 @@ class MarkdownImageCache {
     return this.pending.has(key);
   }
 
-  markPending(key: string): void {
-    this.pending.set(key, true);
+  markPending(key: string, task: ImageLoad): void {
+    this.pending.set(key, task);
+  }
+
+  cancelPending(): void {
+    this.pending.forEach((task: ImageLoad) => task.cancel());
+    this.pending.clear();
   }
 
   put(key: string, pixel: PixelMap): void {
@@ -9147,6 +9680,45 @@ function imageDataUri(base64: string): string {
 
 function isRemoteImage(src: string): boolean {
   return src.startsWith('http://') || src.startsWith('https://') || src.startsWith('data:');
+}
+
+/** Host 本机图片地址（如 rinko 的 http://127.0.0.1:<port>/...），须经 loopback 通道拉取。 */
+class HostImageTarget {
+  port: number = 0;
+  path: string = '';
+}
+
+function parseHostImage(src: string): HostImageTarget | undefined {
+  const prefix: string = 'http://';
+  if (!src.startsWith(prefix)) {
+    return undefined;
+  }
+  const rest: string = src.substring(prefix.length);
+  const slash: number = rest.indexOf('/');
+  if (slash < 0) {
+    return undefined;
+  }
+  const hostPort: string = rest.substring(0, slash);
+  const colon: number = hostPort.lastIndexOf(':');
+  if (colon < 0) {
+    return undefined;
+  }
+  const host: string = hostPort.substring(0, colon);
+  if (host !== '127.0.0.1' && host !== 'localhost') {
+    return undefined;
+  }
+  const portText: string = hostPort.substring(colon + 1);
+  if (!/^\d+$/.test(portText)) {
+    return undefined;
+  }
+  const port: number = Number(portText);
+  if (port < 1024 || port > 65535) {
+    return undefined;
+  }
+  const target: HostImageTarget = new HostImageTarget();
+  target.port = port;
+  target.path = '/' + rest.substring(slash + 1);
+  return target;
 }
 
 /** base64 → PixelMap；主机 readBytes 给的是标准 base64。 */
@@ -9243,6 +9815,39 @@ function formatClock(timestamp: number): string {
   return hh + ':' + mm;
 }
 
+/** 文件卡片的类型标签：按扩展名给一个可读名称（中英通用，不走 I18n）。 */
+function fileKindLabel(name: string): string {
+  const dot: number = name.lastIndexOf('.');
+  const ext: string = dot >= 0 ? name.substring(dot + 1).toLowerCase() : '';
+  if (ext === 'md' || ext === 'markdown') {
+    return 'Markdown';
+  }
+  if (ext === 'txt') {
+    return 'Text';
+  }
+  if (ext === 'json' || ext === 'json5') {
+    return 'JSON';
+  }
+  if (ext === 'log') {
+    return 'Log';
+  }
+  if (ext === 'csv') {
+    return 'CSV';
+  }
+  if (ext === 'html' || ext === 'htm') {
+    return 'HTML';
+  }
+  if (ext === 'pdf') {
+    return 'PDF';
+  }
+  const codeExts: string[] = ['ts', 'tsx', 'js', 'jsx', 'py', 'go', 'rs', 'java', 'c', 'cc', 'cpp',
+    'h', 'hpp', 'cs', 'css', 'sh', 'bash', 'ps1', 'bat', 'xml', 'sql', 'yml', 'yaml', 'toml', 'ini'];
+  if (codeExts.indexOf(ext) >= 0) {
+    return 'Code';
+  }
+  return ext.length > 0 ? ext.toUpperCase() : 'File';
+}
+
 class MdLine {
   text: string = '';
   code: boolean = false;
@@ -9253,8 +9858,11 @@ class MdLine {
   imageAlt: string = '';
   /** 非空表示这一行整行就是一个链接。 */
   linkUrl: string = '';
+  /** true 表示这一行渲染成可点击的文件卡片（本地文件链接）。 */
+  fileCard: boolean = false;
   table: string[][] = [];
   columnWidths: number[] = [];
+  hasStreamingCursor: boolean = false;
 }
 
 /** 一行里切出来的片段：要么是文字，要么是一张图。 */
@@ -9327,9 +9935,11 @@ function appendMarkdownTableRow(table: MdLine, cells: string[]): void {
 }
 
 /** 把 Markdown 拆成可渲染的行，并去掉会裸露的标记符号。 */
-function markdownLines(source: string): MdLine[] {
+function markdownLines(source: string, streaming: boolean = false): MdLine[] {
   const out: MdLine[] = [];
-  const raw: string[] = source.split(String.fromCharCode(10));
+  const effectiveSource: string = streaming ? source + STREAMING_CURSOR : source;
+  const raw: string[] = effectiveSource.split(String.fromCharCode(10));
+  const lastRawIndex: number = raw.length - 1;
   let inCode: boolean = false;
   for (let index: number = 0; index < raw.length; index++) {
     const line: string = raw[index].trimEnd();
@@ -9342,6 +9952,7 @@ function markdownLines(source: string): MdLine[] {
         const code: MdLine = new MdLine();
         code.text = line;
         code.code = true;
+        code.hasStreamingCursor = streaming && index === lastRawIndex;
         out.push(code);
       }
       continue;
@@ -9362,6 +9973,7 @@ function markdownLines(source: string): MdLine[] {
           index++;
           appendMarkdownTableRow(table, markdownTableCells(raw[index]));
         }
+        table.hasStreamingCursor = streaming && index === lastRawIndex;
         out.push(table);
         continue;
       }
@@ -9389,6 +10001,7 @@ function markdownLines(source: string): MdLine[] {
     if (segments.length === 0) {
       continue;
     }
+    const pushedStart: number = out.length;
     for (const segment of segments) {
       if (segment.isImage) {
         const imageLine: MdLine = new MdLine();
@@ -9400,18 +10013,43 @@ function markdownLines(source: string): MdLine[] {
       const textLine: MdLine = new MdLine();
       textLine.heading = entry.heading;
       textLine.bullet = entry.bullet;
-      // 整行 [文字](url) → 可点击；行内链接降级成「文字（url）」，避免裸露 markdown
+      // 本地文件链接渲染成文件卡片；普通链接保持「整行可点 / 行内降级」两种旧行为。
       const wholeLink: RegExpMatchArray | null = segment.text.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
       if (wholeLink !== null) {
+        if (parseLocalFileLink(wholeLink[2]) !== undefined) {
+          const card: MdLine = new MdLine();
+          card.fileCard = true;
+          card.linkUrl = wholeLink[2];
+          card.text = wholeLink[1];
+          out.push(card);
+          continue;
+        }
         textLine.linkUrl = wholeLink[2];
         textLine.text = wholeLink[1];
       } else {
+        const inlineLink: RegExpMatchArray | null = segment.text.match(/\[([^\]]+)\]\(([^)\s]+)\)/);
+        if (inlineLink !== null && parseLocalFileLink(inlineLink[2]) !== undefined) {
+          const before: string = segment.text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '$1');
+          if (before.length > 0) {
+            textLine.text = before;
+            out.push(textLine);
+          }
+          const card: MdLine = new MdLine();
+          card.fileCard = true;
+          card.linkUrl = inlineLink[2];
+          card.text = inlineLink[1];
+          out.push(card);
+          continue;
+        }
         textLine.text = segment.text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,
           (match: string, label: string, url: string) => `${label}（${url}）`);
       }
       if (textLine.text.length > 0) {
         out.push(textLine);
       }
+    }
+    if (streaming && index === lastRawIndex && out.length > pushedStart) {
+      out[out.length - 1].hasStreamingCursor = true;
     }
   }
   return out;

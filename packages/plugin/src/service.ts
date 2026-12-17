@@ -1,7 +1,8 @@
-import { ACP_SESSION_TOOLS_CAPABILITY, MEMBER_RELAY_UPLOAD_CAPABILITY } from '@dsh-remote/protocol'
+import { ACP_SESSION_TOOLS_CAPABILITY, MEMBER_RELAY_UPLOAD_CAPABILITY, REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY } from '@ds-harness-remote/protocol'
 import { DshWebLanPeer } from './dsh-web-lan.js'
 import { DshWebPeer, type DshWebRuntime } from './dsh-web-host.js'
 import { HostAttentionTracker } from './attention-tracker.js'
+import { publicAttentionSnapshot, type ClientAttentionSnapshot } from './client-attention.js'
 import { DetachedApprovalBudget } from './detached-approval-budget.js'
 import { SessionTransferHost, type TransferServices } from './session-transfer.js'
 import { LanUploadHost } from './lan-upload.js'
@@ -14,7 +15,7 @@ import { WorkspaceUploadBudget } from './workspace-upload-budget.js'
 import { resolveSessionWorkspaceRoot, workspaceUploadRootResolver } from './workspace-upload-authority.js'
 import { LoopbackHost } from './loopback-host.js'
 import { TerminalPolicy } from './terminal-policy.js'
-import { createEvent, REMOTE_SESSION_EVENTS_CAPABILITY, type RemoteWorkspaceTypeDescription } from '@dsh-remote/protocol'
+import { createEvent, REMOTE_SESSION_EVENTS_CAPABILITY, type RemoteWorkspaceTypeDescription } from '@ds-harness-remote/protocol'
 import { ConnectionController } from './connection-controller.js'
 import type { ResolvedConfig } from './config.js'
 import type { HostIdentity, IdentityStore } from './identity-store.js'
@@ -24,6 +25,8 @@ import {
   readHarnessDistributionVersion,
 } from './harness-version.js'
 import type { SafeLogger } from './logging.js'
+import { safeErrorCode } from './safe-error.js'
+import type { ModelShareHost } from './model-share/host.js'
 import { RpcRouter } from './rpc-router.js'
 import {
   HostServerApi,
@@ -36,7 +39,7 @@ import { HostServerConnection } from './server-connection.js'
 import { ServerCredentialStore, type AuthorizationReset } from './server-credentials.js'
 import type { MessageFileAttachment } from './message-file-attachment.js'
 import { dispatchCommandForHost, HarnessRemoteBridge, type ScheduleCreateService } from './harness-remote-bridge.js'
-import { HostSessionListCache } from './session-list-cache.js'
+import { HostSessionListCache, readArchivedSessionIdsSafe, type ReadArchivedSessionIds } from './session-list-cache.js'
 import { readCompactionConfirmation, RemoteCompactionOperations } from './remote-compaction-operations.js'
 import type { PluginRouteDispatcher } from './plugin-route-bridge.js'
 import { PluginRouteBridge } from './plugin-route-bridge.js'
@@ -99,6 +102,7 @@ export class HostPluginRuntime {
   private readonly attention: HostAttentionTracker
   private readonly sessionListCache?: HostSessionListCache
   private readonly probeCache: BackendProbeCache
+  private readonly readArchivedSessionIds: ReadArchivedSessionIds
   private readonly codex: CodexRemoteDomain
   private readonly acp: AcpRemoteGateway
   private acpStartImmediate?: ReturnType<typeof setImmediate>
@@ -130,12 +134,21 @@ export class HostPluginRuntime {
     resolveDshWeb?: () => DshWebRuntime | undefined,
     private readonly codexStartupGraceMs: number = CODEX_STARTUP_GRACE_MS,
     attachmentHostPath?: (ref: MessageFileAttachment) => string | undefined,
-    fullAccessPresetEnabled?: () => boolean,
+    // Lending factory. Resolved lazily so a Host without the `llm` service
+    // simply lends nothing instead of failing to start.
+    private readonly modelShareFactory?: (deviceId: string, localHostId?: string) => ModelShareHost | undefined,
+    readArchivedSessionIds?: ReadArchivedSessionIds,
   ) {
     this.terminalEnabled = config.terminal.enabled
     this.loopbackPorts = [...config.loopback.ports]
     for (const port of this.loopbackPorts) this.webServicePolicies.set(port, new AbortController())
-    this.sessionListCache = localGateway?.supportsCarrier === true ? new HostSessionListCache(localGateway) : undefined
+    this.readArchivedSessionIds = () => (
+      readArchivedSessionIdsSafe(readArchivedSessionIds)
+      ?? readArchivedSessionIdsSafe(() => transferServices?.().workspaces?.archivedSessionIds)
+    )
+    this.sessionListCache = localGateway?.supportsCarrier === true
+      ? new HostSessionListCache(localGateway, { readArchivedSessionIds: this.readArchivedSessionIds })
+      : undefined
     const lookupHarnessSessionRoot = this.sessionListCache === undefined
       ? undefined
       : (sessionId: string, signal: AbortSignal) => this.sessionListCache!.resolveWorkspaceRoot(sessionId, signal)
@@ -143,7 +156,7 @@ export class HostPluginRuntime {
       localGateway,
       () => harnessSessionGeneration(this.harnessVersion) === 'v3',
       threadId => this.codex.resolveThreadWorkspaceForHost(threadId),
-      async sessionId => this.acp.resolveSessionWorkspaceForHost(sessionId),
+      (sessionId, signal) => this.acp.resolveSessionWorkspaceForHost(sessionId, signal),
       () => workspaceFileFailure('WORKSPACE_UNAVAILABLE', 'The session workspace is unavailable.', 'authority-unavailable'),
       lookupHarnessSessionRoot,
     ))
@@ -235,16 +248,17 @@ export class HostPluginRuntime {
             this.harnessVersion,
             new TerminalPolicy(() => this.terminalEnabled, context.peerDeviceId, this.terminalOwners),
             new CodexWorkspaceBridge(
-              (threadId, signal) => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
+              threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
               () => this.terminalEnabled,
               this.codexWorkspaceState,
               this.terminalSpawner,
+              () => this.codex.hasWorkspacePeer(context.connectionId),
             ),
             workspaceUploadRootResolver(
               peerGateway,
               () => harnessSessionGeneration(this.harnessVersion) === 'v3',
               threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
-              sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
+              (sessionId, signal) => this.acp.resolveUploadWorkspace(context.connectionId, sessionId, signal),
               lookupHarnessSessionRoot,
             ),
             this.schedule,
@@ -254,7 +268,7 @@ export class HostPluginRuntime {
             this.sessionListCache,
             this.turnDiff,
             { mode: context.transportMode, member: context.memberRelayUpload },
-            fullAccessPresetEnabled,
+            this.readArchivedSessionIds,
           )
         : undefined
       const codex = this.codex.createPeer(
@@ -290,14 +304,14 @@ export class HostPluginRuntime {
           peerGateway,
           () => harnessSessionGeneration(this.harnessVersion) === 'v3',
           threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
-          sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
+          (sessionId, signal) => this.acp.resolveUploadWorkspace(context.connectionId, sessionId, signal),
           lookupHarnessSessionRoot,
         ), undefined, context.transportMode, Date.now, this.uploadBudget, context.memberRelayUpload)
       const workspaceGit = new WorkspaceGitHost(resolveSessionWorkspaceRoot(
         peerGateway,
         () => harnessSessionGeneration(this.harnessVersion) === 'v3',
         threadId => this.codex.resolveThreadWorkspace(context.connectionId, threadId),
-        sessionId => this.acp.resolveUploadWorkspace(context.connectionId, sessionId),
+        (sessionId, signal) => this.acp.resolveUploadWorkspace(context.connectionId, sessionId, signal),
         () => workspaceFileFailure('WORKSPACE_UNAVAILABLE', 'The session workspace is unavailable.', 'authority-unavailable'),
         lookupHarnessSessionRoot,
       ), { turnDiffStore: this.turnDiff })
@@ -338,6 +352,7 @@ export class HostPluginRuntime {
           event => send(createEvent('attention.follow.event', event)),
         ),
         context.enableLargeSecureMessages,
+        this.modelShareFactory?.(context.peerDeviceId, this.identity?.deviceId),
       )
     }, this.logger)
     if (config.serverUrl !== undefined) {
@@ -442,6 +457,19 @@ export class HostPluginRuntime {
     return this.attention
   }
 
+  /** Loopback-safe local Host inbox for Desktop notifications. */
+  localAttentionSnapshot(): ClientAttentionSnapshot | undefined {
+    if (this.closed) return undefined
+    const hostId = this.identity?.deviceId
+    if (hostId === undefined || hostId.length === 0) return undefined
+    return publicAttentionSnapshot(hostId, this.attention.list())
+  }
+
+  ackLocalAttentionUnread(itemIds: readonly string[]): { ok: true } {
+    this.attention.ackUnread(itemIds)
+    return { ok: true }
+  }
+
   currentIdentity(): HostIdentity {
     if (this.identity === undefined) throw new Error('remote runtime has not started')
     return this.identity
@@ -488,10 +516,24 @@ export class HostPluginRuntime {
 
   async pairingControl(action: 'start' | 'status' | 'confirm' | 'cancel', input: { sessionId?: string; verificationCode?: string }): Promise<HostPairingView | undefined> {
     if (this.pairing === undefined || this.closed) throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Configure and save the Server URL before pairing.', false)
-    if (action === 'start') return this.pairing.start()
-    if (action === 'status') return this.pairing.status()
+    const pairing = this.pairing
+    if (action === 'status') return pairing.status()
+    if (action === 'start') return await this.pairingWithLog('start', () => pairing.start())
     if (typeof input.sessionId !== 'string') throw new ServerApiError('INVALID_MESSAGE', 'A specific pairing session is required.', false)
-    return action === 'confirm' ? this.pairing.confirm(input.sessionId, input.verificationCode) : this.pairing.cancel(input.sessionId)
+    const { sessionId, verificationCode } = input
+    return await this.pairingWithLog(action, () => action === 'confirm'
+      ? pairing.confirm(sessionId, verificationCode)
+      : pairing.cancel(sessionId))
+  }
+
+  /** Keep the Server's code in the Host log; QR payloads, tickets and codes never reach it. */
+  private async pairingWithLog<T>(action: 'start' | 'confirm' | 'cancel', run: () => Promise<T>): Promise<T> {
+    try {
+      return await run()
+    } catch (error) {
+      this.logger.warn('Host pairing request failed', { action, code: safeErrorCode(error) })
+      throw error
+    }
   }
 
   async hasStoredAuthorization(): Promise<boolean> {
@@ -820,6 +862,9 @@ export class HostPluginRuntime {
       throw new RpcError('CONNECTION_FAILED', 'Cannot verify the Host Session API.', undefined, true)
     }
     if (!result.ok && result.error.code === 'gateway/arguments-invalid') {
+      if (Array.isArray(this.readArchivedSessionIds())) {
+        capabilities.push(REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY)
+      }
       if (isLiveSessionEventsHarnessVersion(this.harnessVersion) && await this.probeLiveSessionEvents(gateway)) {
         capabilities.push(REMOTE_SESSION_EVENTS_CAPABILITY)
       }

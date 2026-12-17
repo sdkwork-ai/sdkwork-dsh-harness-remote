@@ -1,8 +1,8 @@
 import { connectPreferredTransport } from './preferred-connection.js'
-import type { AdaptiveTransportOptions } from '@dsh-remote/webrtc'
-import { RemoteClientCore } from '@dsh-remote/client-core'
-import type { RtcPeerConnectionFactory } from '@dsh-remote/webrtc'
-import { AdaptiveTransport, DEFAULT_ADAPTIVE_CAPABILITIES } from '@dsh-remote/webrtc'
+import type { AdaptiveTransportOptions } from '@ds-harness-remote/webrtc'
+import { RemoteClientCore } from '@ds-harness-remote/client-core'
+import type { RtcPeerConnectionFactory } from '@ds-harness-remote/webrtc'
+import { AdaptiveTransport, DEFAULT_ADAPTIVE_CAPABILITIES } from '@ds-harness-remote/webrtc'
 import { probeRemoteHostFeatures } from './client-capabilities.js'
 import type {
   ConnectedRemote,
@@ -12,10 +12,10 @@ import type {
 import {
   assertAuthorizedHost,
   ClientModeError,
-  diagnosticReason,
   DIRECT_LAN_PROGRESS_DISPLAY_MS,
   iceServersForAttempt,
   preferredTransportsForAttempt,
+  rtcFailureCode,
   shortId,
   transportPreferenceForMode,
   webrtcDiagnosticsLogFields,
@@ -104,6 +104,7 @@ export class ClientConnection {
     let closeError: Error | undefined
     let releaseGatewayGate: ((succeeded: boolean) => void) | undefined
     let connectSucceeded = false
+    let invalidateGateway: (() => void) | undefined
     let observedParallelConnections: boolean | undefined
     // Keep cancellation attached through capability discovery as well as the
     // handshake: the candidate is not yet owned by context.connected there.
@@ -135,6 +136,8 @@ export class ClientConnection {
           targetDeviceId: shortId(target.deviceId),
         })
       }
+      const forgetRoute = () => this.context.server.forgetPeerGateway?.(targetDeviceId, gatewayBaseUrl)
+      invalidateGateway = forgetRoute
       const createTransport = (attempt: TransportAttempt, hooks: Partial<AdaptiveTransportOptions> = {}): AdaptiveTransport => new AdaptiveTransport(
         websocketUrl(gatewayBaseUrl),
         {
@@ -149,6 +152,10 @@ export class ClientConnection {
           ...(rtcFactory === undefined || attempt === 'relay' ? {} : { rtcFactory }),
           fetchIceServers: async connectionId => iceServersForAttempt(attempt, await this.context.server.turnCredentials(connectionId, gatewayBaseUrl)),
           ...hooks,
+          onDisconnect: event => {
+            if (event.rediscoverGateway) forgetRoute()
+            hooks.onDisconnect?.(event)
+          },
           onConnectAccepted: info => {
             observedParallelConnections = info.parallelConnections
             hooks.onConnectAccepted?.(info)
@@ -160,7 +167,7 @@ export class ClientConnection {
               : 'remote Harness TURN WebRTC failed; using relay', {
               targetDeviceId: shortId(target.deviceId),
               attempt,
-              reason: diagnosticReason(error),
+              reasonCode: rtcFailureCode(error),
             })
             if (diagnostics !== undefined) {
               this.context.logger.debug('remote Harness WebRTC fallback diagnostics', {
@@ -196,6 +203,7 @@ export class ClientConnection {
         stopProgressTimer()
         stopProgressTimer = () => undefined
       }
+      invalidateGateway = undefined
       const connectedClient = client
       const connectedTransport = transport
       const connectedPreference = transportPreferenceForMode(connectedClient.getStats().mode)
@@ -235,6 +243,7 @@ export class ClientConnection {
         ...(serverDevice.harnessVersion === undefined ? {} : { harnessVersion: serverDevice.harnessVersion }),
       }
     } catch (error) {
+      if (!signal?.aborted) invalidateGateway?.()
       this.clearConnectionProgress(progressRunId)
       const failure = closed && closeError !== undefined ? closeError : error
       await client?.close().catch(() => undefined)

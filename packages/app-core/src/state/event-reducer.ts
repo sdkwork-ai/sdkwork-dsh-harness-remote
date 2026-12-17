@@ -1,11 +1,13 @@
+import { codexImagePath } from '@ds-harness-remote/protocol'
+import { isImageBase64, isInlineImageUrl } from '@ds-harness-remote/client-core'
+import { PREVIEW_IMAGE_MIMES } from '../services/image-preview-metadata'
 import type { HistoryEntry, ApprovalOutcome, ChatFile, ChatItem, ChatMessage, MuxStreamFrame, NativeSessionEvent, ToolActivity, ToolDisplayDetail } from '../types'
 import { parseMessageFileAttachmentBlock } from '../screens/chat/submitted-files'
 
 type UnknownRecord = Record<string, unknown>
 
 const MAX_TOOL_DETAIL_CHARS = 64_000
-const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const DATA_IMAGE_URL = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/]+={0,2})$/u
+const VISIBLE_MESSAGE_CHAR_RE = /[^\s\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/u
 
 /** Fold a native history event window into ordered chat items. */
 export function foldHistory(events: HistoryEntry[], sessionId: string, captureContext = false): ChatItem[] {
@@ -106,6 +108,7 @@ function applyNativeEvent(
       role: 'assistant',
       text: '',
       createdAt: event.time,
+      nativeOrderSeq: event.seq,
       turn,
       turnEnd,
     }
@@ -435,7 +438,7 @@ function applyAssistantChunk(
 
 /** True when text contains something that can produce visible chat content. */
 export function hasVisibleMessageText(text: string): boolean {
-  return text.replace(/[\s\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, '').length > 0
+  return VISIBLE_MESSAGE_CHAR_RE.test(text)
 }
 
 function applyToolCall(
@@ -454,7 +457,11 @@ function applyToolCall(
   const view = entryView?.for === expectedView && isRecord(entryView.view) ? entryView.view : undefined
   const name = stringValue(view?.title) ?? stringValue(data.name) ?? stringValue(data.toolName) ?? 'Tool'
   const argumentsText = stringValue(data.arguments) ?? stringValue(data.argumentsDelta) ?? ''
-  const summary = stringValue(view?.description) ?? stringValue(view?.cwd) ?? stringValue(data.summary)
+  // Harness Bash puts the command in view.title and its purpose in view.description.
+  // Preserve the call's description when the result arrives. Keep cwd in the detail.
+  const summary = view?.card === 'terminal'
+    ? (state === 'running' ? stringValue(view.description)?.trim() || stringValue(data.summary) : undefined)
+    : stringValue(view?.description) ?? stringValue(view?.cwd) ?? stringValue(data.summary)
   const detail = state === 'running'
     ? toolCallDetail(view, argumentsText)
     : toolResultDetail(view, data)
@@ -804,7 +811,8 @@ function messageImages(data: UnknownRecord, sessionId: string): NonNullable<Chat
     if (!isRecord(block) || block.type !== 'image') return []
     const attachment: Record<string, unknown> = isRecord(block.attachment) ? block.attachment : {}
     const attachmentId = stringValue(block.attachmentId) ?? stringValue(attachment.attachmentId)
-    const uri = imageDataUri(block)
+    const uri = imageDataUri(block) ?? (sessionId.startsWith('codex:')
+      ? codexImagePath({ type: 'imageView', path: block.workspacePath }) : undefined)
     if (uri === undefined && attachmentId === undefined) return []
     // Image attachments have been recorded under several field names across
     // Harness releases; accept whichever variant the Host persisted.
@@ -857,30 +865,15 @@ function firstNumber(source: Record<string, unknown>, keys: string[]): number | 
   return undefined
 }
 
-function imageDataUri(block: UnknownRecord): string | undefined {
+export function imageDataUri(block: UnknownRecord): string | undefined {
   const url = stringValue(block.url) ?? stringValue(block.uri)
-  const parsed = url === undefined ? undefined : parseDataImageUrl(url)
-  if (parsed !== undefined) return parsed
+  if (url !== undefined && isInlineImageUrl(url, PREVIEW_IMAGE_MIMES)) return url
   const data = stringValue(block.data)
   const mediaType = stringValue(block.mediaType) ?? stringValue(block.mimeType)
-  if (data === undefined || mediaType === undefined || !IMAGE_MEDIA_TYPES.has(mediaType) || !isCanonicalBase64(data)) {
+  if (data === undefined || mediaType === undefined || !PREVIEW_IMAGE_MIMES.has(mediaType) || !isImageBase64(data)) {
     return undefined
   }
   return `data:${mediaType};base64,${data}`
-}
-
-function parseDataImageUrl(value: string): string | undefined {
-  const match = DATA_IMAGE_URL.exec(value)
-  if (match === null) return undefined
-  const mediaType = match[1]!
-  const data = match[2]!
-  if (!IMAGE_MEDIA_TYPES.has(mediaType) || !isCanonicalBase64(data)) return undefined
-  return `data:${mediaType};base64,${data}`
-}
-
-function isCanonicalBase64(value: string): boolean {
-  return value.length >= 4 && value.length % 4 === 0
-    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value)
 }
 
 function messageRequestRpcId(data: UnknownRecord): string | undefined {

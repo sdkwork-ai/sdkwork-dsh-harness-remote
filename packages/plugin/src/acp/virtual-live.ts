@@ -3,7 +3,7 @@ import type {
   AcpContextUsage,
   AgentAcpFrameData,
   AgentAcpStreamClosedData,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import { acpImageLimits } from './image-content.js'
 import {
   normalizeVirtualHistoryTurnWindow,
@@ -70,7 +70,7 @@ export interface AcpLiveProjectionContext {
   readonly permissionsProjection: (sessionId: string) => unknown
   readonly permissionSelection: (sessionId: string) => AcpPermissionPreset | undefined
   readonly rememberOpenedSession?: (sessionId: string) => void
-  readonly syncSessionCache?: (session: AcpSessionState) => void
+  readonly syncSessionCache?: (session: AcpSessionState, appendedEvent?: { type: 'event'; event: NativeEvent }) => void
 }
 
 export class AcpLiveProjection {
@@ -520,7 +520,7 @@ export class AcpLiveProjection {
       if (session !== undefined) session.updatedAt = Date.now()
       return
     }
-    if (kind === 'agent_thought_chunk') {
+    if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
       const text = extractText(update)
       if (text === undefined || text.length === 0) return
       this.appendReasoningDelta(follow, text)
@@ -795,7 +795,9 @@ export class AcpLiveProjection {
 
   pushEvent(follow: FollowState, type: string, data: unknown): number {
     const session = this.context.sessions.get(follow.sessionId)
-    const seq = session !== undefined ? session.events.length : follow.nextSeq++
+    const lastSessionSeq = session?.events.at(-1)?.event.seq ?? -1
+    const seq = Math.max(follow.nextSeq, lastSessionSeq + 1)
+    follow.nextSeq = seq + 1
     const event: NativeEvent = {
       type,
       seq,
@@ -804,13 +806,14 @@ export class AcpLiveProjection {
       ...(isSurfaceEvent(type) ? { surfaceOp: 'append' as const } : {}),
     }
     if (session !== undefined) {
-      session.events.push({ type: 'event', event })
-      this.context.syncSessionCache?.(session)
+      const entry: { type: 'event'; event: NativeEvent } = { type: 'event', event }
+      session.events.push(entry)
+      this.context.syncSessionCache?.(session, entry)
     }
     for (const f of this.context.follows) {
       if (f.sessionId === follow.sessionId) {
         f.queue.push({ type: 'event', event })
-        f.nextSeq = seq + 1
+        f.nextSeq = Math.max(f.nextSeq, seq + 1)
       }
     }
     return seq

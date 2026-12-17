@@ -1,7 +1,7 @@
 vi.mock('expo', () => ({ requireOptionalNativeModule: () => undefined }))
 import { describe, expect, it, vi } from 'vitest'
-import { generateKeyPair, NoiseIkSession, createNoisePrologue } from '@dsh-remote/crypto'
-import { ClientLiveTransportUpgrader, RemoteClientCore } from '@dsh-remote/client-core'
+import { generateKeyPair, NoiseIkSession, createNoisePrologue } from '@ds-harness-remote/crypto'
+import { ClientLiveTransportUpgrader, RemoteClientCore } from '@ds-harness-remote/client-core'
 import {
   SecureMessageCodec,
   SequencedCiphertextReorderBuffer,
@@ -11,7 +11,7 @@ import {
   unwrapUpgradedTransportFrame,
   wrapUpgradedTransportFrame,
   type RemoteMessage,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import {
   AdaptiveTransport,
   RtcChunkCodec,
@@ -21,7 +21,9 @@ import {
   type RtcStats,
   type SecureHandshakeTransport,
   type SequencedOutboundTransport,
-} from '@dsh-remote/webrtc'
+} from '@ds-harness-remote/webrtc'
+import { RelayUpgrade } from '../src/services/relay-upgrade'
+import { connectionLogEntries } from '../src/services/connection-log'
 import { SecureTransport } from '../src/services/secure-transport'
 
 function createPairedHandshake() {
@@ -68,6 +70,35 @@ function makeStats(tier: 'LAN' | 'P2P' | 'TURN'): RtcStats {
 }
 
 describe('Android SecureTransport live upgrade & cross-leg reorder', () => {
+  it('requests full ICE after LAN failure and keeps the authenticated Relay usable without logging ICE data', async () => {
+    const { clientKeys, hostKeys, inner, relayOutbound } = createPairedHandshake()
+    const secure = new SecureTransport(
+      inner,
+      { deviceId: 'client-1', name: 'Phone', platform: 'ios', publicKey: clientKeys.publicKey, privateKey: clientKeys.privateKey },
+      { deviceId: 'host-1', name: 'Mac', platform: 'darwin', identityKey: hostKeys.publicKey, membershipId: 'm1', online: true, trusted: true },
+    )
+    const rpc = new RemoteClientCore(secure)
+    await rpc.connect()
+    const servers = [{ urls: ['turn:private.example.invalid'], username: 'private-user', credential: 'private-key' }]
+    const configs: unknown[] = []
+    const upgrader = new ClientLiveTransportUpgrader({
+      rpc, channel: secure, connectionId: inner.connectionInfo().connectionId,
+      fetchIceServers: async () => servers,
+      rtcFactory: { create(config) {
+        configs.push(config.iceServers)
+        throw new Error('private-native-error')
+      } },
+    })
+    const policy = new RelayUpgrade(upgrader, { preferLan: true }, () => true, true)
+    expect(await policy.check()).toBe(false)
+    expect(configs).toEqual([[], servers])
+    expect(connectionLogEntries().slice(-5).join()).not.toContain('private-')
+    await secure.send(new TextEncoder().encode('still connected'))
+    expect(relayOutbound).toHaveLength(1)
+    await upgrader.close()
+    await rpc.close()
+  })
+
   it('switches outbound leg without re-handshaking, tracks Relay byte cost separately, and reorders fast DataChannel frames overtaking Relay frames', async () => {
     const { clientKeys, hostKeys, hostNoise, inner, relayOutbound, deliverRelay } = createPairedHandshake()
     let handshakeStarted = false
@@ -119,7 +150,9 @@ describe('Android SecureTransport live upgrade & cross-leg reorder', () => {
 
     onSeq?.(1, c1)
     expect(received).toEqual([])
+    expect(secure.authenticatedReceiveCount).toBe(0n)
     deliverRelay(c0)
+    expect(secure.authenticatedReceiveCount).toBe(2n)
     expect(received).toEqual(['snap-0', 'delta-1'])
 
     await secure.close()

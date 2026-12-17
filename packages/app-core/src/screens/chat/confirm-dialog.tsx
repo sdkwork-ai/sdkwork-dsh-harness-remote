@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Animated, Easing, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
 import { nextSheetPhase, type SheetPhase } from '../../ui/motion'
 import { continuousRadius, elevationStyle } from '../../ui/platform-style'
-import { radius } from '../../ui/theme'
+import { hexToRgba, radius } from '../../ui/theme'
 import { useTheme, type ThemeColors } from '../../ui/theme-context'
 import { useReduceMotion } from '../../ui/use-reduce-motion'
 import { useThemedStyles } from '../../ui/use-themed-styles'
@@ -229,12 +229,18 @@ const createStyles = (colors: ThemeColors) =>
     },
     buttonCancel: {
       backgroundColor: colors.surfaceMuted ?? colors.surfaceStrong,
+      borderWidth: colors.outlineWidth,
+      borderColor: colors.outline,
     },
     buttonDefault: {
       backgroundColor: colors.primarySoft,
+      borderWidth: colors.outlineWidth,
+      borderColor: colors.outline,
     },
     buttonDanger: {
       backgroundColor: colors.dangerSoft,
+      borderWidth: 1,
+      borderColor: colors.dangerBorder ?? hexToRgba(colors.danger, 0.65),
     },
     buttonPressed: {
       opacity: 0.7,

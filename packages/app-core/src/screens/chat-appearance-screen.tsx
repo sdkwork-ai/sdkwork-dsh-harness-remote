@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { BackHandler, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
-import { Check, Code2, MessageSquare, Palette, RotateCcw, Type as TypeIcon, X } from 'lucide-react-native'
+import { Check, Code2, Contrast, MessageSquare, Palette, RotateCcw, Type as TypeIcon, X } from 'lucide-react-native'
 import Svg, { Polygon } from 'react-native-svg'
 import { strings as zhCN } from '../locales/i18n'
 import { useAppStore } from '../state/store'
@@ -12,19 +12,20 @@ import { SheetModal } from '../ui/sheet'
 import {
   COLOR_PALETTES,
   DEFAULT_CHAT_APPEARANCE,
-  PALETTE_STOPS,
   THEME_PALETTE_IDS,
   TYPOGRAPHY_PRESETS,
   getUserBubblePalettes,
   radius,
   resolveChatMetrics,
   resolveThemeColors,
+  resolveThemePaletteId,
   spacing,
   type,
   type ChatAppearance,
   type ChatBubbleStyle,
   type ChatCodeTheme,
   type ChatFontScale,
+  type HighContrastPreference,
   type ThemePaletteId,
   type ThemePreference,
 } from '../ui/theme'
@@ -32,7 +33,7 @@ import { useTheme, type ThemeColors } from '../ui/theme-context'
 import { useThemedStyles } from '../ui/use-themed-styles'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
-type AppearancePickerKey = 'accent' | 'bubble' | 'codeTheme' | 'typography'
+type AppearancePickerKey = 'accent' | 'bubble' | 'codeTheme' | 'typography' | 'contrast'
 
 const TYPOGRAPHY_SPECIMEN_FONT_SIZE: Readonly<Record<ChatFontScale, number>> = {
   sm: 14,
@@ -56,16 +57,17 @@ function themeOptions(): Array<{ value: ThemePreference; name: string }> {
   ]
 }
 
-function ThemeTile({ value, paletteId, label, selected, onPress }: {
+function ThemeTile({ value, paletteId, highContrast, label, selected, onPress }: {
   value: ThemePreference
   paletteId: ThemePaletteId
+  highContrast: boolean
   label: string
   selected: boolean
   onPress: () => void
 }) {
   const styles = useThemedStyles(createStyles)
-  const light = resolveThemeColors('light', paletteId)
-  const dark = resolveThemeColors('dark', paletteId)
+  const light = resolveThemeColors('light', paletteId, highContrast)
+  const dark = resolveThemeColors('dark', paletteId, highContrast)
   const page = (palette: ThemeColors) => (
     <View style={[StyleSheet.absoluteFill, styles.themeTilePage]}>
       <View style={[styles.themeTileLine, { width: '58%', backgroundColor: palette.subtle }]} />
@@ -105,9 +107,11 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
   sectionResetKey?: number
   children?: ReactNode
 }) {
-  const { colors, appearance } = useTheme()
+  const { colors, scheme, appearance, highContrast } = useTheme()
   const themePreference = useAppStore(state => state.themePreference)
   const setThemePreference = useAppStore(state => state.setThemePreference)
+  const highContrastPreference = useAppStore(state => state.highContrastPreference)
+  const setHighContrastPreference = useAppStore(state => state.setHighContrastPreference)
   const setChatAppearance = useAppStore(state => state.setChatAppearance)
   const resetChatAppearance = useAppStore(state => state.resetChatAppearance)
   const styles = useThemedStyles(createStyles)
@@ -141,6 +145,7 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
 
   const isDefault =
     themePreference === 'system'
+    && highContrastPreference === 'system'
     && appearance.fontScale === DEFAULT_CHAT_APPEARANCE.fontScale
     && appearance.accent === DEFAULT_CHAT_APPEARANCE.accent
     && appearance.bubbleStyle === DEFAULT_CHAT_APPEARANCE.bubbleStyle
@@ -156,7 +161,7 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
         : appearance.bubbleStyle === 'minimal'
           ? styles.previewBubbleMinimal
           : styles.previewBubbleSoft
-  const userPalettes = getUserBubblePalettes(colors)
+  const userPalettes = getUserBubblePalettes(colors, highContrast)
   const bubblePalette = isSolid ? userPalettes.solid : userPalettes.soft
 
   const bubbleOptions: { value: ChatBubbleStyle; label: string }[] = [
@@ -182,6 +187,12 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
   const activeBubbleLabel = bubbleOptions.find(o => o.value === appearance.bubbleStyle)?.label ?? zhCN.settings.bubbleSoft
   const activeCodeThemeLabel = codeThemeOptions.find(o => o.value === appearance.codeTheme)?.label ?? zhCN.settings.codeThemeAuto
   const activeTypographyLabel = typographyOptions.find(o => o.value === appearance.fontScale)?.label ?? zhCN.settings.fontSizeMd
+  const contrastOptions: { value: HighContrastPreference; label: string }[] = [
+    { value: 'system', label: zhCN.settings.highContrastFollowSystem },
+    { value: 'on', label: zhCN.settings.highContrastOn },
+    { value: 'off', label: zhCN.settings.highContrastOff },
+  ]
+  const activeContrastLabel = contrastOptions.find(o => o.value === highContrastPreference)?.label ?? zhCN.settings.highContrastFollowSystem
   const activeTypographySummary = `${activeTypographyLabel} · ${metrics.bodyFontSize} pt`
 
   const update = (patch: Partial<ChatAppearance>) => {
@@ -195,11 +206,22 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
     activePicker === 'accent' ? zhCN.settings.accentColor
       : activePicker === 'bubble' ? zhCN.settings.bubbleStyle
         : activePicker === 'codeTheme' ? zhCN.settings.codeTheme
-          : activePicker === 'typography' ? zhCN.settings.typographyPreset
+          : activePicker === 'contrast' ? zhCN.settings.highContrast
+            : activePicker === 'typography' ? zhCN.settings.typographyPreset
             : ''
 
   const pickerListOptions: readonly { value: string; label: string; chosen: boolean; onSelect: () => void }[] =
-    activePicker === 'bubble'
+    activePicker === 'contrast'
+      ? contrastOptions.map(o => ({
+          value: o.value,
+          label: o.label,
+          chosen: o.value === highContrastPreference,
+          onSelect: () => {
+            closePicker()
+            void setHighContrastPreference(o.value)
+          },
+        }))
+      : activePicker === 'bubble'
       ? bubbleOptions.map(o => ({
           value: o.value,
           label: o.label,
@@ -230,7 +252,14 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
           <View style={styles.paletteGrid} accessibilityRole="radiogroup">
             {THEME_PALETTE_IDS.map(id => {
               const def = COLOR_PALETTES[id]
-              const chosen = id === appearance.accent
+              const chosen = id === resolveThemePaletteId(appearance.accent)
+              const { scale } = def
+              const resolved = resolveThemeColors(scheme, id, highContrast)
+              const swatches = highContrast
+                ? [resolved.primarySoft, resolved.primary, resolved.primaryStrong ?? resolved.primary]
+                : scheme === 'dark'
+                  ? [scale[900], scale[700], scale[400]]
+                  : [scale[50], scale[300], scale[600]]
               return (
                 <Pressable
                   key={id}
@@ -254,8 +283,8 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
                     {chosen && <Check size={14} color={colors.primary} strokeWidth={2.5} />}
                   </View>
                   <View style={styles.paletteStrip}>
-                    {PALETTE_STOPS.map(stop => (
-                      <View key={stop} style={[styles.paletteStripStop, { backgroundColor: def.scale[stop] }]} />
+                    {swatches.map((swatch, swatchIdx) => (
+                      <View key={swatchIdx} style={[styles.paletteStripStop, { backgroundColor: swatch }]} />
                     ))}
                   </View>
                 </Pressable>
@@ -379,7 +408,7 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
                   dense
                   disabled={isDefault}
                   onPress={() => {
-                    void Promise.all([setThemePreference('system'), resetChatAppearance()])
+                    void Promise.all([setThemePreference('system'), setHighContrastPreference('system'), resetChatAppearance()])
                   }}
                 />
               )}
@@ -435,6 +464,7 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
                         key={option.value}
                         value={option.value}
                         paletteId={appearance.accent}
+                        highContrast={highContrast}
                         label={option.name}
                         selected={option.value === themePreference}
                         onPress={() => void setThemePreference(option.value)}
@@ -443,9 +473,17 @@ export function ChatAppearanceScreen({ active = true, onBack, embeddedTitle, sec
                   </View>
                 </View>
                 <GroupRow
+                  icon={Contrast}
+                  label={zhCN.settings.highContrast}
+                  value={activeContrastLabel}
+                  accessibilityLabel={`${zhCN.settings.highContrast}: ${activeContrastLabel}`}
+                  chevron
+                  onPress={() => setActivePicker('contrast')}
+                />
+                <GroupRow
                   icon={Palette}
                   label={zhCN.settings.accentColor}
-                  value={COLOR_PALETTES[appearance.accent].name}
+                  value={COLOR_PALETTES[resolveThemePaletteId(appearance.accent)].name}
                   accessory={<View style={[styles.accentDot, { backgroundColor: colors.primary }]} />}
                   chevron
                   onPress={() => setActivePicker('accent')}
@@ -555,6 +593,8 @@ function createStyles(colors: ThemeColors) {
     },
     previewBubbleSoft: {
       backgroundColor: colors.userBubble ?? colors.surfaceStrong,
+      borderWidth: colors.outlineWidth,
+      borderColor: colors.outline,
     },
     previewBubbleTinted: {
       backgroundColor: colors.primarySoft,
@@ -734,8 +774,8 @@ function createStyles(colors: ThemeColors) {
     },
     paletteStrip: {
       flexDirection: 'row',
-      height: 9,
-      borderRadius: 5,
+      height: 11,
+      borderRadius: 5.5,
       overflow: 'hidden',
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: colors.border,

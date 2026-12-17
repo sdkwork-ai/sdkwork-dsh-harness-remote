@@ -14,6 +14,8 @@ export type FixtureOperation =
   | 'parseRpcRequestPayload'
   | 'decodeBinaryWorkspaceFrame'
   | 'parseRpcErrorPayload'
+  | 'parseModelShareRequest'
+  | 'parseModelShareResponse'
   | 'encodeControlFrameWithLimits'
   | 'decodeControlFrameWithLimits'
   | 'decodeRelayDataFrameWithLimits'
@@ -37,7 +39,7 @@ interface FixtureManifest {
   suites: Array<{ name: string; path: string }>
 }
 
-const manifestUrl = new URL('../../../fixtures/protocol/v1/manifest.json', import.meta.url)
+const manifestUrl = new URL('../fixtures/protocol/v1/manifest.json', import.meta.url)
 const fixtureRootUrl = new URL('./', manifestUrl)
 const operations = new Set<FixtureOperation>([
   'parseControlFrame',
@@ -53,6 +55,8 @@ const operations = new Set<FixtureOperation>([
   'parseRpcRequestPayload',
   'decodeBinaryWorkspaceFrame',
   'parseRpcErrorPayload',
+  'parseModelShareRequest',
+  'parseModelShareResponse',
   'encodeControlFrameWithLimits',
   'decodeControlFrameWithLimits',
   'decodeRelayDataFrameWithLimits',

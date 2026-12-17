@@ -1,8 +1,8 @@
 import type { PairingAuthorization, PairingCredentials } from './pairing-contract.js'
 import { platform } from 'node:os'
-import { fromBase64Url, toBase64Url } from '@dsh-remote/crypto'
-import { deviceTokenPairSchema, parseRtcIceServer, type DeviceTokenPair as TokenPair } from '@dsh-remote/protocol'
-import type { RtcIceServer } from '@dsh-remote/webrtc'
+import { fromBase64Url, toBase64Url } from '@ds-harness-remote/crypto'
+import { GATEWAY_CACHE_MS, deviceTokenPairSchema, parseRtcIceServer, parseGatewayRoute, type GatewayRoute, type DeviceTokenPair as TokenPair } from '@ds-harness-remote/protocol'
+import type { RtcIceServer } from '@ds-harness-remote/webrtc'
 import type { HostIdentity } from './identity-store.js'
 import {
   AuthorizationChangedError, sameCredentialSnapshot, ServerCredentialsBusyError, ServerCredentialsLockDirectoryError,
@@ -393,7 +393,7 @@ export class HostServerApi {
     return providers
   }
 
-  async authorizeHostWithCode(identity: HostIdentity, code: string): Promise<DeviceAuthorization> {
+  async authorizeHostWithCode(identity: HostIdentity, code: string, options?: { requireMissingCredentials?: boolean }): Promise<DeviceAuthorization> {
     if (this.role !== 'host') {
       throw new ServerApiError('METHOD_NOT_ALLOWED', 'Host registration codes can only authorize a Host device.', false)
     }
@@ -403,7 +403,14 @@ export class HostServerApi {
     }
     this.bindIdentity(identity)
     const epoch = this.credentialsEpoch
-    const generation = await this.store.authorizationGeneration()
+    const generation = options?.requireMissingCredentials
+      ? await this.withRefreshLock(async () => {
+          this.assertCredentialsEpoch(epoch)
+          await this.store.requireIdentity(identity.deviceId)
+          await this.store.requireNoCredentials()
+          return this.store.authorizationGeneration()
+        })
+      : await this.store.authorizationGeneration()
     const tokens = await this.publicRequest<TokenPair>('/api/v1/devices/register-with-code', {
       method: 'POST',
       body: JSON.stringify({ v: 1, code: registrationCode, device: this.deviceDescriptor(identity) }),
@@ -616,41 +623,28 @@ export class HostServerApi {
   async discoverHostGateway(identity: HostIdentity): Promise<string | undefined> {
     this.bindIdentity(identity)
     const cached = await this.store.cachedGateway(this.baseUrl, identity.deviceId)
-    if (cached !== undefined) return cached === 'pro' ? this.proGatewayBaseUrl : undefined
-    const lane = await this.discoverGatewayLane('/api/v1/routing/host') ?? 'standard'
-    await this.store.saveGateway(this.baseUrl, identity.deviceId, lane).catch(() => undefined)
-    return lane === 'pro' ? this.proGatewayBaseUrl : undefined
-  }
-
-  protected get proGatewayBaseUrl(): string {
-    const configured = process.env.DSH_REMOTE_PRO_SERVER?.trim()
-    if (configured !== undefined && configured.length > 0) {
-      try {
-        return normalizeServerUrl(configured)
-      } catch {
-        // A malformed OEM override must not break the standard lane.
-      }
+    if (cached) return cached.origin === this.baseUrl ? undefined : cached.origin
+    const route = await this.discoverGateway('/api/v1/routing/host')
+    if (route) {
+      await this.store.saveGateway(this.baseUrl, identity.deviceId, route.lane, route.origin).catch(() => undefined)
     }
-    return this.baseUrl
+    return route?.origin === this.baseUrl ? undefined : route?.origin
   }
 
-  protected async discoverGatewayLane(path: string, signal?: AbortSignal): Promise<'standard' | 'pro' | undefined> {
-    let route: { lane?: unknown; apiBaseUrl?: unknown; deviceWsUrl?: unknown }
+  protected async discoverGateway(path: string, signal?: AbortSignal): Promise<GatewayRoute | undefined> {
+    let route: unknown
     try {
-      route = await this.request(path, { redirect: 'error', cache: 'no-store', signal })
+      const headers = path === '/api/v1/routing/host' ? { 'X-DSH-Shared-Gateway': '1' } : undefined
+      route = await this.request(path, { redirect: 'error', cache: 'no-store', signal, headers })
     } catch (error) {
       if (error instanceof ServerApiError && error.status === 404 &&
           (['METHOD_NOT_FOUND', 'NOT_FOUND', 'REQUEST_FAILED'].includes(error.code) ||
            error.reason === 'invalid_json' || error.reason === 'invalid_error_envelope')) return undefined
       throw error
     }
-    if (route?.lane === 'standard') return 'standard'
-    const peer = this.proGatewayBaseUrl
-    if (route?.lane !== 'pro' || route.apiBaseUrl !== peer ||
-        route.deviceWsUrl !== peer.replace(/^http/, 'ws') + '/ws/v1/connect') {
-      throw new ServerApiError('INVALID_MESSAGE', 'Unexpected Host gateway endpoint.', false)
-    }
-    return 'pro'
+    const gateway = parseGatewayRoute(this.baseUrl, route)
+    if (!gateway) throw new ServerApiError('INVALID_MESSAGE', 'Unexpected Host gateway endpoint.', false)
+    return gateway
   }
 
   forgetHostGateway(): Promise<void> { return this.store.forgetGateway() }
@@ -934,7 +928,7 @@ export class HostServerApi {
     }
   }
 
-  private requireIdentity(): HostIdentity {
+  protected requireIdentity(): HostIdentity {
     if (this.identity === undefined) throw new ServerApiError('IDENTITY_INVALID', 'The device identity is not loaded.', false)
     return this.identity
   }
@@ -970,20 +964,31 @@ export class ClientServerApi extends HostServerApi {
     super(serverUrl, store, fetchImplementation, 'client', httpServerAllowlist, logger)
   }
 
+  private readonly peerRoutes = new Map<string, { origin: string; savedAt: number }>()
+
+  override resetCachedCredentials(): void {
+    this.peerRoutes.clear()
+    super.resetCachedCredentials()
+  }
+
+  forgetPeerGateway(hostId: string, origin: string): void {
+    if (this.peerRoutes.get(hostId)?.origin === origin) this.peerRoutes.delete(hostId)
+  }
+
   async discoverPeerGateway(hostId: string, signal?: AbortSignal): Promise<string> {
-    const lane = await this.discoverGatewayLane('/api/v1/routing/hosts/' + encodeURIComponent(hostId), signal)
-    if (lane === 'pro') return this.proGatewayBaseUrl
-    if (lane === 'standard' && this.baseUrl === this.proGatewayBaseUrl) {
-      const standard = process.env.DSH_REMOTE_SERVER?.trim()
-      if (standard !== undefined && standard.length > 0) {
-        try {
-          return normalizeServerUrl(standard)
-        } catch {
-          // Fall through to the issuing origin when the OEM standard origin is invalid.
-        }
-      }
-    }
-    return this.baseUrl
+    signal?.throwIfAborted()
+    // Each API instance is bound to one Server and Client identity.
+    const identity = this.requireIdentity()
+    const cached = this.peerRoutes.get(hostId)
+    const now = Date.now()
+    if (cached && now >= cached.savedAt && now - cached.savedAt < GATEWAY_CACHE_MS) return cached.origin
+    this.peerRoutes.delete(hostId)
+    const route = await this.discoverGateway('/api/v1/routing/hosts/' + encodeURIComponent(hostId), signal)
+    signal?.throwIfAborted()
+    if (!route) return this.baseUrl
+    const { origin } = route
+    if (this.requireIdentity().deviceId === identity.deviceId) this.peerRoutes.set(hostId, { origin, savedAt: now })
+    return origin
   }
 }
 

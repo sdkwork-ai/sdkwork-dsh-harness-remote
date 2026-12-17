@@ -1,3 +1,4 @@
+import { compactHistory } from '../src/compact-history.js'
 import { describe, expect, it } from 'vitest'
 import { acpHistoryEvents, AcpHistoryAccumulator, commandTitleArguments } from '../src/acp/history-events.js'
 
@@ -5,6 +6,20 @@ const update = (sessionId: string, value: Record<string, unknown>) => ({
   kind: 'notification' as const,
   method: 'session/update',
   params: { sessionId, update: value },
+})
+
+it('preserves native ACP thoughts as reasoning before the answer', () => {
+  const events = acpHistoryEvents([
+    update('s', { sessionUpdate: 'agent_thought', content: 'first' }),
+    update('s', { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: ' second' } }),
+    update('s', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } }),
+  ], 's', 'antigravity')
+  expect(events).toContainEqual(expect.objectContaining({ event: expect.objectContaining({
+    type: 'assistant/message',
+    data: expect.objectContaining({ message: expect.objectContaining({ content: [
+      { type: 'reasoning', text: 'first second' }, { type: 'text', text: 'answer' },
+    ] }) }),
+  }) }))
 })
 
 function calls(events: unknown[]): Array<Record<string, unknown>> {
@@ -68,6 +83,27 @@ describe('ACP history tool calls keep their real arguments', () => {
     expect(results).toEqual([[{ type: 'text', text: '2 matches' }]])
   })
 
+  it('replays older bounded windows without renumbering or dropping turns at the page boundary', () => {
+    const replay = (beforeSeq: number) => {
+      const accumulator = new AcpHistoryAccumulator('s', 'antigravity', { maxBytes: 2000, hardMaxBytes: 20_000 }, beforeSeq)
+      for (let i = 0; i < 4; i++) {
+        accumulator.push(update('s', { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: String(i) } }))
+        accumulator.push(update('s', { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(3000) } }))
+      }
+      return accumulator.finish().events.map(value => (value as { event: { seq: number } }).event.seq)
+    }
+    let before = Number.MAX_SAFE_INTEGER
+    const pages: number[] = []
+    for (let i = 0; i < 4; i++) {
+      const page = replay(before)
+      expect(page.length).toBeGreaterThan(0)
+      expect(page.at(-1)!).toBeLessThan(before)
+      pages.unshift(...page)
+      before = page[0]!
+    }
+    expect(pages).toEqual(Array.from({length: pages.length}, (_, i) => i))
+  })
+
   it('counts settled arguments toward the retention budget so older turns are evicted', () => {
     const accumulator = new AcpHistoryAccumulator('s', 'pi', { maxBytes: 2_000, hardMaxBytes: 1_000_000 })
     accumulator.push(update('s', { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'first' } }))
@@ -96,4 +132,18 @@ describe('ACP history tool calls keep their real arguments', () => {
     expect(commandTitleArguments({ kind: 'execute', title: '  ' })).toBe('')
     expect(commandTitleArguments({ kind: 'execute', title: 'ls -la' })).toBe(JSON.stringify({ command: 'ls -la' }))
   })
+})
+
+it('retains ACP assistant and wrapped tool images across status updates and compact history', () => {
+  const image = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=' }
+  const events = compactHistory(acpHistoryEvents([
+    update('s', { sessionUpdate: 'agent_message_chunk', content: image }),
+    update('s', { sessionUpdate: 'agent_message', content: [{ type: 'text', text: 'caption' }, { ...image, data: 'BAD' }] }),
+    update('s', { sessionUpdate: 'tool_call', toolCallId: 'tool', content: [{ type: 'content', content: image }] }),
+    update('s', { sessionUpdate: 'tool_call_update', toolCallId: 'tool', status: 'completed', rawOutput: 'done' }),
+  ], 's', 'claude')) as Array<{ event: { type: string; data: { message: { content: unknown[] } } } }>
+  const content = (type: string) => events.find(row => row.event.type === type)!.event.data.message.content
+  const expected = { data: image.data, attachment: { mediaType: 'image/png', width: 1, height: 1 } }
+  expect(content('assistant/message')).toMatchObject([expected, { text: 'caption' }])
+  expect(content('tool/result')).toMatchObject([{ type: 'tool-result', content: [{ text: 'done' }, expected] }])
 })

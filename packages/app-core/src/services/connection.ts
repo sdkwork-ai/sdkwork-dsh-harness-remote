@@ -1,4 +1,4 @@
-import { MEMBER_RELAY_UPLOAD_CAPABILITY } from '@dsh-remote/protocol'
+import { MEMBER_RELAY_UPLOAD_CAPABILITY, workspaceUploadMaxBytes } from '@ds-harness-remote/protocol'
 import {
   WORKSPACE_GIT_CAPABILITY,
   WORKSPACE_GIT_TURN_CAPABILITY,
@@ -17,7 +17,7 @@ import {
   dshWebLanGrantSchema,
   sameLinkIpv6PairSchema,
   wireFromTransportTier,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import { LanUploadRoutes } from './lan-upload'
 import { nativeWebSocketSender } from './native-websocket-binary'
 import {
@@ -26,21 +26,24 @@ import {
   CodexRemoteClient,
   HarnessAlphaClient,
   RemoteClientCore,
+  RemoteClientError,
   RemoteTypertGateway,
+  WorkspaceDownloads,
   createAttentionRpcTransport,
   createRemoteAttentionClient,
   probeRemoteHostFeatures,
   remoteWorkspaceTypeAvailable,
   type RemoteAttentionClient,
   type RemoteHostFeatures,
-} from '@dsh-remote/client-core'
-import { AdaptiveTransport, type AdaptiveConnectionDetails, type RtcIceServer } from '@dsh-remote/webrtc'
+} from '@ds-harness-remote/client-core'
+import { AdaptiveTransport, type AdaptiveConnectionDetails, type RtcIceServer } from '@ds-harness-remote/webrtc'
 import { websocketUrl } from '../lib/server-url'
 import { registerAcpBackendId } from '../lib/session-backend'
 import { connectionFailure, connectionLog } from './connection-log'
 import { strings } from '../locales/i18n'
 import type { ConnectionNetworkDetails, DeviceIdentity, MuxStreamFrame, RemoteDevice } from '../types'
 import { AcpSessionTools, HarnessSessionTools, type SessionTools } from './session-tools'
+import { RelayUpgrade, type UpgradeRoute } from './relay-upgrade'
 import { SecureTransport } from './secure-transport'
 import { nativeRtcFactory } from './native-rtc-binary'
 import { BotRemoteClient } from './bot-catalog'
@@ -60,7 +63,12 @@ function getIpv6Pair(path: NonNullable<ConnectionNetworkDetails['webRtc']>) {
   return pair.success ? pair.data : undefined
 }
 
-const HEALTH_PROBE_TIMEOUT_MS = 5_000
+// The probe guards a carrier whose business RPCs get a 35s budget, so it must
+// not be stricter than the work it guards: 15s absorbs relay queueing and host
+// contention spikes on a carrier that still delivers, stays below the 25s
+// schedule period so probes never overlap, and still retires a truly silent
+// carrier after the confirmation probe.
+const HEALTH_PROBE_TIMEOUT_MS = 15_000
 const SUSPENDED_PROBE_TIMEOUT_MS = 2_000
 // A health timer delayed this far past its deadline means the JS runtime was
 // suspended; the carrier it guards cannot be trusted to have survived.
@@ -78,6 +86,8 @@ export interface AndroidConnectionOptions {
   fetchIceServers?: (connectionId: string) => Promise<RtcIceServer[]>
   /** Allow in-band upgrade after initial direct negotiation has fallen back to Relay. */
   liveTransportUpgrade?: boolean
+  canUpgrade?: () => boolean
+  deferredUpgrade?: { after: number; preferLan: boolean }
   onTransportUpgraded?: () => void
   onSecureHandshake?: () => void
   onWebRtcFallback?: () => void
@@ -107,21 +117,25 @@ export class AndroidRemoteConnection {
   private proxy?: RemoteHarnessClient
   private codex?: CodexRemoteClient
   private cursor?: AgentAcpClient
+  private cursorCore?: RemoteClientCore
   private acpBackends = new Set<string>()
   private codexAvailable = false
   private sessionTools?: HarnessSessionTools
   private closeMux?: (notifyRemote?: boolean) => Promise<void>
   private unsubscribeClose?: () => void
   private unsubscribeArchived?: () => void
+  private onOpencodeArchived?: (sessionId: string) => void
   private muxHandler?: MuxFrameHandler
   private transport?: AdaptiveTransport
   private secureChannel?: SecureTransport
+  private relayUpgrade?: RelayUpgrade
   private upgrader?: ClientLiveTransportUpgrader
   private connectionAttempt = 0
   private healthTimer?: ReturnType<typeof setTimeout>
   private healthFlight?: { core: RemoteClientCore; result: Promise<boolean>; deadline: number }
   /** Consecutive failed health probes for the active core; reset per carrier and on success. */
   private healthCheckFailures = 0
+  private healthSuccesses = 0
 
   async configureHistory(compact: boolean): Promise<void> {
     if (this.core !== undefined && this.compactHistorySupported) {
@@ -143,6 +157,7 @@ export class AndroidRemoteConnection {
     connectionLog('connect', { attempt, phase: 'starting', forceRelay: options.forceRelay === true })
     await this.clearConnection()
     if (attempt !== this.connectionAttempt) throw new Error('The connection attempt was superseded.')
+    this.onOpencodeArchived = options.onOpencodeArchived
     this.muxHandler = onFrame
     let webRtcFallback = false
     let retryableClose = true
@@ -185,13 +200,17 @@ export class AndroidRemoteConnection {
         rediscoverGateway = event.rediscoverGateway === true
         // Refused/replaced credentials, protocol errors and malformed frames
         // need manual recovery; do not automatically compete for ownership.
-        const retryableControlClose = event.closeCode !== undefined
-          && classifyControlClose(event.closeCode, event.closeReason).retryable
+        const classification = event.closeCode === undefined ? undefined
+          : classifyControlClose(event.closeCode, event.closeReason)
+        const retryableControlClose = classification?.retryable
         retryableClose = event.reason !== 'invalid-control-frame'
           && !(event.closeCode !== undefined && !retryableControlClose && (event.closeCode >= 4000
             || [1002, 1003, 1007, 1008, 1009].includes(event.closeCode)))
         if (event.transport !== undefined) lastTransport = event.transport
-        connectionLog('disconnect', { reason: event.reason, closeCode: event.closeCode, transport: event.transport })
+        connectionLog('disconnect', {
+          reason: event.reason, closeCode: event.closeCode, transport: event.transport,
+          ...(classification && { heartbeatTimeout: classification.heartbeatTimeout, serverShutdown: classification.serverShutdown }),
+        })
       },
       onWebRtcFallback: (error, diagnostics) => {
         webRtcFallback = true
@@ -237,6 +256,7 @@ export class AndroidRemoteConnection {
         // connection that may already be stored on this instance.
         if (this.core !== core) return
         this.clearHealthTimer()
+        this.relayUpgrade = undefined
         void this.upgrader?.close()
         this.upgrader = undefined
         this.secureChannel = undefined
@@ -255,6 +275,8 @@ export class AndroidRemoteConnection {
         this.attentionClient = undefined
         this.codexAvailable = false
         this.cursor = undefined
+        this.cursorCore = undefined
+        this.onOpencodeArchived = undefined
         this.acpBackends.clear()
         this.sessionTools = undefined
         options.onClose?.({ retryable: retryableClose, ...(rediscoverGateway && { rediscoverGateway }), ...(lastTransport !== undefined ? { lastTransport } : {}) })
@@ -278,7 +300,7 @@ export class AndroidRemoteConnection {
       if (attempt !== this.connectionAttempt || this.core !== core) throw new Error('The connection attempt was superseded.')
       // Only Relay fallback needs an in-band upgrade. Initial WebRTC legs use
       // unsequenced framing and must not enter the sequenced upgrade path.
-      if (wantDirectUpgrade && rtcFactory !== undefined && this.secureChannel !== undefined
+      if ((wantDirectUpgrade || options.deferredUpgrade) && rtcFactory !== undefined && this.secureChannel !== undefined
         && this.transport?.getStats().mode === 'Relay'
         && features.capabilities.includes(TRANSPORT_UPGRADE_CAPABILITY)) {
         const preferLan = (options.preferredTransports ?? ['lan']).includes('lan')
@@ -290,10 +312,12 @@ export class AndroidRemoteConnection {
           fetchIceServers: options.fetchIceServers,
           negotiateTimeoutMs: 6_000,
           onUpgraded: mode => {
+            if (this.core !== core) return
             lastTransport = wireFromTransportTier(mode)
             options.onTransportUpgraded?.()
           },
           onTelemetry: t => {
+            if (this.core !== core) return
             connectionLog('transport-upgrade', {
               from: t.from,
               to: t.to,
@@ -306,7 +330,14 @@ export class AndroidRemoteConnection {
           },
         })
         this.upgrader = upgrader
-        void upgrader.promote({ preferLan })
+        this.relayUpgrade = new RelayUpgrade(
+          upgrader,
+          { preferLan: options.deferredUpgrade?.preferLan ?? preferLan, cooldownUntil: options.deferredUpgrade?.after },
+          () => this.core === core && this.upgrader === upgrader && core.getStats().connected
+            && (options.canUpgrade?.() ?? true),
+          options.fetchIceServers !== undefined,
+        )
+        void this.relayUpgrade.check()
       }
       const emitFrame = (frame: MuxStreamFrame) => {
         if (this.core !== core) return
@@ -333,11 +364,8 @@ export class AndroidRemoteConnection {
         connectionId: () => carrier.connectionInfo().connectionId,
       })
       this.applyBackendFeatures(core, features)
-      this.unsubscribeArchived = this.cursor?.onSessionArchived(data => {
-        if (this.core === core) options.onOpencodeArchived?.(data.sessionId)
-      })
       if (features.remoteGateway) {
-        this.sessionTools = new HarnessSessionTools(new RemoteTypertGateway(core))
+        this.sessionTools = new HarnessSessionTools(new RemoteTypertGateway(core), new WorkspaceDownloads(core, features.capabilities))
         const alpha = new HarnessAlphaClient(
           core,
           {
@@ -348,6 +376,7 @@ export class AndroidRemoteConnection {
           },
           frame => emitFrame(frame as unknown as MuxStreamFrame),
           { store: compactionStore, scope: host.deviceId },
+          'timeline',
         )
         alpha.start()
         // Reconcile attempts persisted before the disconnect. This only queries
@@ -394,7 +423,7 @@ export class AndroidRemoteConnection {
       && remoteWorkspaceTypeAvailable(features.capabilities, features.workspaceTypes, 'codex', 'codex.appserver.v1')
     if (this.codexAvailable) this.codex ??= new CodexRemoteClient(core, true)
     this.acpBackends.clear()
-    const candidateBackends = new Set<string>(['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi'])
+    const candidateBackends = new Set<string>(['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi', 'copilot'])
     for (const wt of features.workspaceTypes ?? []) {
       if (wt.id !== 'codex' && wt.id !== 'harness') candidateBackends.add(wt.id)
     }
@@ -404,7 +433,23 @@ export class AndroidRemoteConnection {
         registerAcpBackendId(backend)
       }
     }
-    this.cursor = this.acpBackends.size > 0 ? new AgentAcpClient(core, features.capabilities) : undefined
+    if (this.acpBackends.size > 0) {
+      if (this.cursor !== undefined && this.cursorCore === core) {
+        this.cursor.updateCapabilities(features.capabilities)
+      } else {
+        this.unsubscribeArchived?.()
+        this.cursor = new AgentAcpClient(core, features.capabilities)
+        this.cursorCore = core
+        this.unsubscribeArchived = this.cursor.onSessionArchived(data => {
+          if (this.core === core) this.onOpencodeArchived?.(data.sessionId)
+        })
+      }
+    } else {
+      this.unsubscribeArchived?.()
+      this.unsubscribeArchived = undefined
+      this.cursor = undefined
+      this.cursorCore = undefined
+    }
   }
 
   /** Harness business client; only available while connected. */
@@ -552,7 +597,7 @@ export class AndroidRemoteConnection {
   requireSessionTools(sessionId?: string): SessionTools {
     for (const backend of this.acpBackends) {
       if (sessionId?.startsWith(`${backend}:`) && this.cursor !== undefined) {
-        return new AcpSessionTools(this.cursor, backend)
+        return new AcpSessionTools(this.cursor, backend, () => workspaceUploadMaxBytes(this.getStats()?.mode, this.memberRelayUpload))
       }
     }
     if (this.sessionTools === undefined) throw Object.assign(new Error('Native session tools require a compatible Host.'), { code: 'FEATURE_NOT_SUPPORTED' })
@@ -564,7 +609,7 @@ export class AndroidRemoteConnection {
   }
 
   customAcpBackends(): string[] {
-    return [...this.acpBackends].filter(id => !['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi'].includes(id))
+    return [...this.acpBackends].filter(id => !['cursor', 'antigravity', 'pi', 'opencode', 'claude', 'hermes', 'kimi', 'copilot'].includes(id))
   }
 
   hasAcpBackend(backend: string): boolean {
@@ -577,6 +622,7 @@ export class AndroidRemoteConnection {
         claude: strings.runtime.claudeUnavailable,
         hermes: strings.runtime.hermesUnavailable,
         kimi: strings.runtime.kimiUnavailable,
+        copilot: strings.runtime.copilotUnavailable,
         opencode: strings.runtime.opencodeUnavailable,
         pi: strings.runtime.piUnavailable,
         antigravity: strings.runtime.antigravityUnavailable,
@@ -629,19 +675,30 @@ export class AndroidRemoteConnection {
   requireKimi(): AgentAcpClient { return this.requireAcpBackend('kimi') }
   hasKimi(): boolean { return this.hasAcpBackend('kimi') }
 
+  /** Optional Agent ACP client (GitHub Copilot CLI UI backend); available when the Host advertises agent.acp.copilot.v1. */
+  requireCopilot(): AgentAcpClient { return this.requireAcpBackend('copilot') }
+  hasCopilot(): boolean { return this.hasAcpBackend('copilot') }
+
   getStats() {
     const stats = this.core?.getStats()
     return stats && this.memberRelayUpload ? { ...stats, memberRelayUpload: true } : stats
   }
 
-  /** A locally open socket can be half-open after Android suspends networking. */
-  checkHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS): Promise<boolean> {
+  /** A locally open socket can be half-open after the OS suspends networking. */
+  checkHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS, options?: { confirm?: boolean; fresh?: boolean }): Promise<boolean> {
     const core = this.core
     if (core === undefined || !core.getStats().connected) return Promise.resolve(false)
     const flight = this.healthFlight
-    if (flight?.core === core) {
+    if (flight?.core === core && !options?.fresh) {
+      // A second deadline on the same stalled periodic RPC is not an
+      // independent confirmation. Accept success from either read-only RPC.
+      if (options?.confirm) {
+        const pending = this.raceHealthDeadline(flight.result, timeoutMs)
+        const fresh = this.probeHealth(core, timeoutMs, true)
+        return Promise.race([pending, fresh]).then(ok => ok || Promise.all([pending, fresh]).then(([a, b]) => a || b))
+      }
       // A caller with a tighter budget must not inherit the longer budget of an
-      // in-flight probe: a resume that races the periodic 5s probe still has to
+      // in-flight probe: a resume that races the periodic probe still has to
       // give up after its own 2s. Only share the result when the probe will
       // settle within the caller's budget; otherwise settle the caller at its
       // own deadline without disturbing the shared flight for the core.
@@ -649,7 +706,7 @@ export class AndroidRemoteConnection {
         ? flight.result
         : this.raceHealthDeadline(flight.result, timeoutMs)
     }
-    const result = this.probeHealth(core, timeoutMs)
+    const result = this.probeHealth(core, timeoutMs, options?.confirm)
     this.healthFlight = { core, result, deadline: Date.now() + timeoutMs }
     void result.finally(() => {
       if (this.healthFlight?.result === result) this.healthFlight = undefined
@@ -667,12 +724,29 @@ export class AndroidRemoteConnection {
     })
   }
 
-  private async probeHealth(core: RemoteClientCore, timeoutMs: number): Promise<boolean> {
+  private async probeHealth(core: RemoteClientCore, timeoutMs: number, confirm = false): Promise<boolean> {
+    const before = this.secureChannel?.authenticatedReceiveCount
     try {
       // Existing authenticated, encrypted capability RPC; no new wire heartbeat.
       await core.rpc('harness.transport.describe', {}, undefined, { timeoutMs })
-      return this.core === core
-    } catch {
+      if (this.core !== core) return false
+      this.healthSuccesses++
+      this.healthCheckFailures = 0
+      return true
+    } catch (error) {
+      // One-way traffic buys one bounded read-only check, never a successful
+      // verdict, a lease renewal or an unlimited extension of a silent uplink.
+      if (confirm && error instanceof RemoteClientError && error.code === 'RPC_TIMEOUT'
+        && this.core === core && core.getStats().connected && before !== undefined
+        && (this.secureChannel?.authenticatedReceiveCount ?? 0n) > before) {
+        const budget = Math.min(timeoutMs, 3_000)
+        connectionLog('carrier-check', { phase: 'recheck', reason: 'authenticated-progress', timeoutMs: budget })
+        const success = await this.probeHealth(core, budget)
+        if (this.core === core) {
+          connectionLog('carrier-check', { reason: 'authenticated-progress', outcome: success ? 'kept' : 'failed' })
+        }
+        return success
+      }
       return false
     }
   }
@@ -689,10 +763,12 @@ export class AndroidRemoteConnection {
       const probeTimeoutMs = Date.now() - dueAt >= SUSPENDED_TIMER_GAP_MS
         ? SUSPENDED_PROBE_TIMEOUT_MS
         : timeoutMs
-      void this.checkHealth(probeTimeoutMs).then(healthy => {
+      const successes = this.healthSuccesses
+      void this.checkHealth(probeTimeoutMs, { confirm: this.healthCheckFailures > 0 }).then(healthy => {
         if (this.core !== core) return
-        if (healthy) {
-          this.healthCheckFailures = 0
+        // A later resume confirmation can succeed before this older RPC times out.
+        if (healthy || successes !== this.healthSuccesses) {
+          void this.relayUpgrade?.check()
           this.scheduleHealthCheck(core)
           return
         }
@@ -702,12 +778,12 @@ export class AndroidRemoteConnection {
         // streaming resumes. Confirm with one fast retry first.
         this.healthCheckFailures += 1
         if (this.healthCheckFailures >= 2) {
-          connectionLog('health-failed', { phase: 'closed' })
+          connectionLog('health-failed', { phase: 'closed', reason: 'periodic', attempt: this.healthCheckFailures })
           // close() on the core publishes the same offline/recovery transition
           // as a socket close, including when the OS never delivered onclose.
           void core.close().catch(() => undefined)
         } else {
-          connectionLog('health-failed', { phase: 'checking' })
+          connectionLog('health-failed', { phase: 'checking', reason: 'periodic', attempt: this.healthCheckFailures, delayMs: 5_000 })
           this.scheduleHealthCheck(core, 5_000, probeTimeoutMs)
         }
       })
@@ -719,8 +795,8 @@ export class AndroidRemoteConnection {
     this.healthTimer = undefined
   }
 
-  promoteTransport(options?: { preferLan?: boolean }): Promise<boolean> {
-    return this.upgrader?.promote(options) ?? Promise.resolve(false)
+  promoteTransport(route?: UpgradeRoute): Promise<boolean> {
+    return this.relayUpgrade?.check(route) ?? Promise.resolve(false)
   }
 
   async getNetworkDetails(): Promise<ConnectionNetworkDetails | undefined> {
@@ -765,6 +841,7 @@ export class AndroidRemoteConnection {
     this.lanWebIpv6 = false
     this.memberRelayUpload = false
     this.binaryUploads = false
+    this.relayUpgrade = undefined
     const upgrader = this.upgrader
     this.upgrader = undefined
     this.secureChannel = undefined
@@ -779,6 +856,7 @@ export class AndroidRemoteConnection {
     this.unsubscribeClose = undefined
     this.unsubscribeArchived?.()
     this.unsubscribeArchived = undefined
+    this.onOpencodeArchived = undefined
     this.transport = undefined
     this.proxy = undefined
     this.pluginRouteSupported = false
@@ -791,6 +869,7 @@ export class AndroidRemoteConnection {
     this.pushWakeSupported = false
     this.attentionClient = undefined
     this.cursor = undefined
+    this.cursorCore = undefined
     this.acpBackends.clear()
     this.sessionTools = undefined
     if (mux !== undefined) await mux(false).catch(() => undefined)

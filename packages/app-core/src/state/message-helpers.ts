@@ -11,6 +11,7 @@ import type {
   ToolActivity,
   ToolDisplayDetail,
 } from '../types'
+import { hasVisibleMessageText } from './event-reducer'
 
 export function findQuestion(messages: Record<string, ChatItem[]>, itemId: string) {
   for (const items of Object.values(messages)) {
@@ -467,6 +468,18 @@ export function chatSections(items: ChatItem[], previous?: readonly ChatSection[
   for (const section of previous) reusable.set(section.key, section)
   const sections: ChatSection[] = []
   for (const draft of drafts) {
+    // A page can fill in the beginning of a partial turn. Keep the previous
+    // section (and its Markdown chunks) anchored to the same member even when
+    // it is no longer first. A turn alone is ambiguous across user rows.
+    if (draft.kind === 'process' && !reusable.has(draft.key)) {
+      for (let i = 1; i < draft.items.length; i++) {
+        const key = `process:${draft.turn}:${draft.items[i]!.id}`
+        if (reusable.get(key)?.kind === 'process') {
+          draft.key = key
+          break
+        }
+      }
+    }
     const old = reusable.get(draft.key)
     if (old === undefined || old.kind !== draft.kind) {
       sections.push(draft)
@@ -513,8 +526,8 @@ export function mergeReplyReasoning(items: ChatItem[]): ChatItem[] {
 
     const group = groups.get(item.replyGroup) ?? { reasoning: [] }
     groups.set(item.replyGroup, group)
-    const textVisible = hasVisibleText(item.text) || (item.images?.length ?? 0) > 0
-    const reasoningVisible = hasVisibleText(item.reasoning ?? '')
+    const textVisible = hasVisibleMessageText(item.text) || (item.images?.length ?? 0) > 0
+    const reasoningVisible = hasVisibleMessageText(item.reasoning ?? '')
 
     if (reasoningVisible) group.reasoning.push(item.reasoning!)
 
@@ -575,12 +588,8 @@ export function mergeReplyReasoning(items: ChatItem[]): ChatItem[] {
   return output
 }
 
-function hasVisibleText(value: string): boolean {
-  return value.replace(/[\s\u00AD\u034F\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu, '').length > 0
-}
-
 function joinReasoning(parts: string[]): string {
-  return parts.filter(hasVisibleText).join('\n\n')
+  return parts.filter(hasVisibleMessageText).join('\n\n')
 }
 
 /** Prepend an older history page in front of the current chat items, deduplicated by id. */

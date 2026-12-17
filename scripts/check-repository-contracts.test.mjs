@@ -44,7 +44,7 @@ function snapshot() {
     },
     pluginPackage: { dependencies: { ws: '^8.21.3' }, devDependencies: { werift: '0.26.0' } },
     tuiPackage: { name: 'ds-harness-remote-tui', dependencies: { 'ds-harness-remote': 'workspace:0.6.10' } },
-    serverPackage: { dependencies: { '@dsh-remote/protocol': 'workspace:*', ws: '^8.21.3', zod: '^4.6.7' } },
+    serverPackage: { dependencies: { '@ds-harness-remote/protocol': 'workspace:*', ws: '^8.21.3', zod: '^4.6.7' } },
     appCorePackage: { dependencies: { 'lucide-react-native': '^1.0.0' }, peerDependencies: peers },
     androidPackage: { dependencies: { ...peers } },
     iosPackage: { dependencies: { ...peers }, scripts: { 'generate:ios': generate } },
@@ -105,6 +105,7 @@ void test('workspace package boundaries: plugin werift, tui no scripts, server z
     ['plugin: rejects werift in dependencies', (s) => { s.pluginPackage.dependencies.werift = '0.26.0'; }, /packages:.*dependencies must not include werift/],
     ['plugin: requires werift in devDependencies', (s) => { delete s.pluginPackage.devDependencies.werift; }, /packages:.*devDependencies must declare werift/],
     ['tui: rejects scripts', (s) => { s.tuiPackage.scripts = {}; }, /packages:.*packages\/tui.*must not define scripts/],
+    ['server: rejects @ds-harness-remote/crypto', (s) => { s.serverPackage.dependencies['@ds-harness-remote/crypto'] = 'workspace:*'; }, /packages: apps\/server.*@ds-harness-remote\/crypto/],
     ['server: rejects @dsh-remote/crypto', (s) => { s.serverPackage.dependencies['@dsh-remote/crypto'] = 'workspace:*'; }, /packages: apps\/server.*@dsh-remote\/crypto/],
     ['server: rejects DB/queue deps', (s) => { s.serverPackage.dependencies.prisma = '^6.0.0'; }, /packages: apps\/server.*prisma/],
   ]);
@@ -179,10 +180,10 @@ void test('tracked files: rejects forbidden artifacts/secrets/out-of-scope dirs 
   const allowed = [
     'apps/ios/ios/Podfile.lock',
     'apps/server/.env.example',
-    'fixtures/crypto/certificate.pem',
+    'packages/protocol/fixtures/crypto/certificate.pem',
     'packages/plugin/dist-extra/index.js',
     'apps/server/data-example/state.json',
-    'fixtures/id_ed25519.pub',
+    'packages/protocol/fixtures/id_ed25519.pub',
   ];
   assertCases([
     ...forbidden.map((p) => [`rejects ${p}`, (s) => { s.trackedFiles.push(p); }, /tracked: forbidden/]),
@@ -194,6 +195,8 @@ void test('tracked files: rejects forbidden artifacts/secrets/out-of-scope dirs 
 
 void test('static architecture: cross-layer isolation (server zero-decryption/no-exec, UI isBuiltin)', () => {
   assertCases([
+    ['server: rejects @ds-harness-remote/crypto', (s) => { s.sourceFiles.set('apps/server/src/relay.ts', 'import { NoiseIkSession } from "@ds-harness-remote/crypto"\n'); }, /isolation:.*zero-decryption/],
+    ['server: rejects @ds-harness-remote/crypto/noise', (s) => { s.sourceFiles.set('apps/server/src/relay.ts', 'import { NoiseIkSession } from "@ds-harness-remote/crypto/noise"\n'); }, /isolation:.*zero-decryption/],
     ['server: rejects @dsh-remote/crypto', (s) => { s.sourceFiles.set('apps/server/src/relay.ts', 'import { NoiseIkSession } from "@dsh-remote/crypto"\n'); }, /isolation:.*zero-decryption/],
     ['server: rejects relative packages/crypto', (s) => { s.sourceFiles.set('apps/server/src/relay.ts', 'const c = await import("../../../packages/crypto/src/index.js")\n'); }, /isolation:.*zero-decryption/],
     ['server: rejects node:child_process', (s) => { s.sourceFiles.set('apps/server/src/server.ts', 'import { spawn } from "node:child_process"\n'); }, /isolation:.*subprocesses/],
@@ -201,6 +204,34 @@ void test('static architecture: cross-layer isolation (server zero-decryption/no
     ['client: rejects bare builtin (zlib) via isBuiltin', (s) => { s.sourceFiles.set('packages/plugin/src/client/shell.ts', 'import { gzipSync } from "zlib"\n'); }, /isolation:.*Node runtime module/],
     ['app-core TSX: rejects ws and node:crypto', (s) => { s.sourceFiles.set('packages/app-core/src/screens/view.tsx', 'import { randomBytes } from "node:crypto"\nexport const V = () => <div />\n'); }, /isolation:.*Node runtime module/],
     ['virtual-harness: ignores type-only imports and comments', (s) => { s.sourceFiles.set('packages/plugin/src/acp/virtual-harness.ts', 'import type { Readable } from "node:stream"\n// import "node:fs"\nconst s = "from \'node:path\'"\nexport type R = Readable\n'); }],
+  ]);
+});
+
+void test('static architecture: app-core screens/ui must not hardcode color literals', () => {
+  assertCases([
+    ['rejects hex literal in a screen', (s) => { s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const C = { color: "#FF0000" }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects rgba literal in ui', (s) => { s.sourceFiles.set('packages/app-core/src/ui/new-card.tsx', 'export const C = { backgroundColor: "rgba(10, 20, 30, 0.5)" }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects hex literal in template literal', (s) => { s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const C = { color: `#123456` }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects template-assembled color', (s) => { s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const A = { color: `rgba(255, ${0}, 0, 0.5)` }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects dynamically assembled color even when its skeleton looks monochrome', (s) => { s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const A = (r, g, b) => ({ color: `rgb(${r},${g},${b})` })\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects concatenated color', (s) => { s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const B = { color: "#FF" + "0000" }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects hsl literal', (s) => { s.sourceFiles.set('packages/app-core/src/ui/new-card.tsx', 'export const A = { color: "hsl(120, 50%, 50%)" }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects 8-digit hex literal', (s) => { s.sourceFiles.set('packages/app-core/src/ui/new-card.tsx', 'export const B = { color: "#FF000080" }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['rejects uppercase RGB()', (s) => { s.sourceFiles.set('packages/app-core/src/ui/new-card.tsx', 'export const B = { color: "RGB(255, 0, 0)" }\n'); }, /theme-color:.*hardcodes color literal/],
+    ['allows token colors, monochrome constants, palette definitions, and exempt brand literals', (s) => {
+      s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const C = (colors) => ({ color: colors.ink, backgroundColor: "#FFFFFF", shadowColor: "#000" })\n');
+      s.sourceFiles.set('packages/app-core/src/ui/theme.ts', 'export const C = { ink: "#123456" }\n');
+      s.sourceFiles.set('packages/app-core/src/screens/setup-screens.tsx', 'export const C = { color: "#1772F6" }\n');
+      s.sourceFiles.set('packages/app-core/src/screens/bot/avatar-look.ts', 'export const C = { color: "#4D6BFE", target: "#000000" }\n');
+    }],
+    ['allows monochrome alpha/percent/space syntaxes and spaceless allowlist forms', (s) => {
+      s.sourceFiles.set('packages/app-core/src/screens/new-view.tsx', 'export const A = { a: "#00000080", b: "rgba(255,255,255,50%)", c: "rgb(255 255 255 / 50%)" }\n');
+      s.sourceFiles.set('packages/app-core/src/screens/pdf-preview.tsx', 'export const B = { backgroundColor: "rgba(15,15,15,0.62)" }\n');
+    }],
+    ['ignores color literals outside screens/ui and inside comments', (s) => {
+      s.sourceFiles.set('packages/app-core/src/lib/helper.ts', 'export const C = { color: "#FF0000" }\n');
+      s.sourceFiles.set('packages/app-core/src/screens/note-view.tsx', '// brand red was #FF0000\nexport const C = "not-a-color #FF0000 inside text"\n');
+    }],
   ]);
 });
 

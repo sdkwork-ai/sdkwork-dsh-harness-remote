@@ -1,3 +1,6 @@
+import type { ImageFragment } from './image-frame.js'
+export { imageFrameReceiver, imageFragmentSchema, MAX_IMAGE_FRAME_LENGTH, MAX_IMAGE_FRAME_PARTS, type ImageFragment } from './image-frame.js'
+export { acpContentBlocks, acpReplyImages, codexImagePath, codexToolImageSources } from './reply-images.js'
 export { LAN_UPLOAD_CAPABILITY, LAN_UPLOAD_MIN_BYTES, LAN_UPLOAD_TICKET_MS, LAN_UPLOAD_CONNECT_MS, lanUploadScopeSchema, lanUploadRequestSchema, lanUploadOfferSchema, isLanUploadAddress, validateLanUploadOffer, createLanUploadPrologue, type LanUploadOffer } from './lan-upload.js'
 import { TRANSPORT_UPGRADE_METHODS } from './transport-upgrade.js'
 export {
@@ -26,6 +29,37 @@ export { BINARY_WORKSPACE_READ_CAPABILITY } from './binary-workspace-read.js'
 import { encodeBinaryUpload, decodeBinaryUpload } from './binary-upload.js'
 export { BINARY_UPLOAD_CAPABILITY, BINARY_UPLOAD_CHUNK_BYTES } from './binary-upload.js'
 export * from './loopback.js'
+
+// A device may miss a rediscovery hint while offline. Cache hits never extend this deadline.
+export const GATEWAY_CACHE_MS = 5 * 60_000
+
+export function isGatewayOrigin(server: string, api: unknown): api is string {
+  if (typeof api !== 'string') return false
+  try {
+    const url = new URL(api)
+    return url.origin === api && url.port !== '0'
+      && (url.protocol === 'https:' || (url.protocol === 'http:' && api === server))
+  } catch { return false }
+}
+
+export interface GatewayRoute {
+  lane: 'standard' | 'pro'
+  origin: string
+}
+
+/** Trust only the authenticated Server's complete endpoint pair. IDs are opaque. */
+export function parseGatewayRoute(server: string, value: unknown): GatewayRoute | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const { lane, gatewayId, apiBaseUrl, deviceWsUrl } = value as Record<string, unknown>
+  if (lane !== 'standard' && lane !== 'pro') return undefined
+  if (gatewayId !== undefined && (lane !== 'standard' || typeof gatewayId !== 'string' || !gatewayId.trim())) return undefined
+  // Legacy standard responses may omit endpoints. Never infer a different origin.
+  if (lane === 'standard' && gatewayId === undefined && deviceWsUrl === undefined
+    && (apiBaseUrl === undefined || apiBaseUrl === server)) return { lane, origin: server }
+  if (!isGatewayOrigin(server, apiBaseUrl) || deviceWsUrl !== apiBaseUrl.replace(/^http/, 'ws') + '/ws/v1/connect') return undefined
+  return { lane, origin: apiBaseUrl }
+}
+
 import { parseWireJson } from './wire-json.js'
 export { parseWireJson } from './wire-json.js'
 import {
@@ -38,6 +72,7 @@ import {
 } from './attention.js'
 export * from './attention.js'
 import { WORKSPACE_GIT_METHODS } from './workspace-git.js'
+import { MODEL_SHARE_METHODS } from './model-share.js'
 import { z } from 'zod'
 
 export const WEBRTC_RESUME_CAPABILITY = 'transport.webrtc.resume.v1'
@@ -241,6 +276,7 @@ export const rpcMethods = [
   ...sessionTransferMethods,
   ...attentionRpcMethods,
   ...WORKSPACE_GIT_METHODS,
+  ...MODEL_SHARE_METHODS,
   'workspace.upload.lan.open',
   'workspace.upload.open',
   'workspace.upload.chunk',
@@ -614,8 +650,33 @@ export const controlCapabilities = [
  * harness.remote.v3); advertising both is a protocol violation.
  */
 export const WORKSPACE_DOWNLOAD_CAPABILITY = 'workspace.download.binary.v1' as const
+export const WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY = 'workspace.download.office.v1' as const
 export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY = 'workspace.download.chunk.1m.v1' as const
 export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES = 1024 * 1024
+
+export const workspaceDownloadFileSchema = z.object({
+  sessionId: z.string().min(1).max(512),
+  path: z.string().min(1).max(4096).refine(path => !path.includes('\0')),
+}).strict()
+
+export const workspaceDownloadOpenSchema = workspaceDownloadFileSchema.extend({
+  chunkBytes: z.literal(WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES).optional(),
+  office: z.enum(['officeKit', 'officeToPdf']).optional(),
+})
+
+export const workspaceOfficeMetadataSchema = z.object({
+  absolutePath: z.string().min(1),
+  version: z.string().min(1),
+  generation: z.string().min(1),
+  missingFonts: z.array(z.string().min(1).max(256)).max(32),
+})
+
+export const workspaceDownloadDescriptorSchema = z.object({
+  transferId: z.string().uuid(),
+  totalBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  chunkBytes: z.literal(WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES).optional(),
+  office: workspaceOfficeMetadataSchema.strict().optional(),
+}).strict()
 
 export const harnessCapabilityValues = [
   'session.transfer.export.v1',
@@ -623,6 +684,7 @@ export const harnessCapabilityValues = [
   'remote.history.compact.v1',
   'remote.compaction.async.v1',
   'remote.session.events.v1',
+  'remote.session.list.archive-filter.v1',
   'workspace.upload.v1',
   'workspace.upload.binary.v1',
   'harness.api.v1',
@@ -632,6 +694,7 @@ export const harnessCapabilityValues = [
   'harness.remote.transfer.v1',
   'harness.remote.stream.transfer.v1',
   WORKSPACE_DOWNLOAD_CAPABILITY,
+  WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY,
   WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY,
   'workspace.read.binary.v1',
   'codex.appserver.v1',
@@ -686,7 +749,7 @@ export interface RpcRequestPayload<TParams = unknown> {
   params: TParams
 }
 
-export type AcpBackend = 'cursor' | 'claude' | 'opencode' | 'pi' | 'hermes' | 'kimi' | 'antigravity' | (string & {})
+export type AcpBackend = 'cursor' | 'claude' | 'opencode' | 'pi' | 'hermes' | 'kimi' | 'copilot' | 'antigravity' | (string & {})
 export interface AcpInitializeParams { protocolVersion: 1; backend?: AcpBackend }
 export interface AcpInitializeResult { protocolVersion: 1; capability: typeof ACP_CAPABILITY; backend: AcpBackend; capabilities: string[]; availableBackends?: AcpBackend[] }
 export interface AcpSessionParams { sessionId?: string; cwd?: string; mode?: string; backend?: AcpBackend }
@@ -844,6 +907,8 @@ export interface HarnessApiStreamClosedData {
 export interface HarnessRemoteCallParams {
   endpoint: string
   payload: unknown
+  /** Optional archive filter for `session/list` when Host advertises `remote.session.list.archive-filter.v1`. */
+  archivedFilter?: SessionListArchivedFilter
 }
 
 export interface HarnessRemoteStreamOpenParams {
@@ -891,6 +956,9 @@ export interface HarnessRemoteStreamClosedData {
  */
 export const REMOTE_COMPACTION_CAPABILITY = 'remote.compaction.async.v1'
 export const REMOTE_SESSION_EVENTS_CAPABILITY = 'remote.session.events.v1'
+export const REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY = 'remote.session.list.archive-filter.v1'
+export const sessionListArchivedFilters = ['active', 'archived', 'all'] as const
+export type SessionListArchivedFilter = typeof sessionListArchivedFilters[number]
 
 /** Operation states visible to Remote clients. */
 export type RemoteCompactionState =
@@ -961,6 +1029,8 @@ export type CodexPermissionPreset = 'workspace-write' | 'danger-full-access'
 /** Optional dsh/sessionHistory metadata; null means the Host has no confirmed preset. */
 export interface CodexPermissionSnapshot {
   permissionPreset?: CodexPermissionPreset | null
+  /** Display only when permissionPreset is null. Never send as an execution policy. */
+  lastConfirmedPermissionPreset?: CodexPermissionPreset
 }
 
 /** Fixed allowlisted Codex App Server call carried inside Remote. */
@@ -984,6 +1054,7 @@ export interface CodexAppStreamCloseParams {
 }
 
 export interface CodexAppFrameData {
+  imageFragment?: ImageFragment
   streamId: string
   frame: {
     method: string
@@ -1054,6 +1125,11 @@ export interface AgentAcpStreamCloseParams {
 }
 
 export interface AgentAcpFrameData {
+  imageFragment?: ImageFragment
+  /** Host-owned prompt state at delivery. External clients can still be active. */
+  hostTurnActive?: boolean
+  /** Delivered from the offline frame buffer, never a new prompt. */
+  replayed?: true
   streamId: string
   frame: {
     method: string
@@ -1734,5 +1810,7 @@ function cryptoRandomId(): string {
 
 export * from './dsh-web.js'
 export * from './workspace-git.js'
+export * from './model-share.js'
 export * from './base64.js'
+export * from './base64url.js'
 export * from './ice-servers.js'

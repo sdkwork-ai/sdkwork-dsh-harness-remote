@@ -1,3 +1,5 @@
+import { imageFrameReceiver } from '@ds-harness-remote/protocol'
+import { isImageBase64 } from './inline-image.js'
 import type {
   AcpAvailableCommand,
   AcpModelSelection,
@@ -10,12 +12,12 @@ import type {
   AgentAcpTransferCommitResult,
   AgentAcpTransferReadResult,
   AcpSessionArchivedData,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import {
   ACP_HISTORY_PAGE_CAPABILITY,
   AGENT_ACP_TRANSFER_CHUNK_BYTES,
   MAX_AGENT_ACP_TRANSFER_BYTES,
-} from '@dsh-remote/protocol'
+} from '@ds-harness-remote/protocol'
 import type { RemoteClientCore } from './index.js'
 import { createRemoteId, RemoteGatewayError } from './remote-gateway.js'
 
@@ -23,7 +25,7 @@ const REPLAYABLE_WORKSPACE_READS = new Set<AcpWorkspaceToolCallEndpoint>([
   'workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/readAll',
 ])
 
-export type AcpAgentBackend = 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | (string & {})
+export type AcpAgentBackend = 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | 'copilot' | (string & {})
 
 /**
  * `session/prompt` blocks until the upstream turn finishes. Keep this well above
@@ -51,9 +53,19 @@ export interface AcpStream {
   close(): Promise<void>
 }
 
+const STRICT_CATALOG_BACKENDS = new Set<string>(['antigravity', 'pi', 'claude', 'hermes', 'kimi', 'copilot'])
+
 /** Shared Web/Android client for the generic Agent ACP domain in Remote. */
 export class AgentAcpClient {
-  constructor(private readonly core: RemoteClientCore, private readonly capabilities: readonly string[] = []) {}
+  private capabilities: readonly string[]
+
+  constructor(private readonly core: RemoteClientCore, capabilities: readonly string[] = []) {
+    this.capabilities = capabilities
+  }
+
+  updateCapabilities(capabilities: readonly string[]): void {
+    this.capabilities = capabilities
+  }
 
   supportsArchive(backend: string): boolean {
     return backend === 'opencode' && this.capabilities.includes('agent.acp.opencode.archive.v1')
@@ -219,13 +231,14 @@ export class AgentAcpClient {
     backend?: AcpAgentBackend,
     signal?: AbortSignal,
   ): Promise<Array<{ path: string; title?: string; sessionCount?: number }>> {
+    const strict = backend !== undefined && STRICT_CATALOG_BACKENDS.has(backend)
     const result = await this.call('dsh/workspaceList', {
       ...(backend === undefined ? {} : { backend }),
     }, signal).catch(error => {
-      if (backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') throw error
+      if (strict) throw error
       return []
     })
-    if ((backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') && !Array.isArray(result)) {
+    if (strict && !Array.isArray(result)) {
       throw new RemoteGatewayError('INVALID_RESPONSE', 'ACP workspace catalog is invalid.')
     }
     return Array.isArray(result) ? result as Array<{ path: string; title?: string; sessionCount?: number }> : []
@@ -237,15 +250,16 @@ export class AgentAcpClient {
     limit?: number,
     signal?: AbortSignal,
   ): Promise<Array<{ conversationId: string; title: string; createdAt: number; updatedAt: number }>> {
+    const strict = backend !== undefined && STRICT_CATALOG_BACKENDS.has(backend)
     const result = await this.call('dsh/sessionList', {
       path,
       ...(backend === undefined ? {} : { backend }),
       ...(limit === undefined ? {} : { limit }),
     }, signal).catch(error => {
-      if (backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') throw error
+      if (strict) throw error
       return { items: [] }
     })
-    if ((backend === 'pi' || backend === 'claude' || backend === 'hermes' || backend === 'kimi') && (!isRecord(result) || !Array.isArray(result.items))) {
+    if (strict && (!isRecord(result) || !Array.isArray(result.items))) {
       throw new RemoteGatewayError('INVALID_RESPONSE', 'ACP session catalog is invalid.')
     }
     return isRecord(result) && Array.isArray(result.items) ? result.items as Array<{
@@ -407,11 +421,13 @@ export class AgentAcpClient {
       signal?.removeEventListener('abort', onAbort)
       return true
     }
+    const receive = imageFrameReceiver('acp')
     unsubscribe = this.core.onEvent(event => {
       if (event.event === 'agent.acp.frame' && isRecord(event.data)) {
         const data = event.data as unknown as AgentAcpFrameData
-        if (tool ? data.streamId !== streamId : !frameMatchesSubscription(data, streamId, sessionId)) return
-        onFrame(data)
+        if (!isRecord(data.frame) || (tool ? data.streamId !== streamId : !frameMatchesSubscription(data, streamId, sessionId))) return
+        const complete = receive(data)
+        if (complete) onFrame(complete)
       }
       if (event.event === 'agent.acp.stream.closed' && isRecord(event.data) && event.data.streamId === streamId) {
         if (!markClosed()) return
@@ -522,7 +538,7 @@ export class AgentAcpClient {
         const part = await this.core.rpc('agent.acp.transfer.read', { transferId, index }, signal) as AgentAcpTransferReadResult
         if (part.transferId !== transferId || part.index !== index || typeof part.data !== 'string'
           || part.data.length > Math.ceil(AGENT_ACP_TRANSFER_CHUNK_BYTES / 3) * 4
-          || !CANONICAL_BASE64_RE.test(part.data)) {
+          || !isImageBase64(part.data) || !CANONICAL_TAIL.test(part.data.slice(-4))) {
           throw new RemoteGatewayError('INVALID_RESPONSE', 'Invalid ACP transfer chunk.')
         }
         const chunk = canonicalBase64ToBytes(part.data)
@@ -581,7 +597,7 @@ function concat(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
   return output
 }
 
-const CANONICAL_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$/
+const CANONICAL_TAIL = /^(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)$/
 
 function bytesToCanonicalBase64(bytes: Uint8Array): string {
   const parts: string[] = []

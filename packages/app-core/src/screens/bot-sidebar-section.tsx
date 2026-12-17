@@ -10,6 +10,7 @@ import {
   TextInput,
   View,
 } from 'react-native'
+import { useInputFocus } from '../ui/themed-text-input'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import {
@@ -204,6 +205,7 @@ export function BotSidebarSection({
   onSelectBot: (id: string) => void
 }) {
   const { colors, scheme } = useTheme()
+  const searchFocus = useInputFocus()
   const styles = useThemedStyles(createStyles)
   const sessions = useAppStore(state => state.sessions)
   const state = useBotTeamStore(store => store.state)
@@ -356,9 +358,10 @@ export function BotSidebarSection({
             <ChevronDown size={14} color={colors.muted} strokeWidth={2.1} />
           </Pressable>
 
-          <View style={[styles.topSearchCapsule, { backgroundColor: filterPillBg }]}>
+          <View style={[styles.topSearchCapsule, searchFocus.frameStyle, { backgroundColor: filterPillBg }]}>
             <Search size={15} color={colors.muted} strokeWidth={2} />
             <TextInput
+              {...searchFocus.inputProps}
               value={searchQuery}
               onChangeText={onSearchChange}
               placeholder={s.bots.search}
@@ -398,7 +401,7 @@ export function BotSidebarSection({
       <ScrollView
         alwaysBounceVertical
         refreshControl={onRefresh ? (
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} colors={[colors.primary]} />
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.muted} colors={[colors.muted]} />
         ) : undefined}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
@@ -414,7 +417,7 @@ export function BotSidebarSection({
               onPress={() => void refresh(true)}
               style={({ pressed }) => [styles.retryPill, pressed && styles.pressedFade]}
             >
-              <RefreshCw size={13} color={colors.primary} />
+              <RefreshCw size={13} color={colors.muted} />
               <Text style={styles.retryPillText}>{s.bots.retry}</Text>
             </Pressable>
           </View>
@@ -500,7 +503,7 @@ export function BotSidebarSection({
 
         {loading && state === undefined && visibleError === undefined && (
           <View style={styles.loadingWrap}>
-            <ActivityIndicator color={colors.primary} />
+            <ActivityIndicator color={colors.muted} />
           </View>
         )}
 
@@ -699,7 +702,7 @@ export function BotSidebarSection({
                   ]}
                 >
                   <View style={[styles.groupAvatarBox, { backgroundColor: filterPillBg }]}>
-                    <Sparkles size={22} color={colors.primary} />
+                    <Sparkles size={22} color={colors.muted} />
                   </View>
                   <View style={styles.rowBody}>
                     <View style={styles.rowTopLine}>
@@ -1036,7 +1039,7 @@ export function DsBotInstallCard({ error, loading = false, onRetry }: { error?: 
         <View style={styles.installCardBody}>
           <View style={styles.installHeaderRow}>
             <View style={styles.installIconBadge}>
-              <Download size={18} color={colors.primary} />
+              <Download size={18} color={colors.ink} />
             </View>
             <View style={styles.grow}>
               <Text style={styles.installTitle}>{s.plugins.installTitle}</Text>
@@ -1056,7 +1059,7 @@ export function DsBotInstallCard({ error, loading = false, onRetry }: { error?: 
           detail={s.plugins.installOnDesktop}
           onPress={onRetry}
           disabled={loading}
-          accessory={loading ? <ActivityIndicator size="small" color={colors.primary} /> : undefined}
+          accessory={loading ? <ActivityIndicator size="small" color={colors.muted} /> : undefined}
         />
       </GroupCard>
     </View>
@@ -1086,7 +1089,7 @@ function DsBotInstallCopyRow({ label, value }: { label: string; value: string })
       >
         <Text style={styles.installCodeText} selectable>{value}</Text>
         <View style={styles.installCopyAction}>
-          {copied ? <Check size={15} color={colors.success} /> : <Copy size={15} color={colors.primary} />}
+          {copied ? <Check size={15} color={colors.success} /> : <Copy size={15} color={colors.muted} />}
           {!copied && <Text style={styles.installCopyActionText}>{s.plugins.copy}</Text>}
         </View>
       </Pressable>
@@ -1115,6 +1118,8 @@ function createStyles(colors: ThemeColors) {
       paddingHorizontal: 13,
       borderRadius: 19,
       flexShrink: 0,
+      borderWidth: colors.outlineWidth,
+      borderColor: colors.outline,
     },
     filterPillText: {
       fontSize: 14,
@@ -1130,6 +1135,8 @@ function createStyles(colors: ThemeColors) {
       paddingHorizontal: 12,
       borderRadius: 19,
       minWidth: 0,
+      borderWidth: colors.outlineWidth,
+      borderColor: colors.outline,
     },
     topSearchInput: {
       flex: 1,
@@ -1145,7 +1152,7 @@ function createStyles(colors: ThemeColors) {
       flexShrink: 0,
       alignItems: 'center',
       justifyContent: 'center',
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.08,
       shadowRadius: 8,
       shadowOffset: { width: 0, height: 2 },
@@ -1211,6 +1218,7 @@ function createStyles(colors: ThemeColors) {
     },
     rowNameSelected: {
       color: colors.primary,
+      fontWeight: '700',
     },
     inboxDate: {
       fontSize: 13,
@@ -1233,7 +1241,7 @@ function createStyles(colors: ThemeColors) {
       color: colors.muted,
     },
     rowSubtitleActive: {
-      color: colors.primary,
+      color: colors.muted,
       fontWeight: '500',
     },
     rowSubtitleWarning: {
@@ -1254,7 +1262,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: 15,
       alignItems: 'center',
       justifyContent: 'center',
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.06,
       shadowRadius: 10,
       shadowOffset: { width: 0, height: 3 },
@@ -1270,7 +1278,7 @@ function createStyles(colors: ThemeColors) {
       height: 44,
       paddingHorizontal: 14,
       borderRadius: 22,
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.06,
       shadowRadius: 10,
       shadowOffset: { width: 0, height: 3 },
@@ -1306,7 +1314,7 @@ function createStyles(colors: ThemeColors) {
       borderRadius: radius.pill,
       backgroundColor: colors.surface,
     },
-    retryPillText: { ...type.caption, color: colors.primary, fontWeight: '600' },
+    retryPillText: { ...type.caption, color: colors.ink, fontWeight: '600' },
     readOnlyBadge: {
       marginHorizontal: 6,
       paddingHorizontal: spacing.md,
@@ -1372,7 +1380,7 @@ function createStyles(colors: ThemeColors) {
     unifiedInboxKindText: {
       fontSize: 11,
       fontWeight: '600',
-      color: colors.primary,
+      color: colors.muted,
     },
     unifiedInboxTarget: {
       fontSize: 13,
@@ -1448,7 +1456,7 @@ function createStyles(colors: ThemeColors) {
       width: 36,
       height: 36,
       borderRadius: radius.lg,
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -1507,7 +1515,7 @@ function createStyles(colors: ThemeColors) {
     installCopyActionText: {
       ...type.caption,
       fontSize: 12,
-      color: colors.primary,
+      color: colors.ink,
       fontWeight: '600',
     },
   })

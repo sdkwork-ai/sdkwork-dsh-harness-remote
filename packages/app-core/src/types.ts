@@ -1,9 +1,9 @@
-import type { AttentionDigest, TransportStats } from '@dsh-remote/protocol'
-import type { HarnessRemoteSession } from '@dsh-remote/client-core'
-import type { AdaptiveConnectionDetails } from '@dsh-remote/webrtc'
+import type { AttentionDigest, TransportStats } from '@ds-harness-remote/protocol'
+import type { CodexSubagentActivity, HarnessRemoteSession } from '@ds-harness-remote/client-core'
+import type { AdaptiveConnectionDetails } from '@ds-harness-remote/webrtc'
 import { strings as zhCN } from './locales/i18n'
 
-export type AgentBackend = 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | (string & {})
+export type AgentBackend = 'harness' | 'codex' | 'cursor' | 'antigravity' | 'pi' | 'opencode' | 'claude' | 'hermes' | 'kimi' | 'copilot' | (string & {})
 
 export type ConnectionPhase =
   | 'disconnected'
@@ -218,6 +218,7 @@ export interface RemoteSession {
   blank: boolean
   title?: string
   parentSessionId?: string
+  codexSubagent?: { agentPath: string; kind?: CodexSubagentActivity['kind'] }
   origin?: HarnessRemoteSession['origin']
   cwd?: string
   agentPreset?: string
@@ -541,4 +542,4 @@ export type {
   ScheduleTimingChange,
   ScheduleUpdateRequest,
   ScheduleUpdateResult,
-} from '@dsh-remote/client-core'
+} from '@ds-harness-remote/client-core'

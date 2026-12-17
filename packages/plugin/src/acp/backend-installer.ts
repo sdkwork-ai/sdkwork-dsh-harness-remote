@@ -4,11 +4,11 @@ import { access, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
-import { isWindowsExecutablePath, selectWindowsExecutable, selectWindowsExecutableAsync } from './windows-spawn.js'
+import { isWindowsExecutablePath, selectWindowsExecutable, selectWindowsExecutableAsync, WINDOWS_EXECUTABLE_EXTENSIONS } from './windows-spawn.js'
 
 const execFileAsync = promisify(execFile)
 
-export type BuiltinAcpBackend = 'codex' | 'cursor' | 'antigravity' | 'pi' | 'claude' | 'opencode' | 'hermes' | 'kimi'
+export type BuiltinAcpBackend = 'codex' | 'cursor' | 'antigravity' | 'pi' | 'claude' | 'opencode' | 'hermes' | 'kimi' | 'copilot'
 
 export interface BackendInstallSpec {
   id: BuiltinAcpBackend
@@ -68,8 +68,16 @@ export const BUILTIN_ACP_SPECS: Readonly<Record<BuiltinAcpBackend, Readonly<Back
   kimi: Object.freeze({
     id: 'kimi',
     name: 'Kimi',
-    kind: 'desktop_cli',
-    downloadUrl: 'https://moonshotai.github.io/kimi-code/',
+    kind: 'npm_package',
+    npmPackage: '@moonshot-ai/kimi-code',
+    downloadUrl: 'https://www.kimi.com/code/docs/kimi-code-cli/guides/getting-started.html',
+  }),
+  copilot: Object.freeze({
+    id: 'copilot',
+    name: 'Copilot',
+    kind: 'npm_package',
+    npmPackage: '@github/copilot',
+    downloadUrl: 'https://github.com/github/copilot-cli',
   }),
 })
 
@@ -183,14 +191,16 @@ export function discoverSystemNpmPrefixAsync(_platform: NodeJS.Platform = proces
   return npmPrefixPromise
 }
 
-const NPM_BASED_BACKENDS = new Set(['codex', 'claude', 'pi', 'opencode'])
+function usesNpm(id: string): boolean {
+  return isBuiltinAcpBackend(id) && BUILTIN_ACP_SPECS[id].kind === 'npm_package'
+}
 
 /** Resolves candidate paths for an ACP backend on Windows / macOS / Linux. */
 export function candidateBinaryPaths(id: string, options: CandidateScanOptions = {}): string[] {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const home = options.homedir ?? homedir()
-  const resolvedPrefix = NPM_BASED_BACKENDS.has(id)
+  const resolvedPrefix = usesNpm(id)
     ? (options.npmPrefix ?? discoverSystemNpmPrefix(platform))
     : undefined
   return buildCandidateBinaryPaths(id, platform, env, home, resolvedPrefix)
@@ -204,7 +214,7 @@ export async function candidateBinaryPathsAsync(
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const home = options.homedir ?? homedir()
-  const resolvedPrefix = NPM_BASED_BACKENDS.has(id)
+  const resolvedPrefix = usesNpm(id)
     ? (options.npmPrefix ?? await discoverSystemNpmPrefixAsync(platform))
     : undefined
   return buildCandidateBinaryPaths(id, platform, env, home, resolvedPrefix)
@@ -226,7 +236,7 @@ function buildCandidateBinaryPaths(
 
   // Collect candidate npm global bin directories only when needed for npm-based backends
   const npmBinDirs: string[] = []
-  if (NPM_BASED_BACKENDS.has(id)) {
+  if (usesNpm(id)) {
     if (resolvedPrefix) {
       npmBinDirs.push(platform === 'win32' ? resolvedPrefix : pJoin(resolvedPrefix, 'bin'))
     }
@@ -256,6 +266,9 @@ function buildCandidateBinaryPaths(
           pJoin(localAppData, 'Programs', 'kimi-code', 'kimi.exe'),
           pJoin(home, '.local', 'bin', 'kimi.exe'),
         )
+        for (const dir of npmBinDirs) {
+          candidates.push(pJoin(dir, 'kimi.exe'), pJoin(dir, 'kimi.cmd'))
+        }
         break
       case 'cursor':
         candidates.push(
@@ -299,6 +312,16 @@ function buildCandidateBinaryPaths(
         )
         for (const dir of npmBinDirs) {
           candidates.push(pJoin(dir, 'opencode.exe'), pJoin(dir, 'opencode.cmd'))
+        }
+        break
+      case 'copilot':
+        candidates.push(
+          pJoin(localAppData, 'Microsoft', 'WinGet', 'Links', 'copilot.exe'),
+          pJoin(localAppData, 'Programs', 'copilot', 'copilot.exe'),
+          pJoin(home, '.local', 'bin', 'copilot.exe'),
+        )
+        for (const dir of npmBinDirs) {
+          candidates.push(pJoin(dir, 'copilot.exe'), pJoin(dir, 'copilot.cmd'))
         }
         break
     }
@@ -363,8 +386,13 @@ function buildCandidateBinaryPaths(
         candidates.push(
           pJoin(home, '.kimi-code', 'bin', 'kimi'),
           pJoin(home, '.local', 'bin', 'kimi'),
-          '/usr/local/bin/kimi',
-          '/opt/homebrew/bin/kimi',
+          ...npmBinDirs.map(dir => pJoin(dir, 'kimi')),
+        )
+        break
+      case 'copilot':
+        candidates.push(
+          pJoin(home, '.local', 'bin', 'copilot'),
+          ...npmBinDirs.map(dir => pJoin(dir, 'copilot')),
         )
         break
     }
@@ -383,6 +411,7 @@ const DEFAULT_BACKEND_COMMANDS: Readonly<Record<string, string>> = {
   opencode: 'opencode',
   hermes: 'hermes',
   kimi: 'kimi',
+  copilot: 'copilot',
 }
 
 /** Check PATH using where (Win) or which (Unix) with timeout and return full path if found. */
@@ -476,6 +505,57 @@ export async function findExistingBinaryAsync(id: string, options: AsyncCandidat
   return undefined
 }
 
+export interface CommandResolvableOptions {
+  platform?: NodeJS.Platform
+  /** Directory path-like relative commands resolve against (the backend spawn cwd). */
+  cwd?: string
+  checkExecutable?: (path: string) => Promise<boolean> | boolean
+}
+
+/**
+ * Cheap existence recheck used to revalidate a cached `*_BINARY_UNAVAILABLE`
+ * probe result: a probe fingerprint cannot observe a binary installed into a
+ * directory that was already on PATH, so a cache hit must not be trusted
+ * blindly for the rest of its TTL. Relative path-like commands resolve
+ * against `cwd` (the directory the backend would spawn in); bare names go
+ * through the system PATH lookup (`which` on POSIX, `where` on Windows),
+ * and extensionless Windows paths try the usual executable extensions,
+ * mirroring spawn-time resolution. Resolvability is only a gate for
+ * retrying the real spawn, which remains authoritative.
+ */
+export async function isCommandResolvableAsync(
+  command: string,
+  options: CommandResolvableOptions = {},
+): Promise<boolean> {
+  const platform = options.platform ?? process.platform
+  const check = options.checkExecutable ?? (path => defaultCheckExecutableAsync(path, platform))
+  const trimmed = command.trim()
+  if (trimmed.length === 0) return false
+  if (!trimmed.includes('/') && !trimmed.includes('\\')) {
+    return await lookupSystemPathAsync(trimmed, platform, check) !== undefined
+  }
+  const paths = platform === 'win32' ? win32 : posix
+  const resolved = paths.isAbsolute(trimmed) ? trimmed : paths.resolve(options.cwd ?? process.cwd(), trimmed)
+  if (await check(resolved)) return true
+  if (platform === 'win32' && !isWindowsExecutablePath(trimmed)) {
+    for (const extension of WINDOWS_EXECUTABLE_EXTENSIONS) {
+      if (await check(`${resolved}${extension}`)) return true
+    }
+  }
+  return false
+}
+
+/** Sequentially check whether any candidate command is currently resolvable. */
+export async function isAnyCommandResolvableAsync(
+  commands: readonly string[],
+  options: CommandResolvableOptions = {},
+): Promise<boolean> {
+  for (const command of commands) {
+    if (await isCommandResolvableAsync(command, options)) return true
+  }
+  return false
+}
+
 function nodeNpmCliCandidates(nodeExecPath: string): string[] {
   const nodeDir = dirname(nodeExecPath)
   return [
@@ -527,7 +607,7 @@ export interface InstallOrConfigureOutcome {
  * High-level workflow:
  * 1. Search existing local paths for the backend. If found, return 'configured'.
  * 2. If not found and it is a desktop app (Cursor, AGY, Hermes), return 'download_required' with URL.
- * 3. If not found and it is an npm package (Claude, Pi, CodeX, OpenCode), execute silent npm install and return 'installed'.
+ * 3. If not found and it is an npm package, execute silent npm install and return 'installed'.
  */
 export async function installOrConfigureBackend(
   backendId: string,

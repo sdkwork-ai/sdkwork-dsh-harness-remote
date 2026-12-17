@@ -10,7 +10,7 @@
 - [ ] 将 Plugin 身份私钥与 refresh token 接入系统 Keychain / Secret Service。
 - [ ] 复查构建链依赖安全公告并做兼容升级；使用当次 audit 结果，不沿用旧漏洞数量。Plugin bundle 不包含某个构建依赖不表示该依赖无风险。
 
-协议变更必须同步文档、schema 和实际消费端。共享场景使用 `fixtures/protocol/v1` 与 `fixtures/crypto/v1`；Android 原生 conformance 必须在目标 runtime 执行，不能用 Node 测试替代。
+协议变更必须同步文档、schema 和实际消费端。共享场景使用 `packages/protocol/fixtures/protocol/v1` 与 `packages/protocol/fixtures/crypto/v1`；Android 原生 conformance 必须在目标 runtime 执行，不能用 Node 测试替代。
 
 ## Host、安装与兼容
 
@@ -38,6 +38,7 @@
 
 - [ ] 离线草稿（#7 / 上游 #409）：验证 Agent 断网编辑、后台或杀进程后恢复、重连后手动发送一次及离线发送无副作用。补齐 Bot 单聊和群聊文本草稿重启恢复的跨平台回归，以及切换账号或 Host 后的隔离验证。
 - [ ] 大字体、TalkBack、IME/硬件键盘、短窗口、平板/分屏的连续导航和 Sheet 动效；覆盖 reduced motion。
+- [ ] 高对比度模式的真机/模拟器验证：Android 系统高文本对比度联动、iOS「增加对比度」联动、深色×开启与色板组合的截图回归；HarmonyOS 客户端尚未实现高对比度（已知限制，见[界面设计系统](design/DESIGN.md)）。
 - [ ] Mermaid（#255）的流式源码、长会话回收、性能/内存、横屏和离线抓包；可移植渲染产物与 #186 契约另行设计。
 - [ ] Intelligent UI 的 native confirmation → Prompt → Patch、重连与恶意 WebView 消息拒绝。
 - [ ] 长历史流量/内存、翻页、完整/精简切换、运行中审批及多 Client 并行观察。评估 Harness 惰性详情句柄与裁剪提示；需要协议、连接缓存和 allowlist 配套。
@@ -45,6 +46,7 @@
 - [ ] PDF/Office 大文件、字体/转换超时、分页缩放、内存与取消；PDF 文本选择和 TalkBack。
 - [ ] 自动化任务的修改/删除/历史分页、跨 Client 刷新；新会话防抖与文件选择器的目标平台回归。
 - [ ] 修复 Metro 对 `@noble/hashes/crypto.js` 的 package exports fallback 警告。
+- [ ] 将 HarmonyOS `entry@ohosTest`（`Crypto.test.ets`、`SecureStore.test.ets`）的真机自动执行接入设备 runner；当前 `harmony-hap.yml` 仅作 SDK 编译门禁，`haru-e2e.yml` 仅覆盖 Android E2E，真机需手动运行 `apps/harmony/scripts/run-ohos-test.sh`。
 - [ ] iOS 原生真机与跨设备回归；Expo export 或 Android APK 不作为 iOS 验收。
 - [ ] iOS Live Activity 接入完整 Server 的 APNs token 轮换、注销与后台推送，完成签名真机投递验收。见[Attention Inbox 设计](design/attention-inbox.md)。
 

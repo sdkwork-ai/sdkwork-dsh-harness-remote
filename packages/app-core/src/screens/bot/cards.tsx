@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { Pressable, StyleSheet, Text, View } from 'react-native'
+import { ThemedTextInput } from '../../ui/themed-text-input'
 import { X } from 'lucide-react-native'
 import { strings as s } from '../../locales/i18n'
 import { object, text, type BotObject } from '../../services/bot-catalog'
@@ -101,7 +102,7 @@ export function BotQuestion({ question, busy, answer, dismiss }: { question: Bot
         {(isMulti || needsCustomInput) && (
           <View style={localStyles.submitArea}>
             {needsCustomInput && (
-              <TextInput
+              <ThemedTextInput
                 style={styles.input}
                 value={custom}
                 onChangeText={setCustom}
@@ -151,7 +152,7 @@ const createCardStyles = (colors: ThemeColors) =>
       paddingBottom: 16,
       borderRadius: 24,
       gap: 14,
-      shadowColor: '#000',
+      shadowColor: colors.shadow,
       shadowOpacity: 0.06,
       shadowRadius: 16,
       shadowOffset: { width: 0, height: 4 },
@@ -231,7 +232,7 @@ const createCardStyles = (colors: ThemeColors) =>
       backgroundColor: colors.surfaceStrong,
     },
     letterBadgeActive: {
-      backgroundColor: colors.ink,
+      backgroundColor: colors.primary,
     },
     letterText: {
       fontSize: 13,
@@ -239,7 +240,7 @@ const createCardStyles = (colors: ThemeColors) =>
       color: colors.muted,
     },
     letterTextActive: {
-      color: colors.surface,
+      color: colors.onPrimary ?? colors.white,
     },
     optionBody: {
       flex: 1,

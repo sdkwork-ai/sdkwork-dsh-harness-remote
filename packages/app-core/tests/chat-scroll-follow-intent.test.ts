@@ -227,12 +227,13 @@ describe('chat scroll follow intent', () => {
     settle(render)
   }
 
-  function setup(sessionId: string, platform: 'android' | 'ios' = 'android') {
+  function setup(sessionId: string, platform: 'android' | 'ios' = 'android', count = 12) {
     ;(Platform as { OS: string }).OS = platform
     const session = makeSession(sessionId)
-    let messages = makeMessages(session.sessionId, 12)
+    let messages = makeMessages(session.sessionId, count)
     let visibleSections: DisplayChatSection[] = chatSections(messages)
     const setTrajectory = vi.fn()
+    const loadOlder = vi.fn(async () => {})
     const scrollToOffset = vi.fn()
     const responderScrollToEnd = vi.fn()
     let historyLoadingOlder = false
@@ -245,6 +246,7 @@ describe('chat scroll follow intent', () => {
       memoryKey: `scope:${session.sessionId}`,
       panelOpen: false,
       historyLoadingOlder,
+      loadOlder,
       busy: undefined,
       setTrajectory,
     })
@@ -279,6 +281,7 @@ describe('chat scroll follow intent', () => {
     const scrollCalls = () => scrollToOffset.mock.calls.length + responderScrollToEnd.mock.calls.length
     return {
       get state() { return state },
+      loadOlder,
       read: () => settle(render),
       render,
       appendMessage,
@@ -289,12 +292,132 @@ describe('chat scroll follow intent', () => {
         historyLoadingOlder = value
         return settle(render)
       },
+      prependPage: (size: number) => {
+        messages = [...makeMessages('older', size), ...messages]
+        visibleSections = chatSections(messages)
+        historyLoadingOlder = false
+        return settle(render)
+      },
       clearScrollCalls: () => {
         scrollToOffset.mockClear()
         responderScrollToEnd.mockClear()
       },
     }
   }
+
+  it.each(['android', 'ios'] as const)('loads one page per user gesture including momentum on %s', platform => {
+    const test = setup('page', platform, 2)
+    test.state.onListScroll(scrollEvent(0))
+    test.state.onScrollBeginDrag(scrollEvent(0))
+    test.state.onListDragEnd(scrollEvent(300))
+    expect(test.loadOlder).not.toHaveBeenCalled()
+
+    test.state.onScrollBeginDrag(scrollEvent(300))
+    test.state.onListDragEnd(scrollEvent(210))
+    test.state.onMomentumScrollBegin()
+    test.state.onListScroll(scrollEvent(120))
+    test.state.onListScroll(scrollEvent(40))
+    test.state.onListMomentumEnd(scrollEvent(0))
+    expect(test.loadOlder).toHaveBeenCalledTimes(1)
+
+    test.setHistoryLoadingOlder(true)
+    test.state.onScrollBeginDrag(scrollEvent(200))
+    test.state.onListDragEnd(scrollEvent(0))
+    expect(test.loadOlder).toHaveBeenCalledTimes(1)
+    test.setHistoryLoadingOlder(false)
+    test.state.onScrollBeginDrag(scrollEvent(200))
+    test.state.onListDragEnd(scrollEvent(0))
+    expect(test.loadOlder).toHaveBeenCalledTimes(2)
+  })
+
+  it('expands hidden local sections before requesting another history page', () => {
+    const test = setup('local-first', 'android', 6)
+    const previous = test.state.displaySections
+    test.state.onScrollBeginDrag(scrollEvent(MAX_OFFSET))
+    test.state.onListScroll(scrollEvent(120))
+    expect(test.read().displaySections).toEqual(previous)
+    flushRafs()
+    const expanded = test.read()
+    expect(expanded.displaySections).toHaveLength(6)
+    expect(expanded.displaySections.slice(-2)).toEqual(previous)
+    expect(expanded.initialNumToRender).toBeGreaterThanOrEqual(expanded.displaySections.length)
+    // Events from before native position adjustment still carry the old offset.
+    expanded.onListDragEnd(scrollEvent(80))
+    expanded.onMomentumScrollBegin()
+    expanded.onListMomentumEnd(scrollEvent(20))
+    expect(test.loadOlder).not.toHaveBeenCalled()
+    flushScroll(test.render)
+    expect(test.read().maintainVisibleContentPosition).toBeUndefined()
+    test.state.onScrollBeginDrag(scrollEvent(300))
+    test.state.onListScroll(scrollEvent(100))
+    expect(test.loadOlder).toHaveBeenCalledTimes(1)
+  })
+
+  it('arms the old head before inserting an Android cache page without a loading render', () => {
+    const test = setup('cached-page', 'android', 2)
+    const previous = test.state.displaySections
+    test.state.onScrollBeginDrag(scrollEvent(300))
+    test.state.onListScroll(scrollEvent(110))
+    const staged = test.prependPage(3)
+    expect(staged.displaySections).toEqual(previous)
+    expect(staged.maintainVisibleContentPosition).toBeDefined()
+    flushRafs()
+    const expanded = test.read()
+    expect(expanded.displaySections).toHaveLength(5)
+    expect(expanded.displaySections.slice(-2)).toEqual(previous)
+    flushScroll(test.render)
+    expect(test.read().maintainVisibleContentPosition).toBeUndefined()
+  })
+
+  it('retains a partial turn anchor across prepends without merging rows across a user prompt', () => {
+    const reply = (id: string): ChatItem => ({
+      kind: 'message', id, sessionId: 'history', createdAt: 1, role: 'assistant', turn: '1', text: 'Reply',
+    })
+    const tail = reply('tail')
+    const initial = chatSections([tail])
+    const items = [reply('earlier'), ...makeMessages('history', 1), reply('prefix'), tail]
+    const merged = chatSections(items, initial)
+    expect(merged).toHaveLength(3)
+    expect(merged[2]!.key).toBe(initial[0]!.key)
+    expect(merged[0]!.key).not.toBe(merged[2]!.key)
+    expect(chatSections(items, merged)[2]).toBe(merged[2])
+    const split = chatSections([...items.slice(0, -1), ...makeMessages('break', 1), tail], merged)
+    expect(new Set(split.map(row => row.key)).size).toBe(split.length)
+    expect(split.at(-1)!.key).toBe(initial[0]!.key)
+  })
+
+  it('keeps the old Android head mounted while revealing a large history page in bounded batches', () => {
+    const test = setup('page-window', 'android', 2)
+    const previous = test.state.displaySections
+    test.clearScrollCalls()
+    test.state.onScrollBeginDrag(scrollEvent(300))
+    test.state.onListMomentumEnd(scrollEvent(300))
+    test.state.onListScroll(scrollEvent(110))
+    expect(test.loadOlder).toHaveBeenCalledTimes(1)
+    test.setHistoryLoadingOlder(true)
+    const page = test.prependPage(9)
+    expect(page.displaySections).toHaveLength(6)
+    expect(page.displaySections.slice(-2)).toEqual(previous)
+    expect(page.initialNumToRender).toBeGreaterThanOrEqual(page.displaySections.length)
+    page.onListDragEnd(scrollEvent(80))
+    flushScroll(test.render)
+    expect(test.read().displaySections).toEqual(page.displaySections)
+    expect(test.read().initialNumToRender).toBe(2)
+    for (const count of [10, 11]) {
+      const current = test.read()
+      current.onScrollBeginDrag(scrollEvent(900))
+      current.onListScroll(scrollEvent(150))
+      expect(test.read().displaySections).toEqual(current.displaySections)
+      flushRafs()
+      const expanded = test.read()
+      expect(expanded.displaySections).toHaveLength(count)
+      expect(expanded.displaySections.slice(-current.displaySections.length)).toEqual(current.displaySections)
+      expanded.onListDragEnd(scrollEvent(80))
+      flushScroll(test.render)
+    }
+    expect(test.loadOlder).toHaveBeenCalledTimes(1)
+    expect(test.scrollCalls()).toBe(0)
+  })
 
   it('does not snap back after a slight upward drag inside the latest edge', () => {
     const test = setup('sess-up-small')
@@ -454,7 +577,7 @@ describe('chat scroll follow intent', () => {
     expect(test.read().maintainVisibleContentPosition).toBeUndefined()
   })
 
-  it('keeps the tail anchor when older history finishes while still reading', () => {
+  it('keeps the tail anchor through the prepend and releases it after layout while still reading', () => {
     const test = setup('sess-history-reading')
     vi.advanceTimersByTime(250)
     test.state.onListScroll(scrollEvent(0))
@@ -467,6 +590,8 @@ describe('chat scroll follow intent', () => {
     test.read()
     test.setHistoryLoadingOlder(false)
     expect(test.read().maintainVisibleContentPosition).toEqual({ minIndexForVisible: 0 })
+    flushScroll(test.render)
+    expect(test.read().maintainVisibleContentPosition).toBeUndefined()
   })
 
   it('retries a short programmatic settle while its guard is still active', () => {
@@ -524,6 +649,110 @@ describe('chat scroll follow intent', () => {
     test.appendMessage()
     flushScroll(test.render)
     expect(test.scrollCalls()).toBe(0)
+  })
+
+  const graceCases = [
+    { platform: 'android' as const, velocity: 0 },
+    { platform: 'android' as const, velocity: 1 },
+    { platform: 'ios' as const, velocity: 1 },
+  ]
+
+  it.each(graceCases)('keeps streaming and layout updates from scrolling during drag-to-momentum grace on $platform at velocity $velocity', ({ platform, velocity }) => {
+    const test = setup('grace-updates', platform)
+    test.clearScrollCalls()
+    test.state.onScrollBeginDrag(scrollEvent(MAX_OFFSET - 200))
+    test.state.onListScroll(scrollEvent(MAX_OFFSET))
+    test.state.onListDragEnd(scrollEvent(MAX_OFFSET, velocity))
+
+    test.appendMessage()
+    test.state.onListContentSizeChange(400, CONTENT_HEIGHT + 300)
+    test.state.onListLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 400, height: VIEWPORT_HEIGHT - 100 } } } as never)
+    vi.advanceTimersByTime(119)
+    flushRafs()
+    test.read()
+    expect(test.scrollCalls()).toBe(0)
+
+    test.state.onMomentumScrollBegin()
+    vi.advanceTimersByTime(1)
+    flushRafs()
+    test.read()
+    expect(test.scrollCalls()).toBe(0)
+
+    // The cancelled drag fallback must not steal control from an active fling.
+    test.state.onListContentSizeChange(400, CONTENT_HEIGHT + 400)
+    vi.advanceTimersByTime(40)
+    flushRafs()
+    expect(test.scrollCalls()).toBe(0)
+
+    test.state.onListMomentumEnd(scrollEvent(MAX_OFFSET + 400, 0, CONTENT_HEIGHT + 400))
+    test.state.onListContentSizeChange(400, CONTENT_HEIGHT + 500)
+    flushScroll(test.render)
+    expect(test.scrollCalls()).toBeGreaterThan(0)
+  })
+
+  it.each(graceCases)('settles at 120ms when edge release has no momentum on $platform at velocity $velocity', ({ platform, velocity }) => {
+    const test = setup('grace-no-momentum', platform)
+    test.state.onListScroll(scrollEvent(MAX_OFFSET - 260))
+    test.clearScrollCalls()
+    test.state.onScrollBeginDrag(scrollEvent(MAX_OFFSET - 260))
+    test.state.onListScroll(scrollEvent(MAX_OFFSET - 30))
+    test.state.onListDragEnd(scrollEvent(MAX_OFFSET - 30, velocity))
+
+    vi.advanceTimersByTime(119)
+    flushRafs()
+    expect(test.scrollCalls()).toBe(0)
+    vi.advanceTimersByTime(1)
+    flushRafs()
+    expect(test.scrollCalls()).toBeGreaterThan(0)
+
+    test.clearScrollCalls()
+    test.appendMessage()
+    flushScroll(test.render)
+    expect(test.scrollCalls()).toBeGreaterThan(0)
+  })
+
+  it.each(graceCases)('lets send supersede drag grace and keeps following past its old deadline on $platform at velocity $velocity', ({ platform, velocity }) => {
+    const test = setup('grace-send', platform)
+    test.state.onScrollBeginDrag(scrollEvent(MAX_OFFSET))
+    test.state.onListScroll(scrollEvent(MAX_OFFSET - 300))
+    test.state.onListDragEnd(scrollEvent(MAX_OFFSET - 300, velocity))
+    vi.advanceTimersByTime(60)
+    test.clearScrollCalls()
+
+    test.state.beginSendScroll()
+    flushRafs()
+    expect(test.scrollCalls()).toBeGreaterThan(0)
+    expect(test.read().awayFromLatest).toBe(false)
+
+    vi.advanceTimersByTime(59)
+    flushRafs()
+    test.clearScrollCalls()
+    vi.advanceTimersByTime(1)
+    flushRafs()
+    expect(test.read().awayFromLatest).toBe(false)
+    test.appendMessage()
+    flushScroll(test.render)
+    expect(test.scrollCalls()).toBeGreaterThan(0)
+  })
+
+  it('ignores an already queued drag fallback after send changes the scroll intent', () => {
+    const test = setup('grace-stale-intent')
+    test.state.onScrollBeginDrag(scrollEvent(MAX_OFFSET))
+    test.state.onListScroll(scrollEvent(MAX_OFFSET - 300))
+    const timerSpy = vi.spyOn(globalThis, 'setTimeout')
+    test.state.onListDragEnd(scrollEvent(MAX_OFFSET - 300))
+    const fallback = timerSpy.mock.calls.find(([, delay]) => delay === 120)?.[0]
+    timerSpy.mockRestore()
+    expect(typeof fallback).toBe('function')
+
+    test.state.beginSendScroll()
+    // Simulate a native callback already dispatched when its timer is cancelled.
+    if (typeof fallback === 'function') fallback()
+    expect(test.read().awayFromLatest).toBe(false)
+    test.clearScrollCalls()
+    test.appendMessage()
+    flushScroll(test.render)
+    expect(test.scrollCalls()).toBeGreaterThan(0)
   })
 
   it('does not treat the end of an upward fling as a reason to snap back', () => {

@@ -1,14 +1,13 @@
-import { ArrowUp, CircleStop, X } from 'lucide-react-native'
+import { ArrowUp, CircleStop } from 'lucide-react-native'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Animated, Easing, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { useInputFocus } from '../../ui/themed-text-input'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { strings } from '../../locales/i18n'
 import type { RemoteSession } from '../../types'
 import { CollapseCornerIcon } from '../../ui/composer-expand-icons'
 import { triggerLightHaptic } from '../../ui/haptics'
 import { splitDraftSegments } from '../../ui/mention-popover'
-import { formatQuoteDraftSnippet } from '../../ui/quote-helpers'
-import { QuoteMarkIcon } from '../../ui/quote-preview'
 import { spacing } from '../../ui/theme'
 import { useTheme } from '../../ui/theme-context'
 import { useThemedStyles } from '../../ui/use-themed-styles'
@@ -16,6 +15,7 @@ import { easingCurve } from '../../ui/motion'
 import { useReduceMotion } from '../../ui/use-reduce-motion'
 import { type ComposerInputBridge } from './composer'
 import { useComposerDraftMirror } from './composer-input-mirror'
+import { ComposerQuoteList } from './composer-quote-list'
 import { createStyles } from './styles'
 
 type BackendChatTextKeys = Record<
@@ -30,6 +30,7 @@ const BACKEND_CHAT_TEXT_KEYS: Partial<Record<string, BackendChatTextKeys>> & { h
   claude: { generating: 'claudeGenerating', messageLabel: 'claudeMessageLabel', placeholder: 'claudePlaceholder', policyHint: 'claudePolicyHint' },
   hermes: { generating: 'hermesGenerating', messageLabel: 'hermesMessageLabel', placeholder: 'hermesPlaceholder', policyHint: 'hermesPolicyHint' },
   kimi: { generating: 'kimiGenerating', messageLabel: 'kimiMessageLabel', placeholder: 'kimiPlaceholder', policyHint: 'kimiPolicyHint' },
+  copilot: { generating: 'copilotGenerating', messageLabel: 'copilotMessageLabel', placeholder: 'copilotPlaceholder', policyHint: 'copilotPolicyHint' },
   opencode: { generating: 'opencodeGenerating', messageLabel: 'opencodeMessageLabel', placeholder: 'opencodePlaceholder', policyHint: 'opencodePolicyHint' },
   pi: { generating: 'piGenerating', messageLabel: 'piMessageLabel', placeholder: 'piPlaceholder', policyHint: 'piPolicyHint' },
   antigravity: { generating: 'antigravityGenerating', messageLabel: 'antigravityMessageLabel', placeholder: 'antigravityPlaceholder', policyHint: 'antigravityPolicyHint' },
@@ -85,6 +86,7 @@ function ExpandedComposerContent({
   onStop,
 }: ExpandedComposerProps & { onExitComplete: () => void }) {
   const { colors } = useTheme()
+  const focus = useInputFocus({ cursorColor: colors.accent })
   const styles = useThemedStyles(createStyles)
   const insets = useSafeAreaInsets()
   // Same display mirror as the inline composer: the store round-trip can
@@ -176,27 +178,15 @@ function ExpandedComposerContent({
 
         {quotes && quotes.length > 0 && (
           <View style={styles.expandedQuotesWrap}>
-            {quotes.map((quoteText, index) => (
-              <Pressable
-                key={`expanded-quote-${index}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${strings.chat.removeQuote ?? '删除引用'}: ${quoteText}`}
-                disabled={onRemoveQuote === undefined}
-                onPress={() => onRemoveQuote?.(index)}
-                hitSlop={4}
-                style={styles.composerQuotePill}
-              >
-                <QuoteMarkIcon size={12} color={colors.primary} />
-                <Text numberOfLines={1} style={styles.composerQuotePillText}>
-                  “{formatQuoteDraftSnippet(quoteText, 18)}”
-                </Text>
-                {onRemoveQuote !== undefined && <X size={12} color={colors.primary} />}
-              </Pressable>
-            ))}
+            <ComposerQuoteList
+              quotes={quotes}
+              onRemoveQuote={onRemoveQuote}
+              maxListHeight={220}
+            />
           </View>
         )}
 
-        <View style={styles.expandedInputContainer}>
+        <View style={[styles.expandedInputContainer, focus.frameStyle]}>
           <TextInput
             accessibilityLabel={resolvedLabel}
             style={styles.expandedTextInput}
@@ -208,13 +198,12 @@ function ExpandedComposerContent({
             placeholderTextColor={colors.muted}
             multiline
             autoFocus
-            selectionColor={colors.accent}
-            cursorColor={colors.accent}
+            {...focus.inputProps}
           >
             {showTokenHighlight ? (
               <Text>
                 {draftSegments.map((segment, index) => (
-                  <Text key={index} style={{ color: segment.token ? colors.primary : colors.ink }}>
+                  <Text key={index} style={segment.token ? styles.draftReference : styles.draftText}>
                     {segment.text}
                   </Text>
                 ))}
@@ -234,7 +223,7 @@ function ExpandedComposerContent({
                 triggerLightHaptic()
                 onStop()
               }}
-              style={({ pressed }) => [styles.stopButton, pressed && !stopping && styles.stopPressed, stopping && styles.sendDisabled]}
+              style={({ pressed }) => [styles.stopButton, pressed && !stopping && styles.stopPressed]}
             >
               {stopping ? (
                 <ActivityIndicator size="small" color={colors.onInverse} />
@@ -252,12 +241,12 @@ function ExpandedComposerContent({
                 onSubmit()
                 onClose()
               }}
-              style={({ pressed }) => [styles.sendButton, pressed && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
+              style={({ pressed }) => [styles.sendButton, pressed && !sendDisabled && styles.sendPressed, !sending && sendDisabled && styles.sendDisabled]}
             >
               {sending ? (
-                <ActivityIndicator size="small" color={colors.onInverse ?? colors.white} />
+                <ActivityIndicator size="small" color={colors.onPrimary ?? colors.white} />
               ) : (
-                <ArrowUp size={20} color={sendDisabled ? colors.subtle : (colors.onInverse ?? colors.white)} strokeWidth={2.4} />
+                <ArrowUp size={20} color={sendDisabled ? colors.subtle : (colors.onPrimary ?? colors.white)} strokeWidth={2.4} />
               )}
             </Pressable>
           )}

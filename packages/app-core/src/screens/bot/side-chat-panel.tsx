@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { ThemedTextInput } from '../../ui/themed-text-input'
 import { Plus, Send, Trash2, X } from 'lucide-react-native'
 import { strings as s } from '../../locales/i18n'
 import { objects, text, type BotObject } from '../../services/bot-catalog'
@@ -49,6 +50,7 @@ export function BotSideChatSheet({
   const activeChatId = activeChat ? text(activeChat.id) : undefined
   const entries = activeChat ? objects(activeChat.entries) : []
   const answering = entries.some(entry => text(entry.status) === 'answering')
+  const sendDisabled = busy || answering || questionDraft.trim().length === 0
 
   const handleCreateChat = async () => {
     if (busy) return
@@ -101,7 +103,12 @@ export function BotSideChatSheet({
               const title = text(objects(chat.entries)[0]?.question) || `${s.bots.sideChat} ${idx + 1}`
               return (
                 <View key={cid || idx} style={[localStyles.tabChip, selected && localStyles.tabChipActive]}>
-                  <Pressable onPress={() => setSelectedChatId(cid)} style={{ maxWidth: 160 }}>
+                  <Pressable
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    onPress={() => setSelectedChatId(cid)}
+                    style={{ maxWidth: 160 }}
+                  >
                     <Text numberOfLines={1} style={[localStyles.tabLabel, selected && localStyles.tabLabelActive]}>{title}</Text>
                   </Pressable>
                   <Pressable
@@ -111,7 +118,7 @@ export function BotSideChatSheet({
                     disabled={busy}
                     onPress={() => void handleCloseChat(cid)}
                   >
-                    <Trash2 size={13} color={selected ? colors.primary : colors.muted} />
+                    <Trash2 size={13} color={colors.muted} />
                   </Pressable>
                 </View>
               )
@@ -133,7 +140,7 @@ export function BotSideChatSheet({
                   {text(entry.answer) !== '' && <NativeMarkdown text={text(entry.answer)} />}
                   {isAnswering && (
                     <View style={styles.row}>
-                      <ActivityIndicator size="small" color={colors.primary} />
+                      <ActivityIndicator size="small" color={colors.muted} />
                       <Text style={[styles.muted, styles.grow]}>{s.bots.btwAnswering}</Text>
                       <Button
                         variant="quiet"
@@ -152,7 +159,7 @@ export function BotSideChatSheet({
         </ScrollView>
 
         <View style={localStyles.inputRow}>
-          <TextInput
+          <ThemedTextInput
             value={questionDraft}
             onChangeText={setQuestionDraft}
             placeholder={s.bots.askBot(botName)}
@@ -164,7 +171,8 @@ export function BotSideChatSheet({
           <IconButton
             label={s.bots.send}
             icon={Send}
-            disabled={busy || answering || questionDraft.trim().length === 0}
+            filled={!sendDisabled}
+            disabled={sendDisabled}
             onPress={() => void handleAsk()}
           />
         </View>
@@ -206,7 +214,7 @@ const createSideStyles = (colors: ThemeColors) =>
       color: colors.muted,
     },
     tabLabelActive: {
-      color: colors.primary,
+      color: colors.primaryStrong ?? colors.primary,
       fontWeight: '600',
     },
     body: {

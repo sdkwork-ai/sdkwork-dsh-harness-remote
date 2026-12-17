@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Modal, Platform, StyleSheet, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import WebView from 'react-native-webview'
-import { dshWebGrantSchema, type DshWebGrant } from '@dsh-remote/protocol'
+import { dshWebGrantSchema, type DshWebGrant } from '@ds-harness-remote/protocol'
 import { useAppStore } from '../state/store'
 import { ErrorBanner, TopBar } from '../ui/components'
 import { spacing } from '../ui/theme'
@@ -214,7 +214,7 @@ export function DshWebScreen({ rpc, hostName, onClose, port }: {
                 mixedContentMode="never"
               />}
               {!loaded && <View style={[StyleSheet.absoluteFill, styles.loading, { backgroundColor: colors.background }]}>
-                <ActivityIndicator color={colors.primary} />
+                <ActivityIndicator color={colors.muted} />
                 <Text style={{ color: colors.muted }} accessibilityLiveRegion="polite">{loadingMessage}</Text>
               </View>}
             </View>}

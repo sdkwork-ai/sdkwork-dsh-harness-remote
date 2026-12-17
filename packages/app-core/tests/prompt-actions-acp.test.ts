@@ -36,7 +36,7 @@ import { createSessionActions } from '../src/state/session-actions'
 import type { ChatItem, RemoteSession } from '../src/types'
 
 describe('prompt-actions ACP dispatch', () => {
-  it.each(['kimi', 'my-agent'] as const)(
+  it.each(['kimi', 'copilot', 'my-agent'] as const)(
     'routes sendMessage, stopSession, respondApproval, and respondQuestion through %s ACP client',
     async backend => {
       registerAcpBackendId('my-agent')
@@ -86,6 +86,7 @@ describe('prompt-actions ACP dispatch', () => {
         respond: vi.fn(async () => undefined),
       }
       const requireKimi = vi.fn(() => client)
+      const requireCopilot = vi.fn(() => client)
       const requireAcpBackend = vi.fn(() => client)
       const actions = createPromptActions({
         get: () => state as never,
@@ -93,9 +94,11 @@ describe('prompt-actions ACP dispatch', () => {
         runtime: {
           sessionLoadGeneration: 1,
           flushPendingMuxFrames: vi.fn(),
+          flushPendingCursorFrames: vi.fn(),
           ensureCursorStream: vi.fn(async () => undefined),
           connection: {
             requireKimi,
+            requireCopilot,
             requireAcpBackend,
           },
         } as never,
@@ -117,11 +120,17 @@ describe('prompt-actions ACP dispatch', () => {
 
       if (backend === 'kimi') {
         expect(requireKimi).toHaveBeenCalledTimes(4)
+        expect(requireCopilot).not.toHaveBeenCalled()
+        expect(requireAcpBackend).not.toHaveBeenCalled()
+      } else if (backend === 'copilot') {
+        expect(requireCopilot).toHaveBeenCalledTimes(4)
+        expect(requireKimi).not.toHaveBeenCalled()
         expect(requireAcpBackend).not.toHaveBeenCalled()
       } else {
         expect(requireAcpBackend).toHaveBeenCalledTimes(4)
         expect(requireAcpBackend).toHaveBeenCalledWith('my-agent')
         expect(requireKimi).not.toHaveBeenCalled()
+        expect(requireCopilot).not.toHaveBeenCalled()
       }
 
       // Issue #5: selectModel routes custom ACP and kimi through shared acpClientForBackend + selectAcpModel.
@@ -153,6 +162,7 @@ describe('prompt-actions ACP dispatch', () => {
           sessionLoadGeneration: 1,
           connection: {
             requireKimi: () => acpModelClient,
+            requireCopilot: () => acpModelClient,
             requireAcpBackend: () => acpModelClient,
           },
         } as never,
@@ -212,6 +222,7 @@ describe('prompt-actions ACP dispatch', () => {
         set,
         runtime: {
           flushPendingMuxFrames: vi.fn(),
+          flushPendingCursorFrames: vi.fn(),
           connection: {
             requireCursor: () => ({ respond }),
             requireCodex: () => ({ respond }),

@@ -1,6 +1,7 @@
+import { acpContentBlocks, acpReplyImages } from '@ds-harness-remote/protocol'
 import { Buffer } from 'node:buffer'
 import type { CursorAcpInbound } from './adapters/cursor-process.js'
-import { acpImageContent, parseAcpImage } from './image-content.js'
+import { acpOutputImages, acpImageContent, parseAcpImage } from './image-content.js'
 import { piToolResult } from './pi-tool-result.js'
 
 type Block = Record<string, unknown>
@@ -18,7 +19,7 @@ interface Tool {
   /** Emitted `tool/call` and its turn bucket so a later `tool_call_update` can settle `arguments`. */
   callEvent?: HistoryEventEnvelope
   callBucket?: TurnBucket
-  output: Array<{ type: string; text: string }>
+  output: Block[]
   outputBytes: number
   failed: boolean
   terminal: boolean
@@ -108,11 +109,13 @@ export class AcpHistoryAccumulator {
   private toolPendingBytes = 0
   private truncated = false
   private overflowed = false
+  private reachedPageEnd = false
 
   constructor(
     private readonly sessionId: string,
     private readonly provider: string,
     private readonly limits: AcpHistoryLimits = {},
+    private readonly beforeSeq?: number,
   ) {}
 
   /**
@@ -121,6 +124,7 @@ export class AcpHistoryAccumulator {
    */
   push(message: CursorAcpInbound): boolean {
     if (this.overflowed) return false
+    if (this.reachedPageEnd) return true
     const params = message.params as { sessionId?: string; update?: Record<string, any> } | undefined
     if (message.kind !== 'notification' || message.method !== 'session/update' || params?.sessionId !== this.sessionId) {
       return true
@@ -128,69 +132,29 @@ export class AcpHistoryAccumulator {
     const update = params.update
     if (!update) return true
     const kind = update.sessionUpdate
-    if (kind === 'user_message_chunk' || kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
-      const content = update.content
-      const isText = content?.type === 'text' && typeof content.text === 'string'
-      const isImage = kind === 'user_message_chunk' && content?.type === 'image' && typeof content.mimeType === 'string' && typeof content.data === 'string'
-      if (!isText && !isImage) return true
+    const thought = kind === 'agent_thought_chunk' || kind === 'agent_thought'
+    if (kind === 'user_message_chunk' || kind === 'agent_message_chunk' || kind === 'agent_message' || thought) {
       const role = kind === 'user_message_chunk' ? 'user' : 'assistant'
-      if (role === 'user' && this.pending?.role !== 'user') {
-        this.startNewTurn(true)
-      } else if (!this.turn) {
-        this.startNewTurn(false)
+      const raw = update.content ?? update.text
+      const blocks = typeof raw === 'string' ? [{ type: 'text', text: raw }] : acpContentBlocks(raw)
+      // Some adapters emit a non-chunk text snapshot after the deltas. Keep
+      // the original replay boundaries unless that snapshot carries images.
+      if (kind === 'agent_message' && !blocks.some(block => block.type === 'image')) return true
+      for (const block of blocks) {
+        if (!this.appendMessageBlock(role, block, thought)) return false
       }
-      if (this.pending && this.pending.role !== role) this.flushMessage()
-      this.flushTools()
-      if (role === 'assistant' && this.afterTools) {
-        this.pushEvent('step/end', { turn: this.turn, step: this.step })
-        this.step++
-        this.pushEvent('step/start', { turn: this.turn, step: this.step })
-        this.afterTools = false
-      }
-      this.pending ??= { role, content: [], bytes: MESSAGE_ENVELOPE_OVERHEAD_BYTES }
-      if (isImage) {
-        try {
-          const parsed = parseAcpImage(content)
-          const ext = parsed.mimeType === 'image/jpeg' ? 'jpg' : parsed.mimeType.slice(6)
-          const attachmentId = `agy-image:history-${this.sessionId}-${this.emittedCount}-${this.pending.content.length}.${ext}`
-          const block = {
-            ...acpImageContent(parsed, attachmentId),
-            mimeType: parsed.mimeType,
-          }
-          this.pending.content.push(block)
-          this.pending.bytes += Buffer.byteLength(JSON.stringify(block), 'utf8')
-        } catch {
-          const block = {
-            type: 'image',
-            mimeType: content.mimeType,
-            mediaType: content.mimeType,
-            data: content.data,
-          }
-          this.pending.content.push(block)
-          this.pending.bytes += Buffer.byteLength(content.data, 'utf8') + Buffer.byteLength(content.mimeType, 'utf8') + 64
-        }
-      } else {
-        const type = kind === 'agent_thought_chunk' ? 'reasoning' : 'text'
-        const previous = this.pending.content.at(-1)
-        const textBytes = Buffer.byteLength(content.text, 'utf8')
-        if (previous?.type === type && typeof previous.text === 'string') {
-          previous.text += content.text
-          this.pending.bytes += textBytes
-        } else {
-          this.pending.content.push({ type, text: content.text })
-          this.pending.bytes += textBytes + 32
-        }
-      }
-      return this.enforceLimits()
+      return true
     }
-    if ((kind === 'tool_call' || kind === 'tool_call_update') && typeof update.toolCallId === 'string') {
+    const toolCallId = update.toolCallId ?? update.callId
+    if ((kind === 'tool_call' || kind === 'tool_call_update') && typeof toolCallId === 'string') {
       this.flushMessage()
       if (!this.turn) this.startNewTurn(false)
+      if (this.reachedPageEnd) return true
       this.afterTools = true
-      let tool = this.tools.get(update.toolCallId)
+      let tool = this.tools.get(toolCallId)
       if (!tool) {
         tool = {
-          id: update.toolCallId,
+          id: toolCallId,
           name: typeof update.title === 'string' ? update.title : typeof update.name === 'string' ? update.name : 'tool',
           ...(typeof update.name === 'string' && update.name.length > 0 ? { toolName: update.name } : {}),
           input: undefined,
@@ -235,19 +199,23 @@ export class AcpHistoryAccumulator {
         tool.callEvent!.event.data = nextData
       }
       const decoded = piToolResult(update)
-      if (!decoded.content.length && update.rawOutput !== undefined) {
-        decoded.content.push({
+      const images = acpReplyImages(update)
+      const output: Block[] = [...decoded.content, ...acpOutputImages(images, `${this.nextId()}:${tool.id}`)]
+      if (!output.length && !images.length && update.rawOutput !== undefined) {
+        output.push({
           type: 'text',
           text: typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput),
         })
       }
-      if (decoded.content.length) {
+      if (output.length) {
+        // A terminal text/status update need not repeat previously delivered images.
+        if (!images.length) output.push(...tool.output.filter(block => block.type === 'image'))
         if (!tool.emitted) {
-          const nextOutputBytes = Buffer.byteLength(JSON.stringify(decoded.content), 'utf8')
+          const nextOutputBytes = Buffer.byteLength(JSON.stringify(output), 'utf8')
           this.toolPendingBytes += nextOutputBytes - tool.outputBytes
           tool.outputBytes = nextOutputBytes
         }
-        tool.output = decoded.content
+        tool.output = output
       }
       tool.failed ||= decoded.isError || update.status === 'failed'
       tool.terminal ||= update.status === 'completed' || update.status === 'failed'
@@ -258,19 +226,65 @@ export class AcpHistoryAccumulator {
     return true
   }
 
+  private appendMessageBlock(role: 'user' | 'assistant', content: Block, thought: boolean): boolean {
+    const text = content.type === 'text' && typeof content.text === 'string' ? content.text : undefined
+    let image: ReturnType<typeof parseAcpImage> | undefined
+    if (text === undefined) {
+      if (thought || content.type !== 'image' || typeof content.data !== 'string') return true
+      try { image = parseAcpImage(content) }
+      catch {
+        if (role !== 'user' || typeof content.mimeType !== 'string') return true
+      }
+    }
+    if (role === 'user' && this.pending?.role !== 'user') {
+      this.startNewTurn(true)
+    } else if (!this.turn) {
+      this.startNewTurn(false)
+    }
+    if (this.reachedPageEnd) return true
+    if (this.pending && this.pending.role !== role) this.flushMessage()
+    this.flushTools()
+    if (role === 'assistant' && this.afterTools) {
+      this.pushEvent('step/end', { turn: this.turn, step: this.step })
+      this.step++
+      this.pushEvent('step/start', { turn: this.turn, step: this.step })
+      this.afterTools = false
+    }
+    this.pending ??= { role, content: [], bytes: MESSAGE_ENVELOPE_OVERHEAD_BYTES }
+    if (text === undefined) {
+      const ext = image?.mimeType === 'image/jpeg' ? 'jpg' : image?.mimeType.slice(6)
+      const attachmentId = `agy-image:history-${this.sessionId}-${this.emittedCount}-${this.pending.content.length}.${ext}`
+      const block = image
+        ? { ...acpImageContent(image, attachmentId), mimeType: image.mimeType }
+        : { type: 'image', mimeType: content.mimeType, mediaType: content.mimeType, data: content.data }
+      this.pending.content.push(block)
+      this.pending.bytes += Buffer.byteLength(JSON.stringify(block), 'utf8')
+    } else {
+      const type = thought ? 'reasoning' : 'text'
+      const previous = this.pending.content.at(-1)
+      if (previous?.type === type && typeof previous.text === 'string') previous.text += text
+      else {
+        this.pending.content.push({ type, text })
+        this.pending.bytes += 32
+      }
+      this.pending.bytes += Buffer.byteLength(text, 'utf8')
+    }
+    return this.enforceLimits()
+  }
+
   /** Finalize any open turn, enforce limits on serialized output, and return retained events. */
   finish(): AcpHistoryResult {
     if (this.overflowed) {
       return { events: [], truncated: this.truncated, overflow: true }
     }
-    this.endTurn()
+    if (!this.reachedPageEnd) this.endTurn()
     if (!this.enforceLimits()) {
       return { events: [], truncated: this.truncated, overflow: true }
     }
     const events: HistoryEventEnvelope[] = []
     for (const bucket of this.completedTurns) events.push(...bucket.events)
     if (this.currentTurn) events.push(...this.currentTurn.events)
-    if (this.truncated) {
+    if (this.truncated && this.beforeSeq === undefined) {
       for (let i = 0; i < events.length; i += 1) {
         events[i]!.event.seq = i
       }
@@ -350,6 +364,12 @@ export class AcpHistoryAccumulator {
 
   private startNewTurn(resetStep: boolean): void {
     this.endTurn()
+    // Stop at a complete turn boundary so newer image-heavy turns cannot
+    // evict the requested page during replay. The gateway slices within it.
+    if (this.beforeSeq !== undefined && this.emittedCount >= this.beforeSeq) {
+      this.reachedPageEnd = true
+      return
+    }
     if (this.currentTurn && this.currentTurn.events.length > 0) {
       this.completedTurns.push(this.currentTurn)
       this.completedBytes += this.currentTurn.bytes

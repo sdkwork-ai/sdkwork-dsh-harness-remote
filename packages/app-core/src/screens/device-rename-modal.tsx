@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
-import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { KeyboardAvoidingView, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { ThemedTextInput } from '../ui/themed-text-input'
 import { X } from 'lucide-react-native'
-import { MAX_DEVICE_NAME_LENGTH } from '@dsh-remote/protocol'
+import { MAX_DEVICE_NAME_LENGTH } from '@ds-harness-remote/protocol'
 import { strings } from '../locales/i18n'
 import { useAppStore } from '../state/store'
 import type { RemoteDevice } from '../types'
@@ -59,7 +60,7 @@ export function DeviceRenameModal({ device, onClose }: { device: RemoteDevice; o
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
           >
-            <TextInput
+            <ThemedTextInput
               style={styles.input}
               accessibilityLabel={strings.devices.namePlaceholder}
               value={name}

@@ -4,7 +4,7 @@
 
 | 文档 | 用途 |
 | --- | --- |
-| [项目介绍](../README.zh.md)（[English](../README.md)） | 功能、下载和快速开始 |
+| [项目介绍](README.zh.md)（[English](../README.md) · [日本語](README.ja.md) · [Português](README.pt-BR.md)） | 功能、下载和快速开始 |
 | [插件安装](installation.zh.md)（[English](installation.md)） | profile、在线更新、CLI、Linux 服务与卸载 |
 | [TUI 组合包](../packages/tui/README.md) | 终端 profile 的 Remote Host 与账号入口 |
 | [版本兼容](compatibility.zh.md)（[English](compatibility.md)） | 当前基线、旧 Host 边界与平台限制 |
@@ -12,6 +12,7 @@
 | [HarmonyOS 客户端](harmony-client.md) | 原生客户端构建、签名、安全边界与验证 |
 | [iOS 构建与发布](ios-build-and-release.md)（[Xcode Cloud](ios-xcode-cloud.md)） | iOS 原生目录生成、CI 无签名校验与 Xcode Cloud 签名分发 |
 | [Remote Tools](remote-tools.md) | 本地 Harness 会话的远程工具注入开关 |
+| [模型共享](model-sharing.md) | 跨设备借出与借用模型的配置和安全边界 |
 | [隐私政策](PRIVACY.md) | Browser Launcher 的数据处理范围 |
 
 ## 后端与界面
@@ -38,7 +39,7 @@
 
 ## 维护
 
-- [贡献指南](../CONTRIBUTING.zh.md)（[English](../CONTRIBUTING.md)）：环境准备、构建与验证命令、多语言同步、PR 与安全上报规范。
+- [贡献指南](CONTRIBUTING.zh.md)（[English](../.github/CONTRIBUTING.md)）：环境准备、构建与验证命令、多语言同步、PR 与安全上报规范。
 - [TODO](TODO.md) 只保留待办与已知限制；版本变更写入 [CHANGELOG](CHANGELOG.md)。
 - 当前版本和依赖以各包 manifest、lockfile 与源码为准；发布状态以正式 Release 为准。
 - 协议变化同步 `protocol.md`、共享 schema 与消费端，不另建重复契约。

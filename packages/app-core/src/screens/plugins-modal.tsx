@@ -8,16 +8,16 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native'
+import { ThemedTextInput } from '../ui/themed-text-input'
 import { Alert } from '../ui/alert'
 import { Toggle } from '../ui/toggle'
 import { ArrowLeft, Check, ChevronRight, Copy, Download, Puzzle, RefreshCw, Smartphone, X } from 'lucide-react-native'
 import { SvgXml } from 'react-native-svg'
 import * as Clipboard from 'expo-clipboard'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import type { HarnessSettingsNamespace, HarnessSettingsPathOp } from '@dsh-remote/client-core'
+import type { HarnessSettingsNamespace, HarnessSettingsPathOp } from '@ds-harness-remote/client-core'
 import { strings } from '../locales/i18n'
 import {
   loadPluginInventory,
@@ -228,7 +228,7 @@ function PluginIcon({ icon, remote }: { icon?: string; remote: boolean }) {
   let glyph
   if (svg !== undefined) glyph = <SvgXml xml={svg} width={26} height={26} />
   else if (icon !== undefined && !icon.startsWith('data:image/svg')) glyph = <Image source={{ uri: icon }} style={styles.iconImage} />
-  else glyph = remote ? <Smartphone size={20} color={colors.primary} /> : <Puzzle size={20} color={colors.primary} />
+  else glyph = remote ? <Smartphone size={20} color={colors.muted} /> : <Puzzle size={20} color={colors.muted} />
   return <View style={styles.icon}>{glyph}</View>
 }
 
@@ -272,7 +272,7 @@ function BundleCard({ bundle, busy, first, onToggle, onOpen }: {
           )}
           {detail && bundle.remoteFeature !== undefined && (
             <View style={styles.featureBox}>
-              <Smartphone size={14} color={colors.primary} />
+              <Smartphone size={14} color={colors.muted} />
               <Text style={styles.featureText}>{bundle.remoteFeature}</Text>
             </View>
           )}
@@ -329,7 +329,7 @@ function InstallHint({ bundle }: { bundle: PluginBundleView }) {
   return (
     <View style={[styles.card, styles.hintCard]}>
       <View style={styles.titleRow}>
-        <Download size={16} color={colors.primary} />
+        <Download size={16} color={colors.muted} />
         <Text style={styles.cardTitle}>{upgrade ? strings.plugins.upgradeTitle : strings.plugins.installTitle}</Text>
       </View>
       <Text style={styles.cardDescription}>
@@ -529,7 +529,7 @@ function SettingsForm({ settings, writable, onSaved }: {
               )}
             </View>
             {(field.kind === 'number' || field.kind === 'string' || field.kind === 'string-list') && (
-              <TextInput
+              <ThemedTextInput
                 accessibilityLabel={fieldTitle}
                 value={String(draft[field.key] ?? '')}
                 editable={editable}
@@ -543,7 +543,8 @@ function SettingsForm({ settings, writable, onSaved }: {
                 autoCorrect={false}
                 placeholder={field.kind === 'string-list' ? strings.plugins.listHint : undefined}
                 placeholderTextColor={colors.subtle}
-                style={[styles.input, field.kind === 'string-list' && styles.inputMultiline, invalid === field.key && styles.inputInvalid]}
+                invalid={invalid === field.key}
+                style={[styles.input, field.kind === 'string-list' && styles.inputMultiline]}
               />
             )}
             {field.kind === 'number' && (
@@ -617,7 +618,7 @@ function createStyles(colors: ThemeColors) {
       flexDirection: 'row',
       gap: spacing.xs,
       alignItems: 'flex-start',
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       borderRadius: radius.lg,
       padding: spacing.md,
       marginTop: spacing.xs,
@@ -626,7 +627,7 @@ function createStyles(colors: ThemeColors) {
     metaWarning: { color: colors.warning },
     fieldLabel: { ...type.smallStrong, fontSize: 15, lineHeight: 20, fontWeight: '600', color: colors.ink },
     resetBtn: { alignItems: 'center', paddingVertical: spacing.sm },
-    hintCard: { backgroundColor: colors.primarySoft, borderColor: colors.primarySoft },
+    hintCard: { backgroundColor: colors.surfaceStrong, borderColor: colors.separator },
     copyRow: { gap: 4 },
     codeBox: {
       flexDirection: 'row',
@@ -665,7 +666,7 @@ function createStyles(colors: ThemeColors) {
       width: 42,
       height: 42,
       borderRadius: radius.md,
-      backgroundColor: colors.primarySoft,
+      backgroundColor: colors.surfaceStrong,
       alignItems: 'center',
       justifyContent: 'center',
     },
@@ -677,8 +678,8 @@ function createStyles(colors: ThemeColors) {
       fontSize: 12,
       lineHeight: 16,
       fontWeight: '600',
-      color: colors.primary,
-      backgroundColor: colors.primarySoft,
+      color: colors.muted,
+      backgroundColor: colors.surfaceStrong,
       paddingHorizontal: 8,
       paddingVertical: 2,
       borderRadius: radius.pill,
@@ -708,7 +709,6 @@ function createStyles(colors: ThemeColors) {
       backgroundColor: colors.surface,
     },
     inputMultiline: { minHeight: 80, textAlignVertical: 'top' },
-    inputInvalid: { borderColor: colors.danger },
     saveBtn: {
       backgroundColor: colors.primary,
       borderRadius: radius.pill,

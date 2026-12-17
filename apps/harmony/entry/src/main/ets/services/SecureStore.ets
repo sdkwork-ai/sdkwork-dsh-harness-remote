@@ -21,6 +21,8 @@ const LEGACY_PROFILES = 'dshremote.hostPins.v1.profiles';
 const LEGACY_PROFILE_OWNERS = 'dshremote.legacyProfileOwners';
 /** 会话输入草稿：{ sessionId: 文本 }，切会话/重开 App 都能接着写。 */
 const KEY_DRAFTS = 'dshremote.drafts.v1';
+/** 会话待发送引用：{ sessionId: string[] }，与草稿同步持久化。 */
+const KEY_DRAFT_QUOTES = 'dshremote.draftQuotes.v1';
 /** 本地提示词库（纯本地，不上报任何东西）。 */
 const KEY_PROMPTS = 'dshremote.prompts.v1';
 /** 会话收藏与最近访问：{ favorites: string[], recents: string[] }。 */
@@ -786,6 +788,49 @@ export class SecureStore {
     }
   }
 
+  /** 会话待发送引用：按 sessionId 存，不含任何凭据。 */
+  loadDraftQuotes(): Record<string, string[]> {
+    const raw: string = this.getSync(KEY_DRAFT_QUOTES, '');
+    if (raw.length === 0) {
+      return {};
+    }
+    const out: Record<string, string[]> = {};
+    try {
+      const parsed: Object | null = JSON.parse(raw) as Object | null;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return out;
+      }
+      const record: Record<string, Object> = parsed as Record<string, Object>;
+      for (const key of Object.keys(record)) {
+        const value: Object = record[key];
+        if (Array.isArray(value)) {
+          const items: string[] = [];
+          const list: Object[] = value as Object[];
+          for (let i: number = 0; i < list.length; i += 1) {
+            const entry: Object = list[i];
+            if (typeof entry === 'string' && entry.trim().length > 0) {
+              items.push(entry);
+            }
+          }
+          if (items.length > 0) {
+            out[key] = items;
+          }
+        }
+      }
+    } catch (error) {
+      logWarn('draft quotes parse failed');
+    }
+    return out;
+  }
+
+  saveDraftQuotes(draftQuotes: Record<string, string[]>): void {
+    try {
+      this.putSync(KEY_DRAFT_QUOTES, JSON.stringify(draftQuotes));
+    } catch (error) {
+      logWarn('draft quotes save failed');
+    }
+  }
+
   /** 提示词库：自定义条目，按顺序保存。 */
   loadPrompts(): string[] {
     const raw: string = this.getSync(KEY_PROMPTS, '');
@@ -886,11 +931,16 @@ export class SecureStore {
   }
 
   loadHostGateway(scope: string): string {
-    return this.getSync('hostGateway.v1.' + bytesToHex(sha256(utf8Encode(scope))), '');
+    const raw = this.getSync('hostGateway.v2.' + bytesToHex(sha256(utf8Encode(scope))), '');
+    const split = raw.indexOf('|');
+    if (split <= 0) return '';
+    const age = Date.now() - Number(raw.substring(0, split));
+    return age >= 0 && age < 5 * 60000 ? raw.substring(split + 1) : '';
   }
 
   async saveHostGateway(scope: string, origin: string): Promise<void> {
-    await this.putSync('hostGateway.v1.' + bytesToHex(sha256(utf8Encode(scope))), origin);
+    const value = origin === '' ? '' : Date.now().toString() + '|' + origin;
+    await this.putSync('hostGateway.v2.' + bytesToHex(sha256(utf8Encode(scope))), value);
   }
 
   saveLastHost(deviceId: string): void {

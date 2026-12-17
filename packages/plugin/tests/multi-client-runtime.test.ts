@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
-import { createRpcRequest, type LoopbackRead, type LoopbackWsRead, type RemoteMessage, type RpcErrorPayload, type RpcResponsePayload } from '@dsh-remote/protocol'
+import { createRpcRequest, type LoopbackRead, type LoopbackWsRead, type RemoteMessage, type RpcErrorPayload, type RpcResponsePayload } from '@ds-harness-remote/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import type { ResolvedConfig } from '../src/config.js'
@@ -285,6 +285,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
       const recovered = await describe()
       expect(recovered.some(value => value === 'harness.remote.v1' || value === 'harness.remote.v3')).toBe(true)
       expect(recovered).toContain('harness.remote.stream.transfer.v1')
+      expect(recovered).toContain('harness.remote.core03.v1')
     } finally { await runtime.close() }
   })
 
@@ -587,7 +588,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
     }
   })
 
-  it('keeps another Client WebSocket preview alive during connection replacement and closes sockets on Host shutdown', async () => {
+  it('isolates WebSocket previews across browser tabs and devices and closes sockets on Host shutdown', async () => {
     const server = createServer()
     const upstream = new WebSocketServer({ server })
     upstream.on('connection', socket => socket.on('message', (data, binary) => socket.send(data, { binary })))
@@ -609,12 +610,17 @@ describe('HostPluginRuntime multi-Client routing', () => {
       await peerRpc(desktop, open)
       const replacement = fakeChannel('connection-desktop-2', 'client-desktop')
       await runtime.acceptAuthenticatedPeer(replacement)
-      await vi.waitFor(() => expect(upstream.clients.size).toBe(1))
+      await peerRpc(replacement, open)
+      await vi.waitFor(() => expect(upstream.clients.size).toBe(3))
+      expect(await runtime.connections.closeConnection('connection-desktop')).toBe(true)
+      await vi.waitFor(() => expect(upstream.clients.size).toBe(2))
       await peerRpc(phone, { op: 'ws.send', id, data: Buffer.from('phone still connected').toString('base64'), binary: false })
       const echo = await peerRpc<LoopbackWsRead>(phone, { op: 'ws.read', id })
       expect(echo.closed).toBe(false)
       expect(echo.messages.map(message => Buffer.from(message.data, 'base64').toString())).toEqual(['phone still connected'])
-      await peerRpc(replacement, open)
+      await peerRpc(replacement, { op: 'ws.send', id, data: Buffer.from('tab').toString('base64'), binary: false })
+      const tabEcho = await peerRpc<LoopbackWsRead>(replacement, { op: 'ws.read', id })
+      expect(tabEcho.messages.map(message => Buffer.from(message.data, 'base64').toString())).toEqual(['tab'])
       await runtime.close()
       await vi.waitFor(() => expect(upstream.clients.size).toBe(0))
     } finally {
@@ -1319,6 +1325,7 @@ describe('HostPluginRuntime multi-Client routing', () => {
       desktop1.push(desktop1Req)
       await vi.waitFor(() => expect(fullScans).toBe(1))
 
+      expect(await runtime.connections.closeConnection('conn-desktop-1')).toBe(true)
       // Reconnect replaces desktop1 (disposing desktop1's peerGateway), while desktop2 joins the still-running Host scan.
       const desktop2 = fakeChannel('conn-desktop-2', 'client-desktop')
       await runtime.acceptAuthenticatedPeer(desktop2)
@@ -1413,6 +1420,149 @@ describe('HostPluginRuntime multi-Client routing', () => {
     expect(readOnlyPeers.length).toBeGreaterThanOrEqual(2)
     expect(readOnlyPeers.every(entry => entry.disposed)).toBe(true)
   })
+
+  it('advertises remote.session.list.archive-filter.v1 only when archivedSessionIds reader returns an array, defaults omitted archivedFilter to all across Relay and LAN for legacy clients, and shares one Host scan', async () => {
+    let fullScans = 0
+    const rootGateway: LocalTypertGateway = {
+      invoke: vi.fn(async () => undefined),
+      dispatch: vi.fn(async (endpoint: string, payload: unknown) => {
+        if (endpoint === 'session/list' && (payload as { args?: { __remoteCapabilityProbe?: boolean } }).args?.__remoteCapabilityProbe) {
+          return { ok: false as const, error: { code: 'gateway/arguments-invalid', message: 'Unknown argument', details: {} } }
+        }
+        if (endpoint === 'session/list') {
+          fullScans += 1
+          return {
+            ok: true as const,
+            value: {
+              items: [
+                {
+                  sessionId: 'active-1',
+                  updatedAt: 2,
+                  projections: { values: { title: 'Active', summary: 'Active summary' } },
+                },
+                {
+                  sessionId: 'arch-1',
+                  updatedAt: 1,
+                  projections: { values: { title: 'Archived', summary: 'Heavy archived summary' } },
+                },
+              ],
+            },
+          }
+        }
+        return { ok: true as const, value: {} }
+      }),
+      open: vi.fn(async () => (async function* () { return })()),
+      failure: vi.fn(() => ({ code: 'internal', message: 'failed', details: {} })),
+      supportsCarrier: true,
+    }
+
+    const sendRpc = async (channel: ReturnType<typeof fakeChannel>, method: string, params: unknown) => {
+      const request = createRpcRequest(method as never, params)
+      channel.push(request)
+      let response: RemoteMessage | undefined
+      await vi.waitFor(() => {
+        response = channel.sent().find(m => (m.type === 'rpc.response' || m.type === 'rpc.error')
+          && (m.payload as RpcResponsePayload | RpcErrorPayload).requestId === request.id)
+        expect(response).toBeDefined()
+      })
+      if (response!.type === 'rpc.error') throw response!.payload
+      return (response!.payload as RpcResponsePayload).result
+    }
+
+    const withoutReader = new HostPluginRuntime(config(), identities(), logger(), rootGateway)
+    const withReader = new HostPluginRuntime(
+      config(),
+      identities(),
+      logger(),
+      rootGateway,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => ['arch-1'],
+    )
+
+    try {
+      await withoutReader.start()
+      const c1 = fakeChannel('conn-no-reader', 'client-phone')
+      await withoutReader.acceptAuthenticatedPeer(c1)
+      const desc1 = await sendRpc(c1, 'harness.transport.describe', {}) as { capabilities: string[] }
+      expect(desc1.capabilities).not.toContain('remote.session.list.archive-filter.v1')
+
+      await withReader.start()
+      const relayPhone = fakeChannel('conn-relay', 'client-phone', 'Relay')
+      const lanDesktop = fakeChannel('conn-lan', 'client-desktop', 'LAN')
+      await withReader.acceptAuthenticatedPeer(relayPhone)
+      await withReader.acceptAuthenticatedPeer(lanDesktop)
+
+      const desc2 = await sendRpc(relayPhone, 'harness.transport.describe', {}) as { capabilities: string[] }
+      expect(desc2.capabilities).toContain('remote.session.list.archive-filter.v1')
+
+      const [relayLegacyRes, relayExplicitActiveRes, lanLegacyRes, lanExplicitActiveRes, archivedRes] = await Promise.all([
+        sendRpc(relayPhone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } }),
+        sendRpc(relayPhone, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} }, archivedFilter: 'active' }),
+        sendRpc(lanDesktop, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} } }),
+        sendRpc(lanDesktop, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} }, archivedFilter: 'active' }),
+        sendRpc(lanDesktop, 'harness.remote.call', { endpoint: 'session/list', payload: { args: {} }, archivedFilter: 'archived' }),
+      ])
+      expect(relayLegacyRes).toEqual({
+        ok: true,
+        value: {
+          items: [
+            {
+              sessionId: 'active-1',
+              title: 'Active',
+              updatedAt: 2,
+              projections: { values: { title: 'Active', summary: 'Active summary' } },
+            },
+            {
+              sessionId: 'arch-1',
+              title: 'Archived',
+              updatedAt: 1,
+              projections: { values: { title: 'Archived' } },
+            },
+          ],
+        },
+      })
+      expect(relayExplicitActiveRes).toEqual({
+        ok: true,
+        value: {
+          items: [
+            {
+              sessionId: 'active-1',
+              title: 'Active',
+              updatedAt: 2,
+              projections: { values: { title: 'Active', summary: 'Active summary' } },
+            },
+          ],
+        },
+      })
+      expect(lanLegacyRes).toEqual(relayLegacyRes)
+      expect(lanExplicitActiveRes).toEqual(relayExplicitActiveRes)
+      expect(archivedRes).toEqual({
+        ok: true,
+        value: {
+          items: [
+            {
+              sessionId: 'arch-1',
+              title: 'Archived',
+              updatedAt: 1,
+              projections: { values: { title: 'Archived' } },
+            },
+          ],
+        },
+      })
+      expect(fullScans).toBe(1)
+    } finally {
+      await withoutReader.close()
+      await withReader.close()
+    }
+  })
 })
 
 async function peerRpc<T = unknown>(channel: ReturnType<typeof fakeChannel>, params: unknown): Promise<T> {
@@ -1484,6 +1634,7 @@ function localGateway(): LocalTypertGateway {
 function fakeChannel(
   connectionId: string,
   peerDeviceId: string,
+  mode: AuthenticatedPeerChannel['mode'] = peerDeviceId === 'client-desktop' ? 'P2P' : 'LAN',
 ): AuthenticatedPeerChannel & { push(message: RemoteMessage): void; sent(): RemoteMessage[] } {
   let handler: (message: RemoteMessage) => void = () => undefined
   const sentMessages: RemoteMessage[] = []
@@ -1492,7 +1643,7 @@ function fakeChannel(
     security: { protocol: 'Noise_IK_25519_ChaChaPoly_SHA256', connectionId, membershipId: 'membership-1' },
     peerDeviceId,
     peerIdentityKey: `key-${peerDeviceId}`,
-    mode: peerDeviceId === 'client-desktop' ? 'P2P' : 'LAN',
+    mode,
     send,
     close: vi.fn(async () => undefined),
     onMessage: vi.fn(next => { handler = next; return () => { handler = () => undefined } }),
@@ -1503,6 +1654,7 @@ function fakeChannel(
 
 function config(): ResolvedConfig {
   return {
+    modelShare: { enabled: true },
     terminal: { enabled: false },
     httpServerAllowlist: [],
     sidebar: { entry: 'standard' },
