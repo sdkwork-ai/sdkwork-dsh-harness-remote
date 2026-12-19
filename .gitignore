@@ -42,3 +42,4 @@ temp/
 coverage/
 build/
 target/
+*.log
