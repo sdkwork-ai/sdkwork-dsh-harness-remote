@@ -225,6 +225,216 @@ describe('HostServerApi', () => {
     expect(JSON.stringify(logger.info.mock.calls)).not.toContain('iam-access-token')
   })
 
+  it('renews a rejected device refresh token from the in-memory SDKWork IAM session', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-renewal-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
+    })
+    const renewed = tokens({ accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token' })
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockResolvedValueOnce(json(renewed))
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const api = new HostServerApi(serverUrl, store, fetchMock, 'host', [], logger as unknown as SafeLogger)
+    api.bindIdentity(identity)
+    try {
+      api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      await expect(api.authenticate(identity)).resolves.toMatchObject({ accessToken: 'renewed-access-token' })
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/register',
+      ])
+      expect(fetchMock.mock.calls[0]?.[1]?.headers).not.toMatchObject({ Authorization: expect.any(String) })
+      const registerInit = fetchMock.mock.calls[1]?.[1]
+      expect(registerInit?.headers).toMatchObject({
+        Authorization: 'Bearer iam-auth-token',
+        'Access-Token': 'iam-access-token',
+      })
+      expect(JSON.parse(String(registerInit?.body))).toMatchObject({
+        v: 1,
+        device: { deviceId: identity.deviceId, identityKey: identity.publicKey, role: 'host' },
+      })
+      await expect(store.load(serverUrl, identity.deviceId)).resolves.toMatchObject({
+        authorizationMethod: 'iam_session',
+        accessToken: 'renewed-access-token',
+        refreshToken: 'renewed-refresh-token',
+      })
+      expect(logger.info).toHaveBeenCalledWith('device credentials renewed from the SDKWork IAM session',
+        expect.objectContaining({ phase: 'credential_refresh' }))
+      expect(JSON.stringify([...logger.info.mock.calls, ...logger.warn.mock.calls]))
+        .not.toMatch(/iam-auth-token|iam-access-token|refresh-token-value/)
+      expect(await readFile(join(directory, 'server-credentials.json.refresh-lock'), 'utf8')).toBe('DSH_REFRESH_LOCK_V2\n')
+    } finally { api.close() }
+  })
+
+  it('renews rejected credentials once when authentications race', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-renewal-race-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
+    })
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockResolvedValueOnce(json(tokens({ accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token' })))
+    const api = new HostServerApi(serverUrl, store, fetchMock)
+    api.bindIdentity(identity)
+    try {
+      api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      const [first, second] = await Promise.all([api.authenticate(identity), api.authenticate(identity)])
+      expect(first.accessToken).toBe('renewed-access-token')
+      expect(second.accessToken).toBe('renewed-access-token')
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/register',
+      ])
+    } finally { api.close() }
+  })
+
+  it('keeps the refresh rejection when the SDKWork IAM session is rejected too', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-renewal-rejected-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
+    })
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'iam session expired', 401))
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const api = new HostServerApi(serverUrl, store, fetchMock, 'host', [], logger as unknown as SafeLogger)
+    api.bindIdentity(identity)
+    try {
+      api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      await expect(api.authenticate(identity)).rejects.toMatchObject({
+        code: 'AUTH_INVALID', phase: 'credential_refresh', retryable: false, status: 401,
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(logger.warn).toHaveBeenCalledWith('device credential renewal rejected',
+        expect.objectContaining({ code: 'AUTH_INVALID', phase: 'credential_refresh' }))
+      expect(logger.warn).toHaveBeenCalledWith('device token refresh failed',
+        expect.objectContaining({ code: 'AUTH_INVALID', phase: 'credential_refresh' }))
+      await expect(store.load(serverUrl, identity.deviceId)).resolves.toMatchObject({
+        accessToken: 'access-token-value',
+        refreshToken: 'refresh-token-value',
+      })
+    } finally { api.close() }
+  })
+
+  it('renews an expired stored refresh token from the IAM session without posting it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-expired-token-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1, refreshTokenExpiresAt: Date.now() - 1 }),
+    })
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(json(tokens({
+      accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token',
+    })))
+    const api = new HostServerApi(serverUrl, store, fetchMock)
+    api.bindIdentity(identity)
+    try {
+      api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      await expect(api.authenticate(identity)).resolves.toMatchObject({ accessToken: 'renewed-access-token' })
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([serverUrl + '/app/v3/api/ai/devices/register'])
+      await expect(store.load(serverUrl, identity.deviceId)).resolves.toMatchObject({
+        accessToken: 'renewed-access-token',
+        refreshToken: 'renewed-refresh-token',
+      })
+    } finally { api.close() }
+  })
+
+  it('keeps a transient IAM renewal failure retryable after a rejected refresh', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-renewal-transient-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
+    })
+    const renewed = tokens({ accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token' })
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockResolvedValueOnce(json(renewed))
+    const api = new HostServerApi(serverUrl, store, fetchMock)
+    api.bindIdentity(identity)
+    try {
+      api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      await expect(api.authenticate(identity)).rejects.toMatchObject({
+        code: 'CONNECTION_FAILED', retryable: true,
+      })
+      await expect(store.load(serverUrl, identity.deviceId)).resolves.toMatchObject({
+        refreshToken: 'refresh-token-value',
+      })
+      await expect(api.authenticate(identity)).resolves.toMatchObject({ accessToken: 'renewed-access-token' })
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/register',
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/register',
+      ])
+    } finally { api.close() }
+  })
+
+  it('keeps a transient IAM renewal failure retryable after an expired refresh token', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-expired-transient-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1, refreshTokenExpiresAt: Date.now() - 1 }),
+    })
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(json(tokens({ accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token' })))
+    const api = new HostServerApi(serverUrl, store, fetchMock)
+    api.bindIdentity(identity)
+    try {
+      api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      await expect(api.authenticate(identity)).rejects.toMatchObject({
+        code: 'CONNECTION_FAILED', retryable: true,
+      })
+      await expect(api.authenticate(identity)).resolves.toMatchObject({ accessToken: 'renewed-access-token' })
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/register',
+        serverUrl + '/app/v3/api/ai/devices/register',
+      ])
+    } finally { api.close() }
+  })
+
   it('reports a directory refresh lock without making an authentication request', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-server-directory-lock-'))
     directories.push(directory)

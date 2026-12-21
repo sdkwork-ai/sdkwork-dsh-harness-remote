@@ -71996,6 +71996,13 @@ var HostServerApi = class {
             if (latest.accessTokenExpiresAt > Date.now() + 3e4) return latest;
             if (allowRecoveredRotation) return this.rotateCredentials(identity3, latest, epoch, false);
           }
+          if (this.hasIamSession()) {
+            try {
+              return await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
+            } catch (renewalError) {
+              if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError;
+            }
+          }
         }
         this.logger?.warn("device token refresh failed", {
           deviceId: shortId(identity3.deviceId),
@@ -72131,6 +72138,16 @@ var HostServerApi = class {
       let credentials = stored;
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 3e4) {
         if (stored.refreshTokenExpiresAt <= now) {
+          if (this.hasIamSession()) {
+            try {
+              credentials = await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
+              this.assertCredentialsEpoch(epoch);
+              this.credentials = credentials;
+              return credentials;
+            } catch (renewalError) {
+              if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError;
+            }
+          }
           this.logger?.warn("device token expired; re-authorization required", {
             deviceId: shortId(identity3.deviceId),
             code: "ACCOUNT_AUTH_REQUIRED",
@@ -72217,6 +72234,58 @@ var HostServerApi = class {
       throw error62;
     }
   }
+  /**
+   * Re-register this exact device identity from the in-memory SDKWork IAM
+   * session. The caller already holds the refresh lock, so the device pair is
+   * replaced atomically without taking the lock a second time.
+   *
+   * Only the IAM tokens already adopted through `setIamSession` are used; they
+   * stay in memory and never reach the log or the credential file.
+   */
+  async reenrollFromIamSessionWhileLocked(identity3, stored, epoch) {
+    const session2 = this.iamSession;
+    if (session2 === void 0) {
+      throw new ServerApiError("IAM_SESSION_REQUIRED", "Sign in through the application before authorizing this device.", false);
+    }
+    this.assertCredentialsEpoch(epoch);
+    const startedAt = Date.now();
+    try {
+      const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
+        method: "POST",
+        body: JSON.stringify({ v: 1, device: this.deviceDescriptor(identity3) })
+      }, void 0, void 0, {
+        Authorization: `Bearer ${session2.authToken}`,
+        "Access-Token": session2.accessToken
+      });
+      const validated = validateTokens(unwrapIamResponse(body));
+      this.assertCredentialsEpoch(epoch);
+      await this.store.requireIdentity(identity3.deviceId);
+      const saved = await this.saveEnrollmentWhileLocked(epoch, {
+        ...stored,
+        serverUrl: this.baseUrl,
+        deviceId: identity3.deviceId,
+        ...validated
+      });
+      this.logger?.info("device credentials renewed from the SDKWork IAM session", {
+        deviceId: shortId(identity3.deviceId),
+        role: this.role,
+        phase: "credential_refresh",
+        elapsedMs: Date.now() - startedAt
+      });
+      return saved;
+    } catch (error62) {
+      this.logger?.warn("device credential renewal rejected", {
+        deviceId: shortId(identity3.deviceId),
+        role: this.role,
+        code: error62 instanceof ServerApiError ? error62.code : "INTERNAL_ERROR",
+        ...error62 instanceof ServerApiError && error62.status !== void 0 ? { status: error62.status } : {},
+        retryable: error62 instanceof ServerApiError ? error62.retryable : false,
+        phase: "credential_refresh",
+        elapsedMs: Date.now() - startedAt
+      });
+      throw error62;
+    }
+  }
   deviceDescriptor(identity3) {
     return {
       deviceId: identity3.deviceId,
@@ -72254,6 +72323,7 @@ var HostServerApi = class {
       this.assertCredentialsEpoch(epoch);
     }
     this.credentials = saved;
+    return saved;
   }
   async request(path, init = {}, baseUrl = this.baseUrl) {
     const credentials = await this.authenticate();
@@ -72393,6 +72463,9 @@ var ServerApiError = class extends SafeCodedError {
     this.reason = reason;
   }
 };
+function isDefinitiveIamRenewalRejection(error62) {
+  return error62 instanceof ServerApiError && !error62.retryable && error62.code !== "CONNECTION_CLOSED";
+}
 function validateTokens(value) {
   const parsed = deviceTokenPairSchema.safeParse(value);
   if (!parsed.success) {
@@ -99900,6 +99973,7 @@ var ClientModeRuntime = class {
         role: "client",
         deviceId: this.identity === void 0 ? void 0 : shortId2(this.identity.deviceId)
       });
+      if (this.host !== void 0 && this.config.hostControl?.enabled !== false) await this.authorizeHostByDefault();
       return;
     }
     const client = await this.ensureIdentity();

@@ -589,6 +589,10 @@ export class ClientModeRuntime {
         role: 'client',
         deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
       })
+      // Fresh IAM tokens are the re-authorization boundary. Retry a local Host
+      // authorization that previously failed while the stored device
+      // credential was rejected, instead of leaving it disabled until restart.
+      if (this.host !== undefined && this.config.hostControl?.enabled !== false) await this.authorizeHostByDefault()
       return
     }
     const client = await this.ensureIdentity()

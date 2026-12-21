@@ -534,6 +534,24 @@ export class HostServerApi {
             if (latest.accessTokenExpiresAt > Date.now() + 30_000) return latest
             if (allowRecoveredRotation) return this.rotateCredentials(identity, latest, epoch, false)
           }
+          // The device authority keeps issued tokens in memory and retires a
+          // refresh token as soon as it is redeemed, so a rejected refresh
+          // token cannot be recovered from disk. The embedding application's
+          // verified IAM session is the re-authorization boundary: register
+          // this exact device identity with it again to retire the rejected
+          // pair and obtain a fresh one, instead of stranding the Host.
+          if (this.hasIamSession()) {
+            try {
+              return await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
+            } catch (renewalError) {
+              // A definitive refusal of the renewal (for example the IAM
+              // session itself is no longer accepted) keeps the refresh
+              // rejection as the reported failure. A transient or local
+              // failure must surface as-is so the reconnect loop retries
+              // instead of treating it as a terminal authorization failure.
+              if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError
+            }
+          }
         }
         this.logger?.warn('device token refresh failed', {
           deviceId: shortId(identity.deviceId),
@@ -696,6 +714,18 @@ export class HostServerApi {
       let credentials = stored
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 30_000) {
         if (stored.refreshTokenExpiresAt <= now) {
+          if (this.hasIamSession()) {
+            try {
+              credentials = await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
+              this.assertCredentialsEpoch(epoch)
+              this.credentials = credentials
+              return credentials
+            } catch (renewalError) {
+              // Fall through to the expired-refresh-token report only for a
+              // definitive refusal; transient failures stay retryable.
+              if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError
+            }
+          }
           this.logger?.warn('device token expired; re-authorization required', {
             deviceId: shortId(identity.deviceId),
             code: 'ACCOUNT_AUTH_REQUIRED',
@@ -786,6 +816,63 @@ export class HostServerApi {
     }
   }
 
+  /**
+   * Re-register this exact device identity from the in-memory SDKWork IAM
+   * session. The caller already holds the refresh lock, so the device pair is
+   * replaced atomically without taking the lock a second time.
+   *
+   * Only the IAM tokens already adopted through `setIamSession` are used; they
+   * stay in memory and never reach the log or the credential file.
+   */
+  private async reenrollFromIamSessionWhileLocked(
+    identity: HostIdentity,
+    stored: ServerCredentials,
+    epoch: number,
+  ): Promise<ServerCredentials> {
+    const session = this.iamSession
+    if (session === undefined) {
+      throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
+    }
+    this.assertCredentialsEpoch(epoch)
+    const startedAt = Date.now()
+    try {
+      const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/register`, {
+        method: 'POST',
+        body: JSON.stringify({ v: 1, device: this.deviceDescriptor(identity) }),
+      }, undefined, undefined, {
+        Authorization: `Bearer ${session.authToken}`,
+        'Access-Token': session.accessToken,
+      })
+      const validated = validateTokens(unwrapIamResponse<unknown>(body))
+      this.assertCredentialsEpoch(epoch)
+      await this.store.requireIdentity(identity.deviceId)
+      const saved = await this.saveEnrollmentWhileLocked(epoch, {
+        ...stored,
+        serverUrl: this.baseUrl,
+        deviceId: identity.deviceId,
+        ...validated,
+      })
+      this.logger?.info('device credentials renewed from the SDKWork IAM session', {
+        deviceId: shortId(identity.deviceId),
+        role: this.role,
+        phase: 'credential_refresh',
+        elapsedMs: Date.now() - startedAt,
+      })
+      return saved
+    } catch (error) {
+      this.logger?.warn('device credential renewal rejected', {
+        deviceId: shortId(identity.deviceId),
+        role: this.role,
+        code: error instanceof ServerApiError ? error.code : 'INTERNAL_ERROR',
+        ...(error instanceof ServerApiError && error.status !== undefined ? { status: error.status } : {}),
+        retryable: error instanceof ServerApiError ? error.retryable : false,
+        phase: 'credential_refresh',
+        elapsedMs: Date.now() - startedAt,
+      })
+      throw error
+    }
+  }
+
   private deviceDescriptor(identity: HostIdentity): Record<string, unknown> {
     return {
       deviceId: identity.deviceId,
@@ -827,13 +914,14 @@ export class HostServerApi {
     })
   }
 
-  private async saveEnrollmentWhileLocked(epoch: number, record: Omit<ServerCredentials, 'schemaVersion'>, keepPairing = false): Promise<void> {
+  private async saveEnrollmentWhileLocked(epoch: number, record: Omit<ServerCredentials, 'schemaVersion'>, keepPairing = false): Promise<ServerCredentials> {
     const saved = await this.store.save(record, keepPairing)
     if (epoch !== this.credentialsEpoch) {
       await this.store.clearWhileLocked()
       this.assertCredentialsEpoch(epoch)
     }
     this.credentials = saved
+    return saved
   }
 
   private async request<TResult>(path: string, init: RequestInit = {}, baseUrl = this.baseUrl): Promise<TResult> {
@@ -1001,6 +1089,15 @@ export class ServerApiError extends SafeCodedError {
     readonly phase?: 'credential_lookup' | 'credential_refresh',
     readonly reason?: CredentialLookupFailure | 'refresh_token_expired' | 'http_error' | 'invalid_json' | 'invalid_error_envelope' | 'timeout' | 'network_error',
   ) { super(code, message) }
+}
+
+/**
+ * Whether a failed IAM-session renewal is a definitive refusal of the new
+ * credential (the original refresh failure remains the answer) rather than a
+ * transient or local failure that the reconnect loop must keep retrying.
+ */
+function isDefinitiveIamRenewalRejection(error: unknown): boolean {
+  return error instanceof ServerApiError && !error.retryable && error.code !== 'CONNECTION_CLOSED'
 }
 
 function validateTokens(value: unknown): TokenPair {

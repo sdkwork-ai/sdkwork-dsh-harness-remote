@@ -47,6 +47,74 @@ class FakeWebSocket {
 }
 
 describe('HostServerConnection', () => {
+  it('renews rejected device credentials from the IAM session and comes online', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-control-iam-renewal-'))
+    const serverUrl = 'https://api.birdcoder.com'
+    const identity: HostIdentity = {
+      schemaVersion: 1,
+      deviceId: '0198a2d0-0000-7000-8000-000000000011',
+      name: 'Test Host',
+      fingerprint: '0000 0000 0000',
+      ...generateKeyPair(new Uint8Array(32).fill(17)),
+    }
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      accessToken: 'expired-access-token',
+      accessTokenExpiresAt: Date.now() - 1,
+      refreshToken: 'stale-refresh-token',
+      refreshTokenExpiresAt: Date.now() + 86_400_000,
+    })
+    const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+    const rejected = (code: string, message: string, status: number) => reply({
+      error: { code, message, retryable: false },
+    }, status)
+    const renewed = {
+      accessToken: 'renewed-access-token',
+      accessTokenExpiresAt: Date.now() + 3_600_000,
+      refreshToken: 'renewed-refresh-token',
+      refreshTokenExpiresAt: Date.now() + 86_400_000,
+    }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(rejected('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockResolvedValueOnce(reply(renewed))
+      .mockResolvedValueOnce(rejected('NOT_FOUND', 'no gateway route', 404))
+    const api = new HostServerApi(serverUrl, store, fetcher, 'host', [], logger())
+    api.bindIdentity(identity)
+    api.setIamSession({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+    const sockets: FakeWebSocket[] = []
+    const open = vi.fn(() => { const socket = new FakeWebSocket(); sockets.push(socket); return socket })
+    const server = new HostServerConnection({ ...config(), reconnect: { enabled: true, maxDelayMs: 1, initialDelayMs: 1, jitter: 0 } },
+      identity, { trustedPeer: vi.fn() } as unknown as IdentityStore, api,
+      { close: async () => {} } as unknown as ConnectionController, logger(), open)
+    try {
+      server.start()
+      await vi.waitFor(() => expect(sockets).toHaveLength(1))
+      expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/register',
+        serverUrl + '/api/v1/routing/host',
+      ])
+      expect(server.lastError()).toBeUndefined()
+      sockets[0]!.open()
+      sockets[0]!.receive(createControlFrame('hello.ack', helloAck('control-renewal')))
+      await vi.waitFor(() => expect(server.isOnline()).toBe(true))
+      expect(JSON.parse(sockets[0]!.sent[0]!).payload.accessToken).toBe('renewed-access-token')
+      await expect(store.load(serverUrl, identity.deviceId)).resolves.toMatchObject({
+        accessToken: 'renewed-access-token',
+        refreshToken: 'renewed-refresh-token',
+      })
+    } finally {
+      await server.stop()
+      api.close()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it('rediscovers before reconnecting and follows a changed assignment with the same identity', async () => {
     const primary = 'https://api-test.birdcoder.com'
     const discover = vi.fn().mockResolvedValueOnce('https://api-test-pro.birdcoder.com').mockResolvedValueOnce(undefined)

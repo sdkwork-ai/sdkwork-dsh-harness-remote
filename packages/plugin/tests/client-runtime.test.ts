@@ -1938,6 +1938,54 @@ describe('ClientModeRuntime Host account control', () => {
       await runtime.close()
     }
   })
+
+  it('retries local Host authorization when fresh IAM tokens arrive for an already authorized client', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-client-host-retry-'))
+    directories.push(directory)
+    const authenticate = vi.fn(async () => ({ accessToken: 'client-access-token', account: 'user@example.com' }))
+    const authorizeHostAsOwned = vi.fn()
+      .mockRejectedValueOnce(new ServerApiError('AUTH_INVALID', 'stale client credential', false, 401))
+      .mockResolvedValueOnce({ method: 'owned_device' })
+    const host = {
+      hostStatus: vi.fn(() => ({
+        configured: true,
+        online: false,
+        reconnecting: false,
+        authorized: false,
+        accountRequired: true,
+      })),
+      hasStoredAuthorization: vi.fn(async () => true),
+      authorizeHostAsOwned,
+    } as unknown as HostAuthorizationControl
+    const server = {
+      bindIdentity: vi.fn(),
+      authenticate,
+      hasStoredAuthorization: vi.fn(async () => true),
+      setIamSession: vi.fn(),
+    } as unknown as ClientServerApi
+    const runtime = new ClientModeRuntime(
+      { ...config(), hostControl: { enabled: true } },
+      new IdentityStore({ directory }),
+      server,
+      gateway(),
+      logger(),
+      host,
+    )
+    await runtime.start()
+    try {
+      expect(authenticate).toHaveBeenCalledTimes(1)
+      expect(authorizeHostAsOwned).toHaveBeenCalledTimes(1)
+      await runtime.adoptSdkworkTokens({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      expect(server.setIamSession).toHaveBeenCalledWith({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      expect(authenticate).toHaveBeenCalledTimes(2)
+      expect(authorizeHostAsOwned).toHaveBeenCalledTimes(2)
+      expect(authorizeHostAsOwned).toHaveBeenLastCalledWith(
+        'client-access-token', 'user@example.com', expect.objectContaining({ refresh: expect.any(Function) }),
+      )
+    } finally {
+      await runtime.close()
+    }
+  })
 })
 
 function config(): ResolvedConfig {
