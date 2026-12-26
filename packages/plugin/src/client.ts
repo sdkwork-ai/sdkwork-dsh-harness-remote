@@ -12,7 +12,7 @@
  * device token pair. The IAM tokens are never persisted and never rendered.
  */
 import { installRemoteUploadCarrier, type UploadService } from './remote-upload-client.js'
-import { ControlRouteUnavailableError, coalesceControlReads, unwrapControlResult } from './client/control-result.js'
+import { ControlRouteUnavailableError, classifyIamForwardFailure, coalesceControlReads, unwrapControlResult } from './client/control-result.js'
 import type { ControlResult, RemoteStatus, SessionsClientServiceLike } from './client/types.js'
 import { CONTROL_RPC_PREFIX, STATUS_STREAM_PATH } from './control-route.js'
 import { createPluginRouteCatalogGuard, createPluginRouteFetch } from './plugin-route-client.js'
@@ -215,17 +215,24 @@ window.__ModuleLoader__.load({
             await control('account.tokens.set', tokens ?? { clear: true })
             log.info('IAM session forwarded', { authenticated: tokens !== undefined })
           } catch (reason) {
-            // The control route is not up yet (or already gone). Keep the last
-            // observed key so the next tick retries the same snapshot.
-            lastKey = '\u0000'
-            const code = reason instanceof Error && 'code' in reason && typeof reason.code === 'string'
-              ? reason.code
-              : reason instanceof ControlRouteUnavailableError ? 'CONTROL_ROUTE_UNAVAILABLE' : 'UNKNOWN'
-            log.warn('IAM session forward failed; retrying', {
-              code,
-              retryable: true,
-              retryInMs: tokenSyncIntervalMs,
-            })
+            const policy = classifyIamForwardFailure(reason)
+            if (policy.replaySnapshot) {
+              // The control route is not up yet (or a transient failure). Keep
+              // the sentinel so the next tick retries the same snapshot.
+              lastKey = '\u0000'
+              log.warn('IAM session forward failed; retrying', {
+                code: policy.code,
+                retryable: true,
+                retryInMs: tokenSyncIntervalMs,
+              })
+            } else {
+              // A definitive rejection from the Host (e.g. `AUTH_INVALID` from
+              // the device authority, `details.retryable === false`) cannot
+              // become valid by replaying the same IAM token pair. Keep `lastKey`
+              // so this snapshot is not replayed until the embedding app's
+              // TokenManager actually rotates the session.
+              log.warn('IAM session forward rejected', { code: policy.code, retryable: false })
+            }
           } finally {
             pushing = false
           }

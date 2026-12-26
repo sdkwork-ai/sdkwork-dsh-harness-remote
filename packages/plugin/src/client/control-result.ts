@@ -25,6 +25,29 @@ export function isNonRetryableControlError(reason: unknown): boolean {
   return typeof details === 'object' && details !== null && (details as { retryable?: unknown }).retryable === false
 }
 
+/** Decision for a failed IAM session hand-off to the Host control route. */
+export interface IamForwardFailurePolicy {
+  code: string
+  retryable: boolean
+  /** Whether the same token snapshot should be replayed on the next tick. */
+  replaySnapshot: boolean
+}
+
+/**
+ * A definitive rejection from the Host (e.g. `AUTH_INVALID` from the device
+ * authority, `details.retryable === false`) cannot become valid by replaying
+ * the same IAM token pair. Only a fresh token snapshot from the embedding app's
+ * TokenManager is worth another attempt. Transient control-route failures and
+ * unclassified errors still replay the same snapshot on the next tick.
+ */
+export function classifyIamForwardFailure(reason: unknown): IamForwardFailurePolicy {
+  const code = reason instanceof Error && 'code' in reason && typeof reason.code === 'string'
+    ? reason.code
+    : reason instanceof ControlRouteUnavailableError ? 'CONTROL_ROUTE_UNAVAILABLE' : 'UNKNOWN'
+  const retryable = !isNonRetryableControlError(reason)
+  return { code, retryable, replaySnapshot: retryable }
+}
+
 /** Share one in-flight promise per key and forget it once settled. */
 export function coalesceControlReads(): <T>(key: string | undefined, run: () => Promise<T>) => Promise<T> {
   const inFlight = new Map<string, Promise<unknown>>()
