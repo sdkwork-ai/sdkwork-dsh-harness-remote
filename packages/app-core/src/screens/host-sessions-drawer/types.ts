@@ -1,5 +1,5 @@
 import type { MutableRefObject, RefObject } from 'react'
-import type { View } from 'react-native'
+import type { Animated, View } from 'react-native'
 import type { AgentBackend, RemoteSession, WorkspaceView } from '../../types'
 import type { strings } from '../../locales/i18n'
 import type { StoreGate } from '../../lib/gated-store'
@@ -43,6 +43,23 @@ export const HARNESS_OPTIONS: HarnessOption[] = [
   { value: 'pi', name: 'Pi' },
 ]
 
+export interface OverlayDrawerMotionController {
+  /** Normalized progress in [0, 1] (0 = closed, 1 = open). */
+  progress: Animated.Value
+  getProgress: () => number
+  setProgress: (next: number) => void
+  stopAnimation: () => void
+  animateTo: (
+    toValue: number,
+    options: { duration: number; easing?: (value: number) => number },
+    onComplete?: (finished: boolean) => void,
+  ) => number
+  currentAnimSeq: () => number
+  markOpenTransitionActive: () => void
+  claimOpenTransition: () => boolean
+  clearOpenTransitionActive: () => void
+}
+
 export interface HostSessionsDrawerProps {
   onClose: () => void
   onOpenWorkspaces?: () => void
@@ -69,7 +86,7 @@ export interface HostSessionsDrawerProps {
   /** 由 ChatScreen 统一协调硬件返回键顺序。 */
   backRef?: MutableRefObject<(() => boolean) | undefined>
   /** 由 ChatScreen 触发常驻 overlay 抽屉的平滑关闭动画。 */
-  closeRef?: MutableRefObject<((options?: { withHaptic?: boolean; force?: boolean }) => void) | undefined>
+  closeRef?: MutableRefObject<((options?: { force?: boolean }) => void) | undefined>
   /** 冷启动点选当前会话等显式动作时，同步解锁外层 dismissible 状态。 */
   onUnlockDismissible?: () => void
   /**
@@ -78,6 +95,10 @@ export interface HostSessionsDrawerProps {
    * 退化为纯 scrim）。inline 分栏模式没有背景层，应传 undefined。
    */
   backdropBlurTarget?: RefObject<View | null>
+  /** Shared native-driver drawer motion controller so chat pane and drawer move in lockstep. */
+  motionController?: OverlayDrawerMotionController
+  /** True while an interactive open drag or its snap/settle animation is in flight. */
+  draggingOpen?: boolean
 }
 
 export type DrawerStyles = ReturnType<typeof createStyles>
@@ -121,7 +142,7 @@ export interface HostSessionsDrawerBodyProps {
   onOpenAbout?: () => void
   onBotModeChange?: (botMode: boolean) => void
   onSelectBot?: (botId: string) => void
-  smoothClose: (withHaptic?: boolean, force?: boolean, unlockOnComplete?: boolean) => void
+  smoothClose: (force?: boolean, unlockOnComplete?: boolean) => void
   releaseFreeze: () => void
   resetRef: RefObject<(() => void) | undefined>
   backOverlayRef: RefObject<(() => boolean) | undefined>

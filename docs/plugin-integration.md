@@ -51,7 +51,13 @@ WebSocket: wss://{serverHost}/ws/v1/connect
 
 切换 Server 时，不得把旧 Server 的账号 token、设备 token、deviceId 或账号授权状态发送给新 Server。建议按规范化后的 `serverUrl` 隔离本地凭证和设备身份。
 
-Host 在缓存未命中时向配置的 `serverUrl` 请求 `GET /api/v1/routing/host`，附带 `X-DSH-Shared-Gateway: 1` 表示支持共享节点。Client 按目标 Host 查询 `GET /api/v1/routing/hosts/{id}`。普通和 Pro 线路均使用 Server 下发的地址。跨站网关需要 HTTPS 和同主机、同端口的 WSS 路径 `/ws/v1/connect`。普通线路可带 `gatewayId`，客户端不根据 ID 推导域名。旧版普通线路省略端点时沿用配置地址。Host 按 Server 和设备在本地保存已验证的地址，忽略只有线路类型的旧缓存。桌面 Client 在当前身份的内存中按 Host 保存。两种线路都缓存 5 分钟，命中不续期。收到 `1013 / rediscover gateway` 或握手失败时清除相应缓存，下一次建连重新发现。控制 WebSocket 和该连接的 TURN 凭据请求使用选中的 Gateway。身份、注册、设备查询及凭据刷新仍归属原 Server。线路改变后重新建立会话，旧 Gateway 的恢复票据仅可在原线路使用。
+Host 在缓存未命中时向配置的 `serverUrl` 请求 `GET /api/v1/routing/host`，附带 `X-DSH-Shared-Gateway: 1` 表示支持共享节点。Client 按目标 Host 查询 `GET /api/v1/routing/hosts/{id}`。普通和 Pro 线路均使用 Server 下发的地址。跨站网关需要 HTTPS 和同主机、同端口的 WSS 路径 `/ws/v1/connect`。普通线路可带 `gatewayId`，客户端不根据 ID 推导域名。旧版普通线路省略端点时沿用配置地址。Host 按 Server 和设备在本地保存已验证的地址，忽略只有线路类型的旧缓存。桌面 Client 在当前身份的内存中按 Host 保存。两种线路都缓存 5 分钟，命中不续期。
+
+Host 在 WebSocket 建连超时、网关不可达或收到 `1013 / rediscover gateway` 时使旧地址失效。即使删除本地缓存失败，当前进程也会跳过旧记录，直到成功保存新地址。认证刷新、恢复票据被拒、身份替换和限流本身不触发 Host 重新发现。已上线的 Host 断线后，首次自动重连若命中同一网关的缓存，Upgrade 超时为 10 秒。首次启动或重新发现后仍为 30 秒，Upgrade 成功后另给 hello 10 秒。
+
+桌面 Client 建连时收到精确的 `1013 / rediscover gateway` 会结束该地址上的候选连接，清除对应 Host 的缓存。普通 ICE 协商失败仍按原有顺序尝试其他传输。Host 和桌面 Client 的自动重连均保留原有随机退避。
+
+控制 WebSocket 和该连接的 TURN 凭据请求使用选中的 Gateway。身份、注册、设备查询及凭据刷新仍归属原 Server。线路改变后重新建立会话，旧 Gateway 的恢复票据仅可在原线路使用。
 
 ## 3. 账号登录
 
@@ -295,6 +301,57 @@ owner 的设备或其他 Server 签发的 token。
 Host 与 Remote 必须使用不同 deviceId 和 identity key。Remote 主机列表应排除本机 Host
 deviceId，避免用户把当前 Harness 连接回自身。
 
+### 5.5 已有设备的重新授权（不新建登记）
+
+设备 refresh token 过期后，普通账号登录默认会走 §5.1 注册流程；若 Server 已丢失该设备记录
+（例如恢复旧备份），该流程会静默登记一个新设备，或对已撤销设备轮换本地身份，破坏其他客户端
+固定的 Host 公钥。需要「只续期这个已有身份，否则停止」时使用独立接口：
+
+```http
+POST /api/v1/devices/reauthorize
+Authorization: Bearer <accountToken>
+Content-Type: application/json
+
+{
+  "v": 1,
+  "device": {
+    "deviceId": "0198...",
+    "name": "Headless Linux Host",
+    "role": "host",
+    "platform": "linux",
+    "identityKey": "base64url-x25519-public-key",
+    "clientVersion": "0.6.12"
+  }
+}
+```
+
+该接口只接受已存在、未撤销且 `deviceId` / `role` / `identityKey` 完全匹配的记录；缺失返回
+`404 DEVICE_NOT_FOUND`，已撤销返回 `403 DEVICE_REVOKED`，不匹配返回
+`409 PEER_IDENTITY_MISMATCH`，成功响应与 §5.1 相同并保留原身份。插件必须 fail-closed：
+Server 返回 `404 METHOD_NOT_FOUND`（旧版 Server）或代理的非协议 404 时报告
+`REAUTHORIZE_UNSUPPORTED`，不得回退调用 `/api/v1/devices/register`，也不得修改本地
+`device.json` / `device.key`。
+
+无头 Host 可在本机使用 CLI 交互式重新授权（密码输入不回显，支持两步验证）：
+
+```bash
+DSH_REMOTE_SERVER=https://remote.example.com \
+  ds-harness-remote reauthorize --email owner@example.com
+```
+
+支持 OAuth 扫码登录的 Server 也可用二维码重新授权已有身份（不会回退普通注册或轮换密钥）：
+
+```bash
+DSH_REMOTE_SERVER=https://dsh.r2049.cn \
+  ds-harness-remote reauthorize --qr [provider]
+```
+
+CLI 只读取已有身份（`IdentityStore.loadExisting()`）；身份文件不存在或损坏时直接失败，不会
+创建新身份。受限配对设备仍需使用原配对流程。成功后凭据经 `ServerCredentialStore` 加锁写入。
+两步验证或扫码期间若其他进程更新了授权，本次续期停止，避免覆盖新凭据。已开启自动重连的 Host
+若因 `ACCOUNT_AUTH_REQUIRED`、`AUTH_INVALID` 或 `TOKEN_EXPIRED` 暂停重连，会在检测到新凭据后
+恢复上线。`4003 CONNECTION_REPLACED` 仍停止自动抢占。
+
 ## 6. 凭证保存和刷新
 
 建议按以下结构保存，字段名仅供参考：
@@ -337,7 +394,9 @@ Plugin 返回 `SERVER_CREDENTIALS_BUSY`。进程状态不明时，Plugin 保留 
 如果旧版在 `server-credentials.json.refresh-lock` 路径留下目录，Plugin 会报告
 `SERVER_CREDENTIALS_LOCK_DIRECTORY`。先停止所有 Harness 实例，确认没有进程仍在使用该目录，
 再将这一个旧锁目录移到凭据目录之外，重启 Host。正常的 V2 标记文件和凭据文件应保留。
-无法创建硬链接时，Plugin 返回 `SERVER_CREDENTIALS_LOCK_UNSUPPORTED`，停止自动重连。若文件系统支持硬链接，检查目录写权限后可手动重连。若 `DSH_HOME` 位于 HMFS/HMDFS 等无法创建硬链接或无法保留 `0600` 文件权限的文件系统，可通过 `DSH_REMOTE_STORAGE_HOME` 给 Remote 单独指定存储位置。
+Android / Termux 上，若 SELinux 拒绝创建硬链接（`EACCES` 或 `EPERM`），Plugin 会用 `wx` 排他创建 `0600` 占位文件，再原子重命名发布完整记录。其他进程等待占位完成，不按时间抢锁。若进程在发布 V2 标记前退出并留下空标记，须先停止所有 Harness 实例，再移走该空标记。
+
+其他平台无法创建硬链接时，Plugin 返回 `SERVER_CREDENTIALS_LOCK_UNSUPPORTED`，停止自动重连。若文件系统支持硬链接，检查目录写权限后可手动重连。若 `DSH_HOME` 位于 HMFS/HMDFS 等无法创建硬链接或无法保留 `0600` 文件权限的文件系统，可通过 `DSH_REMOTE_STORAGE_HOME` 给 Remote 单独指定存储位置。
 
 默认凭据根目录为 `$DSH_HOME/ds-harness-remote`（日志前缀统一为 `ds-harness-remote`；自定义 `IdentityStore.directory` 保持原路径）。默认目录迁移与刷新共用凭据树外的 `.ds-harness-remote-migration/` 闸门串行执行：迁移等待活跃刷新并清理死亡 Holder，识别队列写入留下的 `.tmp` 文件（这些文件不授予队列所有权）。迁移前只读全验旧 `remote` 目录白名单、设备公私钥配对、信任指纹与 Server scope 哈希；容忍 `trusted-peers.json.<pid>.<UUIDv7>.tmp` 及普通 `.DS_Store`/`desktop.ini`/`Thumbs.db`，拒绝 `._*`、符号链接、硬链接与未知文件。若目录 `rename` 失败（如权限、占用或跨文件系统），在凭据树外写入 `legacy-root.json` 固定原目录的 `dev/inode` 沿用，禁止合并覆盖或另建替代身份。
 刷新失败日志只标记 `phase: credential_refresh` 与错误码，不记录响应正文或 token。
@@ -345,6 +404,7 @@ Plugin 返回 `SERVER_CREDENTIALS_BUSY`。进程状态不明时，Plugin 保留 
 如果刷新被服务端以 `AUTH_INVALID` / `TOKEN_EXPIRED` 拒绝，或本地 refresh token 已过期，而 Host/Client 内存中仍有通过 `account.tokens.set` 下发的已验证 SDKWork IAM 会话，插件会调用 `POST /app/v3/api/ai/devices/register` 重新注册同一 `deviceId`、`identityKey` 与角色，并在已持有的刷新锁内原子保存新的设备令牌对后继续连接；重新注册也被拒绝时仍报告原来的刷新错误。没有 IAM 会话时不尝试恢复，行为与之前一致。
 
 设置 `DSH_REMOTE_STORAGE_HOME` 时，使用工作区外、持久的本地目录绝对路径。目录须提前创建，归当前用户所有，POSIX 模式为 `0700`。所在文件系统须支持硬链接、原子重命名和 `0600` 文件权限。Harness 自己的数据仍使用 `DSH_HOME`。
+设置 `DSH_REMOTE_STORAGE_HOME` 时，使用工作区外、持久的本地目录绝对路径。目录须提前创建，归当前用户所有，POSIX 模式为 `0700`。所在文件系统须支持硬链接（Android 上述场景可用排他创建）、原子重命名和 `0600` 文件权限。Harness 自己的数据仍使用 `DSH_HOME`。
 
 若已有 Remote 身份，先停止所有 Harness 和 Remote CLI 进程并备份。将 `DSH_HOME` 下已有的 `ds-harness-remote`（或由 Remote 使用的旧版 `remote`）和 `.ds-harness-remote-migration` 一起移到新目录下，保留目录名。若存在 `legacy-root.json`，跨文件系统移动会使原有 inode 记录失效。先核对它指向的旧目录确实是当前使用的 Remote 存储，再将旧根目录以 `ds-harness-remote` 为名移动，并将旧的 `legacy-root.json` 移出协调目录。若源文件系统曾固定私有文件模式为 `0660`，在目标文件系统上将这些 Remote 私有文件收紧为 `0600`。在启动 Harness 和运行 Remote CLI 时设置同一个 `DSH_REMOTE_STORAGE_HOME`。
 
@@ -531,8 +591,68 @@ server changed       → NO_SERVER（切换到该 Server 独立的本地状态�
 
 ## 最小自部署 Server
 
-本仓库 `apps/server` 提供上述账号密码、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时保持 Relay-only。配置自定义 Server 地址后选择账号密码登录。运行方法见 [README](../apps/server/README.zh.md)。
+本仓库 `apps/server` 提供上述账号密码、设备注册/自有角色注册、刷新、设备详情、Control、WebRTC signaling/TURN credential 与 Relay API 子集。账号来自 `DSH_SERVER_ACCOUNT`，密码来自 `DSH_SERVER_PASSWORD`；WebRTC 的 STUN/TURN 由 `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` / `DSH_SERVER_TURN_SECRET` 配置，留空时仅使用 host candidate，设置 `DSH_SERVER_WEBRTC_ENABLED=0` 可在 `/ws/v1/connect` 禁用服务端 WebRTC 协调（完整禁止带内 WebRTC 升级还需 Host 插件或客户端配套支持）。配置自定义 Server 地址后选择账号密码登录。运行方法见 [README](../apps/server/README.zh.md)。
 
 ## Device pairing v1
 
 扫码配对是独立的设备授权入口，电脑本机确认和手机接入要求统一维护在[设备配对协议](device-pairing-v1.md)。Host 接入时按 discovery 能力判断是否提供该入口，不复制另一套 API 或状态定义。
+
+## 第三方插件双向二进制流
+
+Host 插件在自己的 Cordis 上下文中注册处理函数。以下示例假定插件包名为 `notes`，两端分别注入 `dsHarnessRemote`、`dsHarnessRemoteClient` 服务。类型从 `ds-harness-remote` 导入，运行时无需再加载一份 Remote。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type { PluginStreamHost, PluginStreamClient } from 'ds-harness-remote'
+
+function register(ctx: Context, host: PluginStreamHost) {
+  return host.registerPluginStream(ctx, 'notes/sync', async (stream, peerDeviceId) => {
+    // peerDeviceId 来自当前认证连接。需要更细的业务权限时在这里检查。
+    for (;;) {
+      const chunk = await stream.read()
+      if (chunk === null) return
+      await stream.write(chunk)
+    }
+  })
+}
+
+async function exchange(ctx: Context, client: PluginStreamClient, deviceId: string, signal: AbortSignal) {
+  const stream = await client.openPluginStream(ctx, deviceId, 'notes', 'notes/sync', signal)
+  try {
+    await stream.write(Uint8Array.of(0, 255))
+    return await stream.read()
+  } finally {
+    stream.close()
+  }
+}
+```
+
+在 Host 本机「第三方插件授权」中单独开启 `notes · stream notes/sync`。注册返回注销函数，插件卸载时也会注销。Client 必须指定目标 Host 的设备 ID。旧版本缺少服务方法或能力时提示升级，不得改用当前选中设备、通用 RPC 或其他传输。
+
+每个方向同时只允许一次读和一次写，写入按读取进度推进。一次大写入可拆成多块，业务消息边界由插件定义。持续双向传输时独立运行读写循环，避免双方同时等待大写入完成。读到 `null` 表示关闭，未完成的写入可能失败。处理函数退出、取消、注销、撤权或连接关闭都会终止流。监听 `stream.signal` 释放插件自有资源，禁止自动重发未确认数据。
+
+## 跨账号 Agent 分享
+
+Server 端要求见[协议 §9.1](protocol.md#91-跨账号-agent-分享可选)。先在 Host 安装并启用提供端插件，在「第三方插件授权」中允许 `dsh-agent-share · stream dsh-agent-share/sshDevice`。分享者用 Host 服务，接收者用另一账号下已登录的 Client 服务。类型从 `ds-harness-remote` 导入。
+
+| Cordis 服务方法 | 本机控制方法 | 结果 |
+| --- | --- | --- |
+| `dsHarnessRemote.createAgentShareInvite()` | `agentShare.invite` | 一次性码和过期时间 |
+| `dsHarnessRemoteClient.acceptAgentShareInvite(code)` | `agentShare.accept`，payload 为 `{code}` | 绑定本机 Client 的 Grant |
+| `dsHarnessRemote.createdAgentShares()` | `agentShare.created` | 本 Host 的有效授权数组 |
+| `dsHarnessRemoteClient.receivedAgentShares()` | `agentShare.received` | 本 Client 的有效授权数组 |
+
+本机控制使用现有 loopback `POST /ds-harness-remote/{方法}` 和 client-request 信封。请仅向预期接收者传递邀请码，超时先查授权列表。撤销在 Server 管理页操作。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type { AgentShareClient } from 'ds-harness-remote'
+
+async function openSharedAgent(ctx: Context, client: AgentShareClient, hostId: string, signal: AbortSignal) {
+  const host = (await client.devices(signal)).find(d => d.deviceId === hostId && d.authorization === 'agent-share')
+  if (!host?.online) throw new Error('Shared Host unavailable')
+  return client.openPluginStream(ctx, host.deviceId, 'dsh-agent-share', 'dsh-agent-share/sshDevice', signal)
+}
+```
+
+`devices()` 兼容同账号设备，分享条目有 `grantId`、`expiresAt`，无 membershipId。普通工作区、模型借用和 Remote Tools 不使用分享条目。流关闭后释放本机资源，禁止自动重放 SSH 输入。

@@ -143,7 +143,7 @@ export function RemoteHostsScreen({
           />
         }
       >
-        <Screen refreshing={refreshing} onRefresh={() => void refreshDevices()}>
+        <Screen refreshing={refreshing} onRefresh={() => void refreshDevices('force')}>
           <View style={[styles.contentColumn, landscape && { maxWidth: contentMaxWidth }]}>
             <SectionTitle>{strings.remoteHosts.sectionRemote}</SectionTitle>
             <GroupCard>
@@ -228,7 +228,7 @@ function createStyles(colors: ThemeColors) {
       paddingVertical: 13,
       minHeight: 54,
     },
-    hostMainPressed: { opacity: 0.72 },
+    hostMainPressed: { opacity: colors.outlineWidth > 0 ? 0.92 : 0.72 },
     iconSlot: { width: 28, alignItems: 'center', justifyContent: 'center' },
     labelColumn: { flex: 1, gap: 2 },
     hostLabel: { ...type.bodyStrong, color: colors.ink },

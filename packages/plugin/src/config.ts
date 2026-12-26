@@ -3,6 +3,8 @@ import type { Volatile, VolatileSnapshot } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { DEFAULT_SIDEBAR_ENTRY, type SidebarEntryStyle } from './sidebar-entry.js'
+import { storedRemoteRpcPlugins, type RemoteRpcPlugin } from './remote-rpc-plugins.js'
+import { MAX_ADDITIONAL_REMOTE_RPC_ENDPOINTS, normalizeRemoteRpcAllowlist, storedRemoteRpcAllowlist } from './remote-rpc-allowlist.js'
 
 /**
  * Default Remote Server origin for the BirdCoder OEM.
@@ -30,8 +32,14 @@ export interface Config {
   platformUrl?: string
   /** Additional hosts or CIDR ranges that may use HTTP for a self-hosted Server. */
   httpServerAllowlist?: string[]
+  /** Host-local additional Harness unary RPC endpoints exposed to Remote peers (exact `<namespace>/<method>`). */
+  remoteRpcAllowlist?: string[]
+  remoteRpcPluginGrants?: RemoteRpcPlugin[]
+  /** Built-in DS Bot operations are available unless the Host explicitly opts out. */
+  dsBotEnabled?: boolean
   deviceName?: string
   terminal?: { enabled?: boolean }
+  hive?: { enabled?: boolean }
   remoteTools?: { enabled?: boolean }
   /** Where the Desktop client shows the Remote entry: beside Settings or in the account row. */
   sidebar?: { entry?: SidebarEntryStyle }
@@ -109,6 +117,9 @@ export interface ResolvedConfig {
   serverUrl?: string
   platformUrl?: string
   httpServerAllowlist: string[]
+  remoteRpcAllowlist: string[]
+  remoteRpcPluginGrants?: RemoteRpcPlugin[]
+  dsBotEnabled?: boolean
   deviceName: string
   forceRelay: boolean
   detachedApprovalGraceSec?: number
@@ -121,6 +132,7 @@ export interface ResolvedConfig {
     jitter: number
   }
   terminal: { enabled: boolean }
+  hive?: { enabled: boolean }
   remoteTools?: { enabled: boolean }
   sidebar: { entry: SidebarEntryStyle }
   notifications?: { enabled: boolean }
@@ -154,8 +166,12 @@ export const entryConfigSchema: s<Config> = s.object({
   serverUrl: s.string(),
   platformUrl: s.string(),
   httpServerAllowlist: s.array(s.string()),
+  remoteRpcPluginGrants: s.transform(s.any(), storedRemoteRpcPlugins, true),
+  dsBotEnabled: s.boolean(),
+  remoteRpcAllowlist: s.transform(s.any(), storedRemoteRpcAllowlist, true),
   deviceName: s.string(),
   terminal: s.object({ enabled: s.boolean() }),
+  hive: s.object({ enabled: s.boolean() }),
   remoteTools: s.object({ enabled: s.boolean() }),
   sidebar: s.object({ entry: s.union(['standard', 'compact'] as const) }),
   notifications: s.object({ enabled: s.boolean() }),
@@ -217,8 +233,12 @@ const configSchema = z.object({
   serverUrl: z.string().url().optional(),
   platformUrl: z.string().url().optional(),
   httpServerAllowlist: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+  remoteRpcPluginGrants: z.unknown().transform(storedRemoteRpcPlugins).optional(),
+  dsBotEnabled: z.boolean().optional(),
+  remoteRpcAllowlist: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
   deviceName: z.string().trim().min(1).max(80).optional(),
   terminal: z.object({ enabled: z.boolean().optional() }).strict().optional(),
+  hive: z.object({ enabled: z.boolean().optional() }).strict().optional(),
   remoteTools: z.object({ enabled: z.boolean().optional() }).strict().optional(),
   sidebar: z.object({ entry: z.enum(['standard', 'compact']).optional() }).strict().optional(),
   notifications: z.object({ enabled: z.boolean().optional() }).strict().optional(),
@@ -252,7 +272,7 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     ?? legacyCursorEnabled
     ?? false
   const codexBackend = parsed.acp?.backends?.find(item => item.id === 'codex')
-  const codexEnabled = codexBackend?.enabled ?? parsed.codex?.enabled ?? true
+  const codexEnabled = codexBackend?.enabled ?? parsed.codex?.enabled ?? false
   const acpEnabled = parsed.acp?.enabled ?? true
   const reconnect = typeof parsed.reconnect === 'object' ? parsed.reconnect : {}
   const configuredServerUrl = parsed.serverUrl
@@ -261,6 +281,11 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
   const httpServerAllowlist = normalizeHttpServerAllowlist(
     parsed.httpServerAllowlist ?? parseHttpServerAllowlistEnv(env.DSH_REMOTE_HTTP_SERVER_ALLOWLIST),
   )
+  const remoteRpcAllowlist = normalizeRemoteRpcAllowlist(parsed.remoteRpcAllowlist)
+  const grants = parsed.remoteRpcPluginGrants ?? []
+  const granted = grants.flatMap(grant => grant.endpoints)
+  const remoteRpcPluginGrants = granted.length + remoteRpcAllowlist.length <= MAX_ADDITIONAL_REMOTE_RPC_ENDPOINTS
+    && granted.every(endpoint => !remoteRpcAllowlist.includes(endpoint)) ? grants : []
   const serverUrl = configuredServerUrl === undefined ? undefined : normalizeServerUrl(configuredServerUrl, httpServerAllowlist)
   const platformUrl = normalizeServerUrl(
     parsed.platformUrl ?? env.DSH_REMOTE_PLATFORM_URL ?? DEFAULT_PLATFORM_URL,
@@ -277,9 +302,13 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
     ...(serverUrl === undefined ? {} : { serverUrl }),
     platformUrl,
     httpServerAllowlist,
+    remoteRpcAllowlist,
+    remoteRpcPluginGrants,
+    dsBotEnabled: parsed.dsBotEnabled ?? true,
     deviceName: parsed.deviceName ?? env.DSH_REMOTE_DEVICE_NAME ?? hostname(),
     hostControl: { enabled: parsed.hostControl?.enabled ?? true },
     terminal: { enabled: parsed.terminal?.enabled ?? (env.DSH_REMOTE_TERMINAL_ENABLED === undefined || env.DSH_REMOTE_TERMINAL_ENABLED === 'true') },
+    hive: { enabled: parsed.hive?.enabled ?? (env.DSH_REMOTE_HIVE === '1') },
     remoteTools: { enabled: parsed.remoteTools?.enabled ?? true },
     sidebar: { entry: parsed.sidebar?.entry ?? DEFAULT_SIDEBAR_ENTRY },
     notifications: { enabled: parsed.notifications?.enabled ?? true },
@@ -315,10 +344,8 @@ export function resolveConfig(input: ConfigInput = {}, env: NodeJS.ProcessEnv = 
         return {
           id,
           enabled: configured?.enabled ?? legacy?.enabled
-            // Hermes opts in explicitly: a Host without it installed must not spawn it by default.
-            // Kimi, Copilot, and AGY are on by default like Codex/Pi/Claude/OpenCode; a missing
-            // binary fails closed as unavailable without affecting the other backends.
-            ?? (id === 'codex' ? codexEnabled : id === 'cursor' ? cursorEnabled : id === 'hermes' ? false : true),
+            // Keep installed Agent CLIs idle until the Host enables a backend.
+            ?? (id === 'codex' ? codexEnabled : id === 'cursor' ? cursorEnabled : false),
           command: configured?.command ?? legacy?.command ?? cursorCommand ?? defaults[id] ?? id,
           args: id === 'codex' ? ['app-server'] : configured?.args ?? legacy?.args
             ?? (id === 'pi' || id === 'claude' ? [] : id === 'copilot' ? ['--acp'] : ['acp']),

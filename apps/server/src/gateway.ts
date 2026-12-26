@@ -4,6 +4,8 @@ import type { P2pSignaling } from './p2p.js'
 import { WebSocket, WebSocketServer } from 'ws'
 import {
   ATTENTION_SIGNAL_CAPABILITY,
+  ICE_PREFETCH_CAPABILITY,
+  FAST_LAN_CAPABILITY,
   createControlFrame,
   decodeControlFrame,
   hostAttentionSignalPayloadSchema,
@@ -30,6 +32,8 @@ export interface GatewayOptions extends GatewayTimingOptions {
   logger?: Logger
   /** Advertise `transport.turn` (and accept TURN credential requests). */
   turnEnabled?: boolean
+  /** Allow WebRTC transports on the main Control connection. */
+  webrtcEnabled?: boolean
   webrtcFallbackTimeoutMs?: number
   /** Called when an online Host updates its accepted `AttentionDigest`. */
   onAttentionSignal?: (hostId: string, hostName: string, digest: AttentionDigest) => void
@@ -45,8 +49,8 @@ export interface GatewayOptions extends GatewayTimingOptions {
  */
 type ConnectionState = 'awaiting_hello' | 'authenticated' | 'closing' | 'closed'
 
-type Peer = { ws: WebSocket; id: string; role: 'host' | 'client'; capabilities: string[]; version: string; lastPong: number; pendingNonces: string[]; evictedTombstoneUntil?: number }
-type Link = { id: string; host: string; client: string; hostPeer: Peer; clientPeer: Peer; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; preferredTransports: TransportName[]; iceCandidates: number }
+type Peer = { ws: WebSocket; id: string; role: 'host' | 'client'; capabilities: string[]; version: string; modern: boolean; lastPong: number; pendingNonces: string[]; evictedTombstoneUntil?: number }
+type Link = { fastLan: boolean; id: string; host: string; client: string; hostPeer: Peer; clientPeer: Peer; stage: 'pending' | 'accepted' | 'handshake' | 'ready'; created: number; counters: Map<string, number>; preferredTransports: TransportName[]; iceCandidates: number }
 type DroppedLink = { host: string; client: string; expiresAt: number; droppedFrames: number }
 type HostAttentionState = { digest?: AttentionDigest; lastRevision: number; tokens: number; lastRefillAt: number }
 
@@ -74,11 +78,27 @@ const SUPPORTED_TRANSPORTS = ['transport.lan', 'transport.p2p', 'transport.turn'
 const TRANSPORT_NAMES = ['lan', 'p2p', 'turn', 'relay'] as const
 type TransportName = (typeof TRANSPORT_NAMES)[number]
 
+const MODERN_HOST_CAPABILITIES = new Set([
+  'transport.relay.attach',
+  'transport.webrtc.resume.v1',
+  'transport.relay.resume.v1',
+  ATTENTION_SIGNAL_CAPABILITY,
+  'agent.backends.v1',
+  'dsh.go.agents.v1',
+  'dshgo.agents-only.v1',
+])
+
 function modernHost(version: string): boolean {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/.exec(version)
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+.*)?$/.exec(version)
   if (!match) return false
   const [major, minor, patch] = match.slice(1).map(Number)
   return major! > 0 || (minor! > 2 || (minor === 2 && patch! >= 15))
+}
+
+function isModernHostPeer(version: string, offeredCapabilities: readonly string[]): boolean {
+  if (modernHost(version)) return true
+  if (version.startsWith('dsh-go/') || version.includes('+dsh-go')) return true
+  return offeredCapabilities.some(capability => MODERN_HOST_CAPABILITIES.has(capability))
 }
 
 const SAFE_TEXT = /^[A-Za-z0-9_.:-]+$/
@@ -139,6 +159,7 @@ export class Gateway {
   private readonly onAttentionSignal?: (hostId: string, hostName: string, digest: AttentionDigest) => void
   private readonly onAttentionClear?: (hostId: string) => void
   readonly turnEnabled: boolean
+  readonly webrtcEnabled: boolean
   private readonly webrtcFallbackTimeoutMs?: number
   readonly helloTimeoutMs: number
   readonly heartbeatIntervalMs: number
@@ -159,6 +180,7 @@ export class Gateway {
     this.maxFramesPerSec = normalizeMaxFramesPerSec(options.maxFramesPerSec)
     this.logger = options.logger ?? new Logger('gateway', options.logLevel ?? 'info')
     this.turnEnabled = options.turnEnabled === true
+    this.webrtcEnabled = options.webrtcEnabled !== false
     this.webrtcFallbackTimeoutMs = parseWebrtcFallbackTimeoutMs(options.webrtcFallbackTimeoutMs)
     this.onAttentionSignal = options.onAttentionSignal
     this.onAttentionClear = options.onAttentionClear
@@ -166,6 +188,7 @@ export class Gateway {
     const portlessOrigin = publicUrl.port === '' ? undefined : `${publicUrl.protocol}//${publicUrl.hostname}`
 
     store.onInvalidate = id => this.disconnect(id, 'AUTH_INVALID')
+    store.onRevokePair = (hostId, clientId) => this.disconnectPair(hostId, clientId, 'MEMBERSHIP_REQUIRED')
     server.on('upgrade', (req, socket, head) => {
       const path = requestPath(req.url)
       // The route still requires an exact match: a query string is rejected
@@ -329,11 +352,12 @@ export class Gateway {
   private drop(link: Link, code: string): void {
     this.links.delete(link.id)
     this.recordDroppedLink(link)
-    if (this.isPeerActive(link.hostPeer) && modernHost(link.hostPeer.version)) {
-      this.send(link.hostPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable: true }))
+    const retryable = code !== 'MEMBERSHIP_REQUIRED'
+    if (this.isPeerActive(link.hostPeer) && link.hostPeer.modern) {
+      this.send(link.hostPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable }))
     }
     if (this.isPeerActive(link.clientPeer)) {
-      this.send(link.clientPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable: true }))
+      this.send(link.clientPeer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable }))
     }
   }
   private closePeerSocket(peer: Peer, code: string): void {
@@ -389,6 +413,11 @@ export class Gateway {
     if (!peer) return
     this.closePeerSocket(peer, code)
   }
+  disconnectPair(hostId: string, clientId: string, code: string): void {
+    for (const link of [...this.links.values()]) {
+      if (link.host === hostId && link.client === clientId) this.drop(link, code)
+    }
+  }
 
   /**
    * Authorize a REST `/api/v1/turn/credentials` request. Only the two live
@@ -398,6 +427,7 @@ export class Gateway {
    * negotiated at least one WebRTC transport (`lan`/`p2p`/`turn`).
    */
   authorizeIce(deviceId: string, connectionId: string): boolean {
+    if (!this.webrtcEnabled) return false
     const link = this.links.get(connectionId)
     if (link === undefined) return false
     if (link.host !== deviceId && link.client !== deviceId) return false
@@ -414,7 +444,9 @@ export class Gateway {
   }
   private supportedCapabilities(): string[] {
     return [
-      ...SUPPORTED_TRANSPORTS.filter(capability => capability !== 'transport.turn' || this.turnEnabled),
+      ...(this.webrtcEnabled
+        ? SUPPORTED_TRANSPORTS.filter(capability => capability !== 'transport.turn' || this.turnEnabled)
+        : ['transport.relay']),
       ATTENTION_SIGNAL_CAPABILITY,
     ]
   }
@@ -552,7 +584,17 @@ export class Gateway {
           // Keep the negotiated set (what hello.ack advertises), so a link can
           // never coordinate a transport this Server did not offer — e.g. TURN
           // while no TURN deployment is configured.
-          peer = { ws, id: device.deviceId, role: device.role, capabilities: this.negotiatedCapabilities(p.capabilities), version: p.clientVersion ?? device.clientVersion, lastPong: Date.now(), pendingNonces: [] }
+          const peerVersion = p.clientVersion ?? device.clientVersion
+          peer = {
+            ws,
+            id: device.deviceId,
+            role: device.role,
+            capabilities: this.negotiatedCapabilities(p.capabilities),
+            version: peerVersion,
+            modern: device.role === 'host' ? isModernHostPeer(peerVersion, p.capabilities) : true,
+            lastPong: Date.now(),
+            pendingNonces: [],
+          }
           if (peer.role === 'client') {
             let sockets = this.clientSockets.get(peer.id)
             if (sockets === undefined) {
@@ -571,6 +613,13 @@ export class Gateway {
           })
           const webrtcEnabled = peer.capabilities.some(capability =>
             capability === 'transport.lan' || capability === 'transport.p2p' || capability === 'transport.turn')
+          // Static ICE configuration is independent of which device asks first.
+          if (peer.role === 'host' && webrtcEnabled && p.capabilities.includes(ICE_PREFETCH_CAPABILITY)) {
+            peer.capabilities.push(ICE_PREFETCH_CAPABILITY)
+          }
+          if (peer.capabilities.includes('transport.lan') && p.capabilities.includes(FAST_LAN_CAPABILITY)) {
+            peer.capabilities.push(FAST_LAN_CAPABILITY)
+          }
           const webrtcFallbackTimeoutMs = this.webrtcFallbackTimeoutMs
             ?? (webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_WEBRTC_FALLBACK_TIMEOUT_MS : WEBRTC_FALLBACK_TIMEOUT_MS)
           this.send(peer, createControlFrame('hello.ack', {
@@ -645,6 +694,12 @@ export class Gateway {
     if (frame.type === 'connect.request') {
       const request = frame.payload as ConnectRequestPayload
       if (peer.role !== 'client') throw new ApiError('MEMBERSHIP_REQUIRED')
+      const targetDevice = this.store.getRaw(request.hostDeviceId)
+      if (targetDevice && !this.store.membershipFor(peer.id, request.hostDeviceId)) {
+        // No connectionId yet. Throwing here would close the Client's other Host links.
+        this.send(peer, createControlFrame('error', { code: 'MEMBERSHIP_REQUIRED', message: 'MEMBERSHIP_REQUIRED', retryable: false }))
+        return
+      }
       const candidateHost = this.peers.get(request.hostDeviceId)
       if (candidateHost && Date.now() - candidateHost.lastPong > this.heartbeatDisconnectMs) {
         this.logger.warn('ws_heartbeat_timeout', {
@@ -657,7 +712,7 @@ export class Gateway {
         this.disconnect(candidateHost.id, 'CONNECTION_FAILED')
       }
       const host = this.peers.get(request.hostDeviceId)
-      if (!host || host.role !== 'host') { this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true })); return }
+      if (!targetDevice || !host || host.role !== 'host') { this.send(peer, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true })); return }
       this.store.get(host.id)
       if (!request.preferredTransports.includes('relay') || !peer.capabilities.includes('transport.relay') || !host.capabilities.includes('transport.relay')) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
       // The link coordinates only transports both peers actually advertised;
@@ -666,9 +721,9 @@ export class Gateway {
       const preferredTransports = [...new Set(request.preferredTransports)].filter(transport =>
         peer.capabilities.includes(`transport.${transport}`) && host.capabilities.includes(`transport.${transport}`))
       if (preferredTransports.length === 0) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
-      const isModernHost = modernHost(host.version)
+      const isModernHost = host.modern
       const shouldDrop = (existing: Link) =>
-        existing.clientPeer === peer || (!isModernHost && existing.host === host.id)
+        existing.host === host.id && (existing.clientPeer === peer || !isModernHost)
       let clientLinkCount = 0
       let provisionalPairCount = 0
       let survivingLinkCount = 0
@@ -691,6 +746,8 @@ export class Gateway {
         }
       }
       const link: Link = {
+        fastLan: preferredTransports.includes('lan') && peer.capabilities.includes(FAST_LAN_CAPABILITY)
+          && host.capabilities.includes(FAST_LAN_CAPABILITY),
         id: randomUUID(),
         host: host.id,
         client: peer.id,
@@ -709,6 +766,7 @@ export class Gateway {
         clientIdentityKey: this.store.get(peer.id).descriptor.identityKey,
         authorization: 'account',
         preferredTransports: link.preferredTransports,
+        ...(link.fastLan && { fastLan: true }),
       }))
       return
     }
@@ -725,15 +783,17 @@ export class Gateway {
     if (!this.isPeerActive(other)) throw new ApiError('CONNECTION_FAILED')
     if (frame.type === 'connect.accepted' || frame.type === 'connect.rejected') {
       if (peer !== link.hostPeer || link.stage !== 'pending') throw new ApiError('INVALID_MESSAGE')
+      // Only the gateway can select the probe for this pair.
+      if ('fastLan' in p) throw new ApiError('INVALID_MESSAGE')
       if (frame.type === 'connect.rejected') {
         this.links.delete(link.id)
         this.recordDroppedLink(link)
         this.send(other, frame)
       } else {
         link.stage = 'accepted'
-        this.send(other, modernHost(peer.version)
-          ? createControlFrame('connect.accepted', { ...(frame.payload as Record<string, unknown>), parallelConnections: true })
-          : frame)
+        this.send(other, createControlFrame('connect.accepted', {
+          ...p, ...(peer.modern && { parallelConnections: true }), ...(link.fastLan && { fastLan: true }),
+        }))
       }
       return
     }
@@ -751,7 +811,7 @@ export class Gateway {
       if (step === 1 && peer === link.clientPeer && link.stage === 'accepted') link.stage = 'handshake'
       else if (step === 2 && peer === link.hostPeer && link.stage === 'handshake') {
         link.stage = 'ready'
-        if (modernHost(peer.version)) {
+        if (peer.modern) {
           for (const old of [...this.links.values()]) {
             if (old.id !== link.id && old.client === link.client && old.host === link.host && old.stage === 'ready') {
               this.drop(old, 'CONNECTION_REPLACED')
@@ -858,7 +918,7 @@ export class Gateway {
       ? 'p2p'
       : transport
     if (!link.preferredTransports.includes(selected)) throw new ApiError('CAPABILITY_NOT_SUPPORTED')
-    if (selected === 'relay' && !modernHost(other.version)) return
+    if (selected === 'relay' && !other.modern) return
     this.send(other, selected === transport
       ? createControlFrame('transport.selected', { ...payload })
       : createControlFrame('transport.selected', { ...payload, transport: selected }))

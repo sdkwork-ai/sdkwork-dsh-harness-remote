@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { runScenarios } from '../../../scripts/test-scenarios.mjs'
@@ -48,6 +48,53 @@ afterEach(() => {
 })
 
 describe('CodexWorkspaceAuthorityService', () => {
+  it('keeps catalogued home chats read-only even during concurrent resume checks', async () => {
+    const root = makeTempDir('codex-workspace-')
+    const chat = { id: 'legacy', cwd: homedir(), name: 'Example' }
+    const service = new CodexWorkspaceAuthorityService(async method => {
+      if (method === 'project/list') return { data: [{ id: 'p', name: 'Project', roots: [{ path: root }] }] }
+      if (method === 'thread/list') return { data: [chat] }
+      if (method === 'thread/read') return { thread: chat }
+      throw new Error('unexpected request')
+    }, true)
+    const authority = await service.readWorkspaceAuthority()
+    const result = await filterThreadListByWorkspaceAuthority({ data: [chat] }, authority, true)
+    expect(result).toEqual({ data: [{ id: 'legacy', name: 'Example', historyOnly: true }] })
+    await Promise.all([
+      expect(service.readHistoryThread(chat.id)).resolves.toMatchObject({ thread: chat }),
+      expect(service.readKnownThread(chat.id)).rejects.toMatchObject({ code: 'CODEX_THREAD_NOT_ALLOWED' }),
+    ])
+    await expect(service.assertResultThreadAllowed({ thread: chat })).rejects.toMatchObject({ code: 'CODEX_THREAD_NOT_ALLOWED' })
+  })
+
+  it('opts into exact catalogued projectless chats without granting roots or accepting stale IDs', async () => {
+    const root = makeTempDir('codex-workspace-')
+    const scratch = makeTempDir('codex-scratch-')
+    const chat = { id: 'chat', cwd: scratch }
+    const other = { id: 'other', cwd: scratch, projectId: 'not-visible' }
+    let data = [chat, other, { id: 'relative', cwd: 'relative' }, { id: 'protected', cwd: sep }]
+    const upstream = async (method: string) => {
+      if (method === 'project/list') return { data: [{ id: 'p', name: 'Project', roots: [{ path: root }] }] }
+      if (method === 'thread/list') return { data }
+      if (method === 'thread/read') return { thread: chat }
+      throw new Error('unexpected request')
+    }
+    const files = new CodexWorkspaceAuthorityService(upstream)
+    const chats = new CodexWorkspaceAuthorityService(upstream, true)
+    const authority = await chats.readWorkspaceAuthority(data)
+    expect(authority.roots).toEqual([root])
+    expect(await filterThreadListByWorkspaceAuthority({ data }, authority)).toMatchObject({ data: [] })
+    expect(await filterThreadListByWorkspaceAuthority({ data }, authority, true)).toMatchObject({ data: [chat] })
+    await expect(files.readKnownThread(chat.id)).rejects.toMatchObject({ code: 'CODEX_THREAD_NOT_ALLOWED' })
+    await expect(chats.readKnownThread(chat.id)).resolves.toMatchObject({ thread: chat })
+    await expect(chats.assertResultThreadAllowed({ thread: chat })).resolves.toBeUndefined()
+    await expect(chats.requireCodexWorkspacePath(scratch)).rejects.toMatchObject({ code: 'CODEX_PATH_NOT_ALLOWED' })
+    data = [{ ...chat, cwd: root }]
+    await expect(chats.readKnownThread(chat.id)).rejects.toMatchObject({ code: 'CODEX_THREAD_NOT_ALLOWED' })
+    data = []
+    await expect(chats.assertResultThreadAllowed({ thread: chat })).rejects.toMatchObject({ code: 'CODEX_THREAD_NOT_ALLOWED' })
+  })
+
   it('enforces fail-closed lexical and canonical path checks and excludes symlink escapes in directory listing', async () => {
     const root = makeTempDir('codex-auth-root-')
     const outside = makeTempDir('codex-auth-outside-')
@@ -175,6 +222,42 @@ describe('CodexWorkspaceAuthorityService workspace-path-guard enforcement', () =
         expect(containsCodexPath(entry.root, entry.candidate)).toBe(entry.expected)
       },
     })))
+  })
+
+  it('revalidates a previous provider’s fallback workspace and busy thread on page 33', async () => {
+    const cwd = makeTempDir('codex-provider-')
+    const service = new CodexWorkspaceAuthorityService(async (method, params) => {
+      if (method === 'project/list') return { data: [] }
+      if (method === 'thread/read') throw new RpcError('CODEX_THREAD_BUSY', 'Busy')
+      expect(method).toBe('thread/list')
+      expect(params).toMatchObject({ modelProviders: [], archived: false })
+      const page = Number((params as { cursor?: string }).cursor ?? 0)
+      return page < 32 ? { data: [], nextCursor: String(page + 1) } : { data: [{ id: 'previous', cwd }] }
+    })
+    expect((await service.readWorkspaceAuthority()).roots).toEqual([cwd])
+    await expect(service.readKnownThread('previous')).resolves.toMatchObject({ cwd })
+    await expect(service.readKnownThread('unknown')).rejects.toMatchObject({ code: 'CODEX_THREAD_NOT_ALLOWED' })
+  })
+
+  it('rejects cyclic or incomplete thread scans without granting partial workspace authority', async () => {
+    const cwd = makeTempDir('codex-pages-')
+    await runScenarios([
+      { name: 'fallback roots', project: false, cycle: true },
+      { name: 'busy thread lookup', project: true, cycle: true },
+      { name: 'page budget exhausted', project: false, cycle: false },
+    ].map(({ name, project, cycle }) => ({ name, run: async () => {
+      let calls = 0
+      const service = new CodexWorkspaceAuthorityService(async method => {
+        if (method === 'project/list') return { data: project ? [{ id: 'p', name: 'P', roots: [{ path: cwd }] }] : [] }
+        if (method === 'thread/read') throw new RpcError('CODEX_THREAD_BUSY', 'Busy')
+        expect(method).toBe('thread/list')
+        calls += 1
+        return { data: [{ id: 'partial', cwd }], nextCursor: String(cycle ? calls % 2 : calls) }
+      })
+      const result = project ? service.readKnownThread('missing') : service.readWorkspaceAuthority()
+      await expect(result).rejects.toMatchObject({ code: 'CODEX_INVALID_RESPONSE' })
+      expect(calls).toBe(cycle ? 3 : 256)
+    } })))
   })
 
   it('enforces workspace-path-guard across thread/start, dsh/directoryList, thread/list, thread/read, and resolveThreadWorkspace', async () => {

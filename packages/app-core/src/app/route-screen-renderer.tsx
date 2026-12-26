@@ -92,6 +92,7 @@ export function renderRouteScreen({
       if (entryDevice === undefined) return renderMissingRoute(() => nav.reset({ name: 'chat' }))
       return (
         <ConnectionScreen
+          manual={entry.manual && !exiting}
           device={entryDevice}
           onBack={exiting ? noop : () => {
             if (nav.routes.length > 1) nav.pop()
@@ -117,9 +118,10 @@ export function renderRouteScreen({
       if (entryDevice === undefined) return renderMissingRoute(() => nav.reset({ name: 'chat' }))
       return (
         <DeviceDetailScreen
+          active={active}
           device={entryDevice}
           onBack={nav.pop}
-          onConnect={() => nav.replace({ name: 'connecting', deviceId: entryDevice.deviceId })}
+          onConnect={() => nav.replace({ name: 'connecting', deviceId: entryDevice.deviceId, manual: true })}
           onOpenMembershipPlan={openMembershipPlan}
           onWorkspaces={nav.goHomeChat}
         />

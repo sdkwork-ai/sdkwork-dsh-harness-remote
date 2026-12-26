@@ -1,3 +1,4 @@
+import { compactPageBoundary } from '@ds-harness-remote/protocol'
 import {
   codexSubagentActivity,
   codexThreadSubagent,
@@ -25,6 +26,7 @@ import type {
 
 const PAGE_LIMIT = 100
 const MAX_PAGES = 32
+const MAX_THREAD_PAGES = 256
 const CODEX_PROVIDER = 'codex'
 const CODEX_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 
@@ -121,13 +123,16 @@ export async function readCodexSession(
   return { thread, session }
 }
 
+export const CODEX_INITIAL_HISTORY_SIZE = 32
+export const CODEX_HISTORY_PAGE_SIZE = 120
+
 export async function readCodexHistoryPage(
   client: CodexRemoteClient,
   threadId: string,
   beforeSeq?: number,
-  maxMessages = 60,
+  maxMessages = CODEX_HISTORY_PAGE_SIZE,
   signal?: AbortSignal,
-): Promise<SessionHistoryPage & { permissionPreset?: CodexPermissionPreset; goalActive?: boolean }> {
+): Promise<SessionHistoryPage & { permissionPreset?: CodexPermissionPreset; lastConfirmedPermissionPreset?: CodexPermissionPreset; goalActive?: boolean }> {
   const params = {
     threadId,
     ...(beforeSeq === undefined ? {} : { beforeSeq }),
@@ -140,27 +145,34 @@ export async function readCodexHistoryPage(
   if (header.id !== `codex:${threadId}` || !Array.isArray(page.records) || typeof page.hasMore !== 'boolean') {
     throw new Error(strings.runtime.codexInvalidResponse)
   }
-  const events = page.records.flatMap(value => {
+  const events = page.records.map(value => {
     const entry = record(value)
     const event = record(entry.event)
     if (entry.type !== 'event'
       || typeof event.type !== 'string'
-      || !Number.isSafeInteger(event.seq)
+      || typeof event.seq !== 'number' || !Number.isSafeInteger(event.seq) || event.seq < 0
+      || (beforeSeq !== undefined && event.seq >= beforeSeq)
       || !Number.isFinite(event.time)
-      || !isRecord(event.data)) return []
-    return [{
+      || !isRecord(event.data)) throw new Error(strings.runtime.codexInvalidResponse)
+    return {
       event: event as unknown as NativeSessionEvent,
       ...(isRecord(entry.view) ? { view: entry.view as HistoryEntry['view'] } : {}),
-    } satisfies HistoryEntry]
+    } satisfies HistoryEntry
   })
+  // A non-advancing page must not clear the caller's retry cursor.
+  const boundary = compactPageBoundary(page.compactOldestSeq, beforeSeq, events)
+  if (page.hasMore && events.length === 0 && boundary.compactOldestSeq === undefined) throw new Error(strings.runtime.codexInvalidResponse)
   const activeTurnId = string(page.activeTurnId)
+  const hint = page.permissionPreset === null ? string(page.lastConfirmedPermissionPreset) : undefined
   const preset = string(page.permissionPreset)
   const permissionPreset = preset !== undefined && isCodexPermissionPreset(preset) ? preset : undefined
   return {
     events,
+    ...boundary,
     hasMore: page.hasMore,
     ...(typeof page.goalActive === 'boolean' ? { goalActive: page.goalActive } : {}),
     ...(permissionPreset === undefined ? {} : { permissionPreset }),
+    ...(hint && isCodexPermissionPreset(hint) ? { lastConfirmedPermissionPreset: hint } : {}),
     ...(activeTurnId === undefined ? {} : { activeTurnId }),
   }
 }
@@ -285,9 +297,17 @@ export function codexModelSelectionFromSession(session: RemoteSession): ModelSel
 export function updateCodexSession(
   current: RemoteSession,
   display: DisplaySession,
+  previousDisplay?: DisplaySession,
 ): RemoteSession {
   const permission = codexPermissionPreset(current)
+  // A status or token frame carries the timeline's old metadata, even after
+  // thread/list has supplied a newer title.
   const next = codexSession(display, permission)
+  if (previousDisplay && previousDisplay.title === display.title && current.title?.trim()) next.title = current.title
+  if (previousDisplay && previousDisplay.preview === display.preview && current.projections?.values?.summary) {
+    next.projections = { values: { ...next.projections?.values, summary: current.projections.values.summary } }
+  }
+  if (next.title || current.title || current.projections?.values?.summary) next.blank = false
   return {
     ...current,
     ...next,
@@ -411,6 +431,7 @@ export function codexItemsToChat(items: DisplayHistoryItem[]): ChatItem[] {
       ...(activity === undefined ? {} : { arguments: JSON.stringify(activity) }),
       ...(item.kind === 'file-change' ? { toolKey: 'file_change' } : {}),
       ...(item.details?.type === 'commandExecution' ? { toolKey: 'codex.command' } : {}),
+      ...(item.details?.type === 'imageView' ? { toolKey: 'codex.read_image' } : {}),
       ...(item.details?.type === 'contextCompaction' ? { toolKey: 'codex.compaction' } : {}),
       ...(item.details?.type === 'collabAgentToolCall' || item.details?.type === 'subAgentActivity'
         ? { toolKey: 'codex.subagent' } : {}),
@@ -460,13 +481,15 @@ export function mergeCodexLive(current: ChatItem[], live: ChatItem[]): ChatItem[
     const index = next.findIndex(value => value.id === item.id)
     if (index < 0 && item.kind === 'message' && item.role === 'user') {
       const messageText = item.text
-      // Text is the only echo correlation codex offers; prefer the same-text
+      const turnId = item.turn
+      // Codex echoes lack a request ID. Within the turn prefer the same-text
       // candidate whose image presence matches so queued same-text sends do
       // not swap attachments, then fall back to FIFO order.
       const incomingHasImages = item.images !== undefined
       const textMatches = next.flatMap((value, index) => value.kind === 'message'
         && value.role === 'user'
         && value.id.startsWith('local:')
+        && (value.codexTurnId === undefined || value.codexTurnId === turnId)
         && value.text === messageText
         // A failed/canceled row is user-owned retry material; a later echo must
         // not consume it (it belongs to a different send).
@@ -480,7 +503,10 @@ export function mergeCodexLive(current: ChatItem[], live: ChatItem[]): ChatItem[
         if (local?.kind === 'message' && local.images !== undefined) item = { ...item, images: local.images }
         if (local?.kind === 'message' && local.files !== undefined) item = { ...item, files: local.files }
         if (local !== undefined && item.createdAt <= 0) item = { ...item, createdAt: local.createdAt }
-        next.splice(optimistic, 1)
+        // A delta, tool or even the full reply can arrive before this echo.
+        // The local send already owns its position in the conversation.
+        next[optimistic] = item
+        continue
       }
     }
     if (index < 0) next.push(item.createdAt > 0 ? item : { ...item, createdAt: Date.now() })
@@ -570,10 +596,14 @@ async function loadThreads(client: CodexRemoteClient): Promise<Record<string, un
   // Native catalogs can list several rollout snapshots of the same thread,
   // including across page boundaries. Project only its newest complete row.
   const threads = new Map<string, Record<string, unknown>>()
+  const seen = new Set<string>()
   let cursor: string | undefined
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (let page = 0; page < MAX_THREAD_PAGES; page += 1) {
     const result = record(await client.request('thread/list', {
       limit: PAGE_LIMIT,
+      // Omitting this filter restricts local App Server history to the
+      // current provider. Keep the default interactive source filter.
+      modelProviders: [],
       sortKey: 'updated_at',
       sortDirection: 'desc',
       archived: false,
@@ -588,9 +618,12 @@ async function loadThreads(client: CodexRemoteClient): Promise<Record<string, un
       if (previous === undefined || timestamp(thread.updatedAt) > timestamp(previous.updatedAt)) threads.set(id, thread)
     }
     cursor = string(result.nextCursor)
-    if (cursor === undefined) break
+    if (cursor === undefined) return [...threads.values()]
+    if (seen.has(cursor)) throw new Error(strings.runtime.codexInvalidResponse)
+    seen.add(cursor)
   }
-  return [...threads.values()]
+  // Never replace a complete catalog with a partial scan.
+  throw new Error(strings.runtime.codexInvalidResponse)
 }
 
 function projectWorkspace(project: CodexProject): WorkspaceView {
@@ -634,12 +667,14 @@ function codexPermissions(currentValue: string = 'host-settings') {
 }
 
 function codexImageLimits() {
+  const maxImagePixels = 40_000_000
   return {
     maxImageBytes: 20 * 1024 * 1024,
     maxImagesPerMessage: 16,
     maxMessageImageBytes: 100 * 1024 * 1024,
-    maxImagePixels: 40_000_000,
-    maxImageDimension: 8_192,
+    maxImagePixels,
+    // Keep the required projection field without imposing a separate side limit.
+    maxImageDimension: maxImagePixels,
     mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
   }
 }

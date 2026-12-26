@@ -5,17 +5,97 @@ import type { ChatItem } from '../src/types'
 import {
   codexItemsToChat,
   codexSession,
+  updateCodexSession,
   codexPermissionPresetFromResponse,
   loadCodexCatalog,
   mergeCodexLive,
   normalizeCachedCodexItems,
   readCodexHistoryPage,
 } from '../src/services/codex'
+import { mergeCodexTitle } from '../src/state/codex-session-state'
 import { codexChildSessions } from '../src/services/codex-subagents'
+import { isCodexImageView, processSegments } from '../src/screens/chat-process'
 import { foldHistory } from '../src/state/event-reducer'
 import { mergeHistoryAndLive } from '../src/state/message-helpers'
 
 describe('Android CodeX Remote projection', () => {
+  it('retains Codex titles through sparse reads and status frames while accepting live renames', () => {
+    const timeline = createCodexTimelineState({ id: 'thread', name: 'Old', preview: 'Old preview' })!
+    const empty = codexSession(createCodexTimelineState({ id: 'thread' })!.session)
+    const initial = mergeCodexTitle(empty, undefined, '  First\n prompt ')
+    expect(initial).toMatchObject({ blank: false, projections: { values: { summary: 'First prompt' } } })
+    const opened = mergeCodexTitle(empty, initial)
+    expect(opened).toEqual(initial)
+    expect(mergeCodexTitle({ ...empty, sessionId: 'codex:other' }, initial).blank).toBe(true)
+    const refreshed = mergeCodexTitle({ ...empty, title: 'New' }, opened)
+    const status = updateCodexSession(refreshed, { ...timeline.session, status: 'running' }, timeline.session)
+    expect(status).toMatchObject({ title: 'New', running: true, projections: { values: { summary: 'First prompt' } } })
+    const renamed = reduceCodexTimelineFrame(timeline, {
+      method: 'thread/name/updated', params: { threadId: 'thread', threadName: 'Renamed' },
+    })
+    expect(updateCodexSession(status, renamed.session, timeline.session).title).toBe('Renamed')
+  })
+
+  it('keeps image reads on their tool across live delivery and history replay without losing generated images', async () => {
+    const path = 'preview.png'
+    const savedPath = 'output.png'
+    const text = '![preview](preview.png)'
+    const timeline = [
+      { id: 'read', type: 'imageView', path },
+      { id: 'create', type: 'imageGeneration', savedPath },
+      { id: 'reply', type: 'agentMessage', text },
+    ].reduce((state, item) => reduceCodexTimelineFrame(state, {
+      method: 'item/completed', params: { turnId: 'turn', item },
+    }), createCodexTimelineState({ id: 'thread' })!)
+    const live = codexItemsToChat(timeline.items)
+    const history = foldHistory([
+      { event: { type: 'tool/call', seq: 1, time: 1, data: {
+        callId: 'read', name: 'codex.image', arguments: JSON.stringify({ path }),
+      } } },
+      { event: { type: 'tool/result', seq: 2, time: 2, data: {
+        callId: 'read', message: { content: [{ type: 'image', workspacePath: path }] },
+      } } },
+      { event: { type: 'tool/call', seq: 3, time: 3, data: {
+        callId: 'create', name: 'codex.image', arguments: JSON.stringify({ transparentBackground: false }),
+      } } },
+      { event: { type: 'tool/result', seq: 4, time: 4, data: {
+        callId: 'create', message: { content: [{ type: 'image', workspacePath: savedPath }] },
+      } } },
+      { event: { type: 'assistant/message', seq: 5, time: 5, data: {
+        message: { id: 'reply', content: [{ type: 'text', text }] },
+      } } },
+    ], 'codex:thread')
+    await runScenarios([
+      { name: 'live', rows: live },
+      { name: 'history', rows: history },
+      { name: 'replayed', rows: mergeCodexLive(history, live) },
+    ].map(({ name, rows }) => ({ name, run: () => {
+      expect(rows.filter(row => row.kind === 'tool' && isCodexImageView(row)))
+        .toMatchObject([{ id: 'read', images: [{ uri: path }] }])
+      expect(processSegments(rows).at(-1)).toMatchObject({
+        kind: 'response', item: { text, images: [{ uri: savedPath }] },
+      })
+    } })))
+  })
+
+  it('removes only mirrored imageView attachments from the projected reply and leaves history intact', () => {
+    const viewed = { type: 'image', attachment: { attachmentId: 'viewed' } }
+    const original = { type: 'image', attachment: { attachmentId: 'original' } }
+    const history = foldHistory([
+      { event: { type: 'tool/call', seq: 1, time: 1, data: {
+        callId: 'read', name: 'codex.image', arguments: JSON.stringify({ path: 'input.png' }),
+      } } },
+      { event: { type: 'tool/result', seq: 2, time: 2, data: {
+        callId: 'read', message: { content: [{ type: 'tool-result', content: [viewed] }] },
+      } } },
+      { event: { type: 'assistant/message', seq: 3, time: 3, data: {
+        message: { id: 'reply', content: [original, viewed] },
+      } } },
+    ], 'codex:thread')
+    expect(processSegments(history).at(-1)).toMatchObject({ item: { images: [original.attachment] } })
+    expect(history.at(-1)).toMatchObject({ images: [original.attachment, viewed.attachment] })
+  })
+
   it('merges V2 child lifecycle events across live tool completion, replay and paginated history', async () => {
     const parent = codexSession(createCodexTimelineState({ id: 'parent' })!.session)
     const activity = { type: 'subAgentActivity', agentThreadId: 'child', agentPath: '/root/review' }
@@ -230,6 +310,51 @@ describe('Android CodeX Remote projection', () => {
     ])
     expect(catalog.workspaces.some(w => w.path === '/workspace/stale')).toBe(false)
     expect(await loadCodexCatalog(client)).toEqual(catalog)
+  })
+
+  it('lists all providers across filtered pages without publishing a cyclic catalog', async () => {
+    const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'project/list') return { data: [{ id: 'p', name: 'P', roots: [{ path: '/project' }] }] }
+      expect(method).toBe('thread/list')
+      expect(params).toMatchObject({ modelProviders: [], archived: false })
+      const page = Number(params.cursor ?? 0)
+      return page < 32 ? { data: [], nextCursor: String(page + 1) }
+        : { data: [{ id: 'other-provider', name: 'Earlier chat', cwd: '/project' }] }
+    })
+    const client = { request } as unknown as CodexRemoteClient
+    expect((await loadCodexCatalog(client)).workspaces[0]?.sessionIds).toEqual(['codex:other-provider'])
+    request.mockImplementation(async method => method === 'project/list'
+      ? { data: [] } : { data: [], nextCursor: 'stuck' })
+    await expect(loadCodexCatalog(client)).rejects.toThrow()
+  })
+
+  it('accepts restoration hints only for explicitly unknown Codex permissions', async () => {
+    const base = { header: { id: 'codex:thread' }, records: [], hasMore: false }
+    const hint = 'danger-full-access'
+    const request = vi.fn().mockResolvedValueOnce({ ...base, permissionPreset: null, lastConfirmedPermissionPreset: hint })
+      .mockResolvedValueOnce({ ...base, permissionPreset: 'workspace-write', lastConfirmedPermissionPreset: hint })
+      .mockResolvedValueOnce({ ...base, lastConfirmedPermissionPreset: hint })
+      .mockResolvedValueOnce({ ...base, permissionPreset: null, lastConfirmedPermissionPreset: 'unknown' })
+    const read = () => readCodexHistoryPage({ request } as unknown as CodexRemoteClient, 'thread')
+    const page = await read()
+    expect(page.permissionPreset).toBeUndefined()
+    expect(page.lastConfirmedPermissionPreset).toBe(hint)
+    const confirmed = await read()
+    expect(confirmed.permissionPreset).toBe('workspace-write')
+    expect(confirmed.lastConfirmedPermissionPreset).toBeUndefined()
+    expect((await read()).lastConfirmedPermissionPreset).toBeUndefined()
+    expect((await read()).lastConfirmedPermissionPreset).toBeUndefined()
+    expect(request.mock.calls.every(([method]) => method === 'dsh/sessionHistory')).toBe(true)
+  })
+
+  it('allows an empty filtered Codex page only with an advancing boundary', async () => {
+    const result = { header: { id: 'codex:thread' }, records: [], hasMore: true }
+    const request = vi.fn().mockResolvedValueOnce({ ...result, compactOldestSeq: 0 })
+      .mockResolvedValueOnce({ ...result, compactOldestSeq: 4 }).mockResolvedValueOnce(result)
+    const client = { request } as unknown as CodexRemoteClient
+    await expect(readCodexHistoryPage(client, 'thread', 4)).resolves.toEqual({ events: [], hasMore: true, compactOldestSeq: 0 })
+    await expect(readCodexHistoryPage(client, 'thread', 4)).rejects.toThrow()
+    await expect(readCodexHistoryPage(client, 'thread', 4)).rejects.toThrow()
   })
 
   it('accepts only the bounded native History page shape', async () => {

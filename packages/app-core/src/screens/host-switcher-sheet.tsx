@@ -21,6 +21,7 @@ const EMPTY_HIDDEN_HOSTS: readonly string[] = []
 export interface HostSwitcherSheetProps {
   visible: boolean
   initialConnectingDevice?: RemoteDevice | undefined
+  initialConnectingManual?: boolean
   onClose: () => void
   onSelectDevice: (device: RemoteDevice) => void
   onManageHosts: () => void
@@ -34,7 +35,7 @@ export interface HostSwitcherSheetProps {
  * the label start, the inset separators and the right edge match the cards
  * used elsewhere, and the trailing status text lands on one baseline.
  */
-export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHosts, onConnected, initialConnectingDevice }: HostSwitcherSheetProps) {
+export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHosts, onConnected, initialConnectingDevice, initialConnectingManual = false }: HostSwitcherSheetProps) {
   useAppStore(state => state.language)
   const config = useAppStore(state => state.config)
   const devices = useAppStore(state => state.devices)
@@ -65,10 +66,10 @@ export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHo
 
   // Opening the sheet quietly refreshes presence so the status dots are current.
   useEffect(() => {
-    if (!visible) return
+    if (!visible || initialConnectingDevice) return
     if (useAppStore.getState().refreshing) return
-    void refreshDevices()
-  }, [visible, refreshDevices])
+    void refreshDevices('auto')
+  }, [visible, initialConnectingDevice, refreshDevices])
 
   return (
     <SheetModal
@@ -85,14 +86,14 @@ export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHo
             <View style={styles.headerActions}>
               {refreshing
                 ? <ActivityIndicator size='small' color={colors.muted} style={{ marginHorizontal: 8 }} />
-                : <IconButton label={strings.common.refresh} icon={RefreshCw} disabled={busy} onPress={() => void refreshDevices()} />}
+                : <IconButton label={strings.common.refresh} icon={RefreshCw} disabled={busy} onPress={() => void refreshDevices('force')} />}
               <IconButton label={strings.common.close} icon={X} onPress={dismiss} />
             </View>
           </View>
           {error !== undefined && connectingDevice === undefined && (
             <ErrorBanner
               message={error}
-              onRetry={() => void refreshDevices()}
+              onRetry={() => void refreshDevices('force')}
               onDismiss={clearError}
               style={styles.errorBanner}
             />
@@ -101,6 +102,7 @@ export function HostSwitcherSheet({ visible, onClose, onSelectDevice, onManageHo
             <View style={{ height: Math.min(560, sheetMaxHeight - 110 - insets.bottom) }}>
               <ConnectionScreen
                 embedded
+                manual={chosenDevice !== undefined || initialConnectingManual}
                 device={connectingDevice}
                 onBack={() => {
                   setChosenDevice(undefined)

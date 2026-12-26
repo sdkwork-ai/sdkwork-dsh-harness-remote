@@ -14,6 +14,9 @@ import {
   type EntryConfig,
   type ResolvedConfig,
 } from './config.js'
+import { observeWebRoutes } from './plugin-http.js'
+import { RemoteRpcCatalog } from './remote-rpc-plugins.js'
+import { storedRemoteRpcAllowlist } from './remote-rpc-allowlist.js'
 import { PluginControlRuntime, type PluginSettingsBinding } from './control-runtime.js'
 import type { HostWebServerLike } from './control-route.js'
 import {
@@ -27,6 +30,7 @@ import { HostLogStore, resolveHostLogPath } from './host-log-store.js'
 import { SafeLogger, type LogLevel } from './logging.js'
 import { safeStartupError } from './safe-error.js'
 import { HostPluginRuntime } from './service.js'
+import { bindHarnessTaskEvents } from './attention-tracker.js'
 // Cross-device model sharing: the lending side plus the borrow coordinator.
 import {
   ModelShareHost,
@@ -120,6 +124,7 @@ interface DshWebServerPortLike {
 
 
 export function apply(ctx: Context, entry: EntryConfig | ConfigShape | undefined = undefined): void {
+  ctx.inject(['webServer'], observeWebRoutes)
   const readConfig = (): ConfigInput => readEntryConfig(entry)
   const entryId = locateEntryId(ctx)
   // rc.1 (DSH-0.1.7-RC1-04): the settings-namespace registry is gone. The
@@ -527,6 +532,8 @@ async function activate(
             return undefined
           }
         },
+        entryId,
+        new RemoteRpcCatalog(ctx),
       )
 
       let nextClientRuntime: ClientModeRuntime | undefined
@@ -702,6 +709,10 @@ async function activate(
   }
 
   await ctx.effect(async () => {
+    // Resolve the tracker on every event so a Server switch cannot retain the old inbox.
+    const bus = rootContext(ctx)?.events ?? ctx.events
+    const disposeTaskEvents = bus?.on === undefined ? undefined
+      : bindHarnessTaskEvents(bus, () => closed ? undefined : runtime?.attentionTracker())
     const disposeVolatileUpdate = (pluginCtx as {
       on?: (event: string, listener: () => void) => (() => void) | undefined
     }).on?.('loader/volatile-update', () => {
@@ -709,10 +720,12 @@ async function activate(
       try {
         current = resolveConfig(settingsBinding?.get() ?? readConfig())
       } catch {
+        runtime?.setRemoteRpcAllowlist?.([], [], false)
         return
       }
       liveHostControlEnabled = current.hostControl?.enabled !== false
       liveModelShareEnabled = current.modelShare.enabled
+      runtime?.setRemoteRpcAllowlist?.(current.remoteRpcAllowlist, current.remoteRpcPluginGrants, current.dsBotEnabled)
       if (!liveModelShareEnabled || !liveHostControlEnabled) {
         revokeAllModelShare()
         return
@@ -763,6 +776,7 @@ async function activate(
     return async () => {
       closed = true
       clientActive = false
+      disposeTaskEvents?.()
       updateChecker.stop()
       try { borrowCoordinator?.close() } catch { /* best-effort */ }
       borrowCoordinator = undefined
@@ -958,7 +972,10 @@ function extractProfileFromBaseUrl(candidate: unknown): string | undefined {
  */
 function readEntryConfig(entry: EntryConfig | ConfigShape | undefined): ConfigInput {
   if (entry === undefined) return {}
-  return isEntryConfig(entry) ? entry.get() : entry
+  const input = isEntryConfig(entry) ? entry.get() : entry
+  // Some Host generations supply the raw snapshot without running the entry schema.
+  return input.remoteRpcAllowlist === undefined ? input
+    : { ...input, remoteRpcAllowlist: storedRemoteRpcAllowlist(input.remoteRpcAllowlist) }
 }
 
 /** Whether a config value is the Loader's live volatile reference. */

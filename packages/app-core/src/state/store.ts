@@ -1,5 +1,6 @@
 import { isAcpManagedBackend } from '../lib/workspace-key'
 import { chatImageAttachmentReference, createChatImageLoader } from '../services/chat-image-loader'
+import { connectionLog } from '../services/connection-log'
 import { cursorNativeId, foldAcpHistory, readAcpHistory } from '../services/cursor'
 import { loadWorkspacePreview } from '../services/workspace-file-preview'
 import type { ChatImage, RemoteSession } from '../types'
@@ -11,6 +12,7 @@ import { reconcileCodexSessionIfNeeded } from './codex-reconcile'
 import { createConnectionActions } from './connection-actions'
 import { createPreferenceActions } from './preference-actions'
 import { createPromptActions } from './prompt-actions'
+import { hasPendingHarnessCommand } from './prompt-dispatch'
 import { createScheduleActions } from './schedule-actions'
 import { ACP_PAGE_SIZE, acpClientForBackend, createSessionActions, hasAcpBackendFor } from './session-actions'
 import { createSessionEventActions } from './session-event-actions'
@@ -22,14 +24,32 @@ import { createWorkspaceActions } from './workspace-actions'
 const runtime: SessionRuntime = new SessionRuntime({
   get: (): AppState => useAppStore.getState(),
   set: partial => useAppStore.setState(partial),
-})
+}, listener => useAppStore.subscribe(listener))
 
 /** Only exposes the authenticated native carrier of the current connection. */
 export const requireProxy = () => runtime.connection.requireProxy()
+
+// Only the device detail screen needs the descriptor. It can involve two RPCs.
+export async function loadDeviceDescriptor(deviceId: string) {
+  const state = useAppStore.getState()
+  if (state.selectedDevice?.deviceId !== deviceId || state.connection.phase !== 'connected'
+    || state.agentsOnly || state.hostDescriptor) return
+  const generation = runtime.connectionGeneration
+  const started = Date.now()
+  const descriptor = await requireProxy().hostDescribe()
+  const current = useAppStore.getState()
+  if (generation !== runtime.connectionGeneration || current.connection.phase !== 'connected'
+    || current.selectedDevice?.deviceId !== deviceId) return
+  useAppStore.setState({ hostDescriptor: descriptor })
+  connectionLog('route', { generation, hostDescribeMs: Date.now() - started })
+}
+
 export const requireSessionTools = (sessionId?: string) => runtime.connection.requireSessionTools(sessionId)
 export const requireBotClient = () => runtime.connection.requireBotClient()
 export const requireConnectionRpc = () => runtime.connection.createRpcCaller()
 export const getConnectionGeneration = () => runtime.connectionGeneration
+export const selectCommandRunning = (state: AppState) =>
+  state.busyAction === 'command' || hasPendingHarnessCommand(state, runtime)
 export const supportsPushWake = () => runtime.connection.supportsPushWake?.() === true
 
 export const stopConnectionRecovery = () => runtime.connection.stopRecovery().catch(() => undefined)
@@ -61,6 +81,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   hostSessionEvents: false,
   hostWorkspaceGit: false,
   hostWorkspaceGitTurns: false,
+  acpMessageForkSupported: false,
   codexAvailable: false,
   cursorAvailable: false,
   antigravityAvailable: false,
@@ -103,6 +124,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   transportPreference: 'auto',
   languagePreference: 'system',
   language: getActiveLanguage(),
+  hapticsEnabled: false, // Stay quiet until local preferences are loaded.
   compactHistory: false,
   themePreference: 'system',
   highContrastPreference: 'system',

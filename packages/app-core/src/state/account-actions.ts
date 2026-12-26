@@ -1,5 +1,6 @@
+import { connectionLog } from '../services/connection-log'
 import { normalizeServerUrl } from '../lib/server-url'
-import * as Haptics from 'expo-haptics'
+import { triggerResultHaptic } from '../ui/haptics'
 import { resolveAutoConnectDevice } from '../lib/auto-connect'
 import { friendlyError, isSessionAuthError, RemoteApiError } from '../lib/errors'
 import { applyLanguagePreference, strings as zhCN } from '../locales/i18n'
@@ -29,6 +30,7 @@ import {
   loadDefaultPermissionPreset,
   loadFavoriteWorkspaces,
   loadCompactHistory,
+  loadHapticsEnabled,
   loadLanguagePreference,
   loadLastConnectedDeviceId,
   loadOrCreateIdentity,
@@ -47,6 +49,7 @@ import {
   saveDefaultPermissionPreset,
   saveFavoriteWorkspaces,
   saveCompactHistory,
+  saveHapticsEnabled,
   saveHighContrast,
   saveLanguagePreference,
   saveRecentWorkspaces,
@@ -72,7 +75,16 @@ type AccountActions = Pick<AppState,
 
 export function createAccountActions({ set, get }: StoreAccess): AccountActions {
   let accountGeneration = 0
-  let refreshGeneration = 0
+  let directoryRequest: AbortController | undefined
+  let directoryFlight: { promise: Promise<void>; current: () => boolean } | undefined
+  let recentDirectory: { at: number; current: () => boolean } | undefined
+  function invalidateDirectory() {
+    directoryRequest?.abort()
+    directoryRequest = undefined
+    directoryFlight = undefined
+    recentDirectory = undefined
+    set({ refreshing: false, startupHostName: undefined, startupPins: undefined })
+  }
   let accountChanges = 0
   let lastDirectoryError: string | undefined
   let effects: Promise<unknown> = Promise.resolve()
@@ -91,11 +103,11 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     return () => generation === accountGeneration && get().config === config && get().identity === identity
   }
 
-  async function change<T>(operation: () => Promise<T>, refresh = false): Promise<T> {
+  async function change<T>(operation: () => Promise<T>, refresh: boolean | 'startup' = false): Promise<T> {
     const generation = ++accountGeneration
-    ++refreshGeneration
     ++accountChanges
-    set({ refreshing: false, pendingAutoConnectDeviceId: undefined })
+    invalidateDirectory()
+    set({ refreshing: false, startupHostName: undefined, pendingAutoConnectDeviceId: undefined })
     let result: T
     try {
       result = await exclusive(operation)
@@ -103,7 +115,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
       --accountChanges
     }
     if (refresh && (result === true || result === undefined) && accountChanges === 0 && generation === accountGeneration) {
-      await get().refreshDevices()
+      await get().refreshDevices(refresh === 'startup' ? 'startup' : undefined)
     }
     return result
   }
@@ -136,7 +148,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     async bootstrap() {
       set({ bootPhase: 'loading', error: undefined, pendingAutoConnectDeviceId: undefined, reauthRequired: false })
       try {
-        const [config, identity, transportPreference, languagePreference, themePreference, highContrastPreference, chatAppearance, activityDockMode, quickPromptActionMode, busySendMode, memberShortcutScopes, membershipLinkHiddenUntil, statusBarVisible, favoriteWorkspaces, recentWorkspaces, lastConnectedDeviceId, defaultPermissionPreset, compactHistory] = await Promise.all([
+        const [config, identity, transportPreference, languagePreference, themePreference, highContrastPreference, chatAppearance, activityDockMode, quickPromptActionMode, busySendMode, memberShortcutScopes, membershipLinkHiddenUntil, statusBarVisible, favoriteWorkspaces, recentWorkspaces, lastConnectedDeviceId, defaultPermissionPreset, compactHistory, hapticsEnabled] = await Promise.all([
           loadServerConfig(),
           loadOrCreateIdentity(),
           loadTransportPreference(),
@@ -155,6 +167,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
           loadLastConnectedDeviceId(),
           loadDefaultPermissionPreset(),
           loadCompactHistory(),
+          loadHapticsEnabled(),
         ])
         const language = applyLanguagePreference(languagePreference)
         set({
@@ -174,6 +187,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
           membershipLinkHiddenUntil,
           statusBarVisible,
           compactHistory,
+          hapticsEnabled,
           defaultPermissionPreset,
           favoriteWorkspaces,
           recentWorkspaces,
@@ -412,90 +426,135 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
       }
     },
 
-    async refreshDevices() {
+    async refreshDevices(mode) {
+      if (mode !== 'force' && directoryFlight?.current()) return directoryFlight.promise
+      if (mode === 'auto' && recentDirectory?.current() && performance.now() - recentDirectory.at < 3_000) return
+      recentDirectory = undefined
       const { config, identity } = get()
       if (accountChanges > 0 || config === undefined || identity === undefined) return
       const sameAccount = captureAccount()
-      const refresh = ++refreshGeneration
-      const current = () => sameAccount() && refresh === refreshGeneration && accountChanges === 0
-      set({ refreshing: true })
-      try {
-        const authenticated = await exclusive(async () => {
-          if (!current()) return undefined
-          const trusted = await loadTrustedHosts()
-          if (!current()) return undefined
-          const session = await serverSession.authenticate(config.baseUrl, identity)
-          return { ...session, trusted }
-        })
-        if (!current() || authenticated === undefined) return
-        const result = await reconcileTrustedDevices(authenticated.api, authenticated.trusted)
-        if (!current()) return
-        await exclusive(async () => {
-          // Sequential read/modify/write avoids losing removals from the same
-          // trusted-host list, and no new account can publish during cleanup.
-          for (const deviceId of result.missingTrustedDeviceIds) {
-            if (!current()) return
-            await forgetHost(deviceId)
-            if (!current()) return
-            await clearCodexPermissionPresets(deviceId)
+      directoryRequest?.abort()
+      const refresh = new AbortController()
+      directoryRequest = refresh
+      const current = () => sameAccount() && !refresh.signal.aborted && accountChanges === 0
+      const run = async () => {
+        const started = Date.now()
+        try {
+          const authenticated = await exclusive(async () => {
+            if (!current()) return undefined
+            // Drain both reads before releasing the credential write lock.
+            const [pins, auth] = await Promise.allSettled([
+              loadTrustedHosts(), serverSession.authenticate(config.baseUrl, identity),
+            ])
+            if (auth.status === 'rejected') throw auth.reason
+            if (pins.status === 'rejected') throw pins.reason
+            const trusted = pins.value
+            const session = auth.value
+            return { ...session, trusted }
+          })
+          if (!current() || authenticated === undefined) return
+          // A pin can select a dial target, never grant access or assert presence.
+          const credentials = authenticated.credentials
+          if (mode === 'startup' && credentials?.serverUrl === config.baseUrl
+            && credentials.deviceId === identity.deviceId && credentials.account === config.account) {
+            const startupPins = authenticated.trusted.filter(host => host.trusted && host.role !== 'client'
+              && host.identityKey && host.membershipId && host.deviceId)
+            if (startupPins.length) set({ startupPins })
           }
-        })
-        if (!current()) return
-        pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
-        const failedIds = new Set(result.lookupFailedDeviceIds ?? [])
-        const mismatchCount = result.keyMismatchDeviceIds?.length ?? 0
-        const allLookupsFailed = failedIds.size > 0 && result.devices.every(device => failedIds.has(device.deviceId))
-        const directoryError = mismatchCount > 0
-          ? zhCN.devices.identityChangedError
-          : allLookupsFailed
-            ? friendlyError(result.lookupError ?? new Error(zhCN.devices.loadFailed))
-            : undefined
-        const previousDirectoryError = lastDirectoryError
-        lastDirectoryError = directoryError
-        set(state => {
-          const refreshedSelected = state.selectedDevice === undefined
-            ? undefined
-            : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
-          const staleOfflineErrorCleared = directoryError === undefined
-            && state.error !== undefined
-            && state.error === state.connection.error
-            && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
-            && refreshedSelected?.online === true
-          return {
-            devices: result.devices,
-            selectedDevice: state.selectedDevice === undefined ? undefined : {
-              ...state.selectedDevice,
-              name: refreshedSelected?.name ?? state.selectedDevice.name,
-            },
-            refreshing: false,
-            ...(directoryError !== undefined
-              ? { error: directoryError }
-              : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
-                ? { error: undefined }
-                : {}),
+          const lastId = get().lastConnectedDeviceId
+          if (lastId && !get().selectedDevice) {
+            set({ startupHostName: authenticated.trusted.find(host => host.deviceId === lastId)?.name ?? '' })
           }
-        })
-      } catch (error) {
-        if (!current()) return
-        if (isSessionAuthError(error)) {
-          await get().requireReauth(friendlyError(error))
-          return
+          const result = await reconcileTrustedDevices(authenticated.api, authenticated.trusted, {
+            signal: refresh.signal,
+          })
+          if (!current()) return
+          // Remove revoked targets from routing before disconnect clears selectedDevice.
+          const denied = new Set([...result.missingTrustedDeviceIds, ...(result.keyMismatchDeviceIds ?? []),
+            ...(result.unavailableDeviceIds ?? [])])
+          set(state => ({
+            startupPins: state.startupPins?.filter(host => !denied.has(host.deviceId)),
+            ...(denied.size ? { devices: state.devices.filter(host => !denied.has(host.deviceId)) } : {}),
+          }))
+          const selected = get().selectedDevice
+          if (selected && denied.has(selected.deviceId)) {
+            await get().disconnect()
+            if (!current()) return
+          }
+          await exclusive(async () => {
+            // Sequential read/modify/write avoids losing removals from the same
+            // trusted-host list, and no new account can publish during cleanup.
+            for (const deviceId of result.missingTrustedDeviceIds) {
+              if (!current()) return
+              await forgetHost(deviceId)
+              if (!current()) return
+              await clearCodexPermissionPresets(deviceId)
+            }
+          })
+          if (!current()) return
+          recentDirectory = { at: performance.now(), current: sameAccount }
+          pruneHiddenOfflineHosts(hostListScope(config), new Set(result.devices.map(device => device.deviceId)))
+          const directoryError = result.keyMismatchDeviceIds?.length ? zhCN.devices.identityChangedError : undefined
+          const previousDirectoryError = lastDirectoryError
+          lastDirectoryError = directoryError
+          set(state => {
+            const refreshedSelected = state.selectedDevice === undefined
+              ? undefined
+              : result.devices.find(device => device.deviceId === state.selectedDevice?.deviceId)
+            const staleOfflineErrorCleared = directoryError === undefined
+              && state.error !== undefined
+              && state.error === state.connection.error
+              && (state.connection.errorCode === 'HOST_OFFLINE' || state.connection.errorCode === 'DEVICE_OFFLINE')
+              && refreshedSelected?.online === true
+            return {
+              devices: result.devices,
+              startupPins: undefined,
+              selectedDevice: state.selectedDevice === undefined ? undefined : {
+                ...state.selectedDevice,
+                name: refreshedSelected?.name ?? state.selectedDevice.name,
+              },
+              refreshing: false,
+              ...(directoryError !== undefined
+                ? { error: directoryError }
+                : state.error !== undefined && (state.error === previousDirectoryError || staleOfflineErrorCleared)
+                  ? { error: undefined }
+                  : {}),
+            }
+          })
+        } catch (error) {
+          if (!current()) return
+          if (isSessionAuthError(error)) {
+            await get().requireReauth(friendlyError(error))
+            return
+          }
+          const message = friendlyError(error)
+          lastDirectoryError = message
+          set({ refreshing: false, error: message })
+        } finally {
+          connectionLog('devices', { directoryMs: Date.now() - started })
+          if (directoryRequest === refresh) {
+            directoryRequest = undefined
+            directoryFlight = undefined
+            set({ startupHostName: undefined })
+          }
         }
-        const message = friendlyError(error)
-        lastDirectoryError = message
-        set({ refreshing: false, error: message })
       }
+      const promise = run()
+      directoryFlight = { promise, current }
+      set({ refreshing: true, startupHostName: !get().selectedDevice && get().lastConnectedDeviceId ? '' : undefined })
+      return promise
     },
 
     async trustDevice(device) {
       const current = captureAccount()
       if (accountChanges > 0 || device.identityKey.length === 0) return false
+      invalidateDirectory()
       await exclusive(async () => { if (current()) await trustHost(device) })
       if (!current()) return false
       set(state => ({
         devices: state.devices.map(item => item.deviceId === device.deviceId ? { ...item, trusted: true } : item),
       }))
-      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      triggerResultHaptic('success')
       return true
     },
 
@@ -527,6 +586,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
         const renamed = await api.renameAccountDevice(deviceId, trimmed)
         // Ignore an old account's response after sign-out or server switching.
         if (!current()) return false
+        invalidateDirectory()
         const updateShortcut = (item: WorkspaceShortcut) => item.deviceId === deviceId
           ? { ...item, deviceName: renamed.name }
           : item
@@ -563,6 +623,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
       try {
         const { api } = await serverSession.authenticate(config.baseUrl, identity)
         await api.removeAccountDevice(deviceId)
+        invalidateDirectory()
         if (get().selectedDevice?.deviceId === deviceId) await get().disconnect()
         await forgetHost(deviceId)
         useAttentionStore.getState().evictHost(deviceId)
@@ -617,6 +678,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
         membershipLinkHiddenUntil: 0,
         statusBarVisible: true,
         compactHistory: false,
+        hapticsEnabled: true,
         defaultPermissionPreset: 'default',
         lastConnectedDeviceId: undefined,
         pendingAutoConnectDeviceId: undefined,
@@ -626,7 +688,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     },
 
     async signOut() {
-      const { config, identity, languagePreference, themePreference, highContrastPreference, chatAppearance, activityDockMode, quickPromptActionMode, busySendMode, memberShortcutScopes, membershipLinkHiddenUntil, statusBarVisible, defaultPermissionPreset, compactHistory } = get()
+      const { config, identity, languagePreference, themePreference, highContrastPreference, chatAppearance, activityDockMode, quickPromptActionMode, busySendMode, memberShortcutScopes, membershipLinkHiddenUntil, statusBarVisible, defaultPermissionPreset, compactHistory, hapticsEnabled } = get()
       await get().disconnect()
       useAttentionStore.getState().reset()
       await clearDownloads().catch(() => {})
@@ -651,6 +713,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
       if (membershipLinkHiddenUntil > Date.now()) await saveMembershipLinkHiddenUntil(membershipLinkHiddenUntil)
       await saveStatusBarVisible(statusBarVisible)
       await saveCompactHistory(compactHistory)
+      await saveHapticsEnabled(hapticsEnabled)
       await saveDefaultPermissionPreset(defaultPermissionPreset)
       const nextIdentity = await loadOrCreateIdentity()
       set({
@@ -668,7 +731,7 @@ export function createAccountActions({ set, get }: StoreAccess): AccountActions 
     ...actions,
     bootstrap: async () => {
       const generation = accountGeneration + 1
-      await change(() => actions.bootstrap(), true)
+      await change(() => actions.bootstrap(), 'startup')
       if (generation === accountGeneration && get().bootPhase === 'ready' && !get().reauthRequired && accountChanges === 0) {
         set({ pendingAutoConnectDeviceId: resolveAutoConnectDevice(get().devices, get().lastConnectedDeviceId)?.deviceId })
       }

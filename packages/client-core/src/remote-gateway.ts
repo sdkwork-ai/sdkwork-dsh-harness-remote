@@ -1,4 +1,7 @@
 import {
+  AGENT_BACKENDS_CAPABILITY,
+  DSH_GO_AGENTS_CAPABILITY,
+  DSH_GO_AGENTS_ONLY_CAPABILITY,
   LARGE_SECURE_MESSAGES_CAPABILITY,
   base64ToBytes as decodeCanonicalBase64,
   bytesToBase64,
@@ -62,6 +65,7 @@ export function canReplayOversizedResponse(endpoint: string, payload?: unknown):
 const DIRECT_REMOTE_CALL_BYTES = 2 * 1024 * 1024
 const REMOTE_COMMAND_LIST_MIN_VERSION = [0, 3, 16] as const
 // A cancelled call is never replayed; cleanup must not wait out the default deadline.
+const STREAM_CLOSE_TIMEOUT_MS = 2_000
 const TRANSFER_CLOSE_TIMEOUT_MS = 5_000
 const DEFAULT_TRANSFER_TIMEOUT_MS = 60_000
 const DEFAULT_TRANSFER_CHUNK_TIMEOUT_MS = 30_000
@@ -85,6 +89,8 @@ export interface RemoteHostFeatures {
   sessionEvents: boolean
   sessionListArchiveFilter: boolean
   pluginRoute: boolean
+  agentBackends?: true
+  agentsOnly?: true
   capabilities: readonly string[]
   workspaceTypes?: readonly RemoteWorkspaceTypeDescription[]
   sameLinkIpv6Endpoints?: readonly string[]
@@ -180,12 +186,15 @@ export async function probeRemoteHostFeatures(
   const apiProxy = capabilities.has('harness.api.v1')
   const remoteV1 = capabilities.has('harness.remote.v1')
   const remoteV3 = capabilities.has('harness.remote.v3')
+  const agentBackends = capabilities.has(AGENT_BACKENDS_CAPABILITY) || capabilities.has(DSH_GO_AGENTS_CAPABILITY)
+  const agentsOnlyCap = capabilities.has(DSH_GO_AGENTS_ONLY_CAPABILITY)
   if (remoteV1 && remoteV3) {
     throw new RemoteGatewayError('INVALID_MESSAGE', 'The remote Host advertised conflicting Harness Session formats.')
   }
   const sessionFormat = remoteV3 ? 3 as const : undefined
   const remoteGateway = remoteV3 || remoteV1
-  if (!apiProxy && !remoteGateway) {
+  const agentsOnly = !apiProxy && !remoteGateway && (agentBackends || agentsOnlyCap)
+  if (!apiProxy && !remoteGateway && !agentsOnly) {
     throw new RemoteGatewayError('FEATURE_NOT_SUPPORTED', 'The remote Host exposes no supported Harness transport.')
   }
   const workspaceTypes = isRecord(value) && 'workspaceTypes' in value ? parseRemoteWorkspaceTypes(value.workspaceTypes) : undefined
@@ -208,6 +217,8 @@ export async function probeRemoteHostFeatures(
     sessionEvents: capabilities.has(REMOTE_SESSION_EVENTS_CAPABILITY),
     sessionListArchiveFilter: capabilities.has(REMOTE_SESSION_LIST_ARCHIVE_FILTER_CAPABILITY),
     pluginRoute: capabilities.has('plugin.route.v1'),
+    ...(agentBackends ? { agentBackends: true as const } : {}),
+    ...(agentsOnly || agentsOnlyCap ? { agentsOnly: true as const } : {}),
     capabilities: description.capabilities,
     ...(sameLinkIpv6Endpoints?.length ? { sameLinkIpv6Endpoints } : {}),
     ...(description.sameLinkIpv6PairProbe === true ? { sameLinkIpv6PairProbe: true } : {}),
@@ -314,7 +325,14 @@ export class RemoteTypertGateway {
     const reads = new AbortController()
     const transferFrames = streamTransferClients.has(this.client)
     const remoteClose = { enabled: true }
-    const unsubscribe = this.client.onEvent(event => routeStreamEvent(event, streamId, queue))
+    // The Host removes its slot before publishing stream.closed. Waiting for
+    // a redundant close acknowledgement can hide a failure for an RPC timeout.
+    let ended = false
+    const unsubscribe = this.client.onEvent(event => {
+      if (event.event === 'harness.remote.stream.closed'
+        && (event.data as Partial<HarnessRemoteStreamClosedData>).streamId === streamId) ended = true
+      routeStreamEvent(event, streamId, queue)
+    })
     const unsubscribeClose = this.client.onClose(() => {
       reads.abort()
       queue.fail(new RemoteGatewayError('TRANSPORT_CLOSED', 'The remote Harness stream transport closed.'))
@@ -330,7 +348,8 @@ export class RemoteTypertGateway {
       // The Host registers the stream before the open RPC settles: a failed or
       // aborted open must still release the slot or it leaks until the
       // connection drops (every open consumes one of the per-connection limit).
-      void this.client.rpc('harness.remote.stream.close', { streamId }).catch(() => undefined)
+      if (!ended) void this.client.rpc('harness.remote.stream.close', { streamId }, undefined,
+        { timeoutMs: STREAM_CLOSE_TIMEOUT_MS }).catch(() => undefined)
       throw error
     }
     let disposed = false
@@ -342,7 +361,8 @@ export class RemoteTypertGateway {
       unsubscribeClose()
       reads.abort()
       queue.close()
-      if (remoteClose.enabled) await this.client.rpc('harness.remote.stream.close', { streamId }).catch(() => undefined)
+      if (!ended && remoteClose.enabled) await this.client.rpc('harness.remote.stream.close', { streamId }, undefined,
+        { timeoutMs: STREAM_CLOSE_TIMEOUT_MS }).catch(() => undefined)
     }
     return new RemoteGatewayStreamController(
       this.iterate(streamId, queue, reads.signal, transferFrames, dispose), remoteClose, dispose,

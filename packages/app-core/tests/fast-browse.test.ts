@@ -28,6 +28,7 @@ const { client, proxy } = vi.hoisted(() => ({
 vi.mock('expo-haptics', () => ({ impactAsync: vi.fn(), ImpactFeedbackStyle: { Light: 'light' } }))
 vi.mock('../src/services/storage', () => ({ saveRecentWorkspaces: vi.fn() }))
 vi.mock('../src/services/remote-runtime', () => ({ AndroidRemoteRuntime: class {
+  async checkHealth() { return false }
   async configureHistory(value: boolean) { await client.configureHistory(value) }
   requireCodex() { return client }
   requireProxy() { return proxy }
@@ -50,7 +51,7 @@ describe('Tracked /compact', () => {
     })
     try {
       await expect(state.sendMessage('/compact')).resolves.toBe('sent')
-      expect(proxy.compactSessionTracked).toHaveBeenCalledWith(target.sessionId)
+      expect(proxy.compactSessionTracked).toHaveBeenCalledWith(target.sessionId, { onStatus: expect.any(Function) })
       expect(state.error).toBeUndefined()
       expect(state.commandResult).toMatchObject({
         sessionId: target.sessionId,
@@ -200,6 +201,71 @@ describe('Codex permission inheritance', () => {
 })
 
 describe('fast browsing without changing writer ownership', () => {
+  it('keeps each Codex send before its reply across late echoes, steering and history recovery', async () => {
+    const scenarios = ['late echo', 'completion', 'steer', 'history only', 'mid-turn history', 'paged history']
+    await runScenarios(scenarios.map(name => ({
+      name, run: async () => {
+        const target = session('a')
+        const turnId = 'turn-2'
+        const input = { id: 'u2', type: 'userMessage', content: [{ type: 'text', text: 'again' }] }
+        const reply = { id: 'a2', type: 'agentMessage', text: 'done' }
+        const tool = { id: 'tool', type: 'commandExecution', command: 'pwd', status: 'completed' }
+        const frame = (item: typeof input | typeof reply | typeof tool) => ({
+          method: 'item/completed', params: { threadId: 'a', turnId, item },
+        })
+        const record = (seq: number, type: string, data: unknown) => ({ type: 'event', event: { seq, time: 1000, type, data } })
+        const prior = [
+          record(0, 'turn/start', { turn: 1, nativeTurnId: 'turn-1' }),
+          record(1, 'user/message', { ...input, id: 'u1', source: { kind: 'user' } }),
+          record(2, 'assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'first' }] } }),
+          record(3, 'turn/end', { turn: 1, reason: 'completed' }),
+        ]
+        const latest = [
+          record(4, 'turn/start', { turn: 2, nativeTurnId: turnId }),
+          record(5, 'user/message', { ...input, source: { kind: 'user' } }),
+          record(6, 'assistant/message', { turn: 2, codexTurnId: turnId, message: { id: reply.id, content: [{ type: 'text', text: reply.text }] } }),
+        ]
+        let refreshed = false
+        client.request.mockImplementation(async (method, args) => {
+          if (method === 'thread/read') return { thread: thread('a') }
+          if (method === 'turn/start') return { turn: { id: turnId } }
+          if (method !== 'dsh/sessionHistory') return {}
+          if (!refreshed) return { ...page('a'), records: prior }
+          if (name === 'mid-turn history') return { ...page('a', [], true), records: latest.slice(1) }
+          if (name === 'paged history') return args.beforeSeq === undefined
+            ? { ...page('a', [], true), records: latest.slice(2) }
+            : { ...page('a'), records: [...prior, ...latest.slice(0, 2)] }
+          return { ...page('a'), records: [...prior, ...latest] }
+        })
+        expect(await state.openSession(target)).toBe(true)
+        if (name === 'steer') {
+          runtime.enqueueCodexFrame(runtime.sessionLoadGeneration, { method: 'turn/started', params: { turn: { id: turnId } } })
+          runtime.enqueueCodexFrame(runtime.sessionLoadGeneration, frame({ ...reply, id: 'before-steer' }))
+        }
+        expect(await state.sendMessage('again')).toBe('sent')
+        const ids = () => state.messages[target.sessionId]?.map(row => row.id)
+        if (name.includes('history')) {
+          refreshed = true
+          expect(await state.openSession(target, { fillCompletedTurn: false })).toBe(true)
+          if (name === 'paged history') {
+            expect(ids()).toEqual([expect.stringMatching(/^local:/), 'a2'])
+            await state.loadOlderHistory()
+          }
+          expect(ids()).toEqual(name === 'mid-turn history' ? ['u2', 'a2'] : ['u1', 'a1', 'u2', 'a2'])
+        } else {
+          state.handleCodexFrames([frame(tool), frame(reply)])
+          state.handleCodexFrame(name === 'completion'
+            ? { method: 'turn/completed', params: { turn: { id: turnId, items: [input, tool, reply] } } }
+            : frame(input))
+          state.handleCodexFrame(frame(input))
+          expect(ids()).toEqual(['u1', 'a1', ...(name === 'steer' ? ['before-steer'] : []), 'u2', 'tool', 'a2'])
+        }
+        expect(client.request.mock.calls.map(([method]) => method).filter(method => method.startsWith('turn/')))
+          .toEqual([name === 'steer' ? 'turn/steer' : 'turn/start'])
+      },
+    })), prepareScenario)
+  })
+
   it('reconfigures global history mode before reads and invalidates pagination across mode changes', async () => {
     const target = session('a')
     state.compactHistory = false
@@ -236,7 +302,7 @@ describe('fast browsing without changing writer ownership', () => {
     expect(await state.sendMessage('do not dispatch')).toBe('rejected')
     expect(proxy.sessionPrompt).not.toHaveBeenCalled()
     await tick()
-    expect(client.request).toHaveBeenCalledWith('dsh/sessionHistory', { threadId: 'a', maxMessages: 16 }, expect.any(AbortSignal))
+    expect(client.request).toHaveBeenCalledWith('dsh/sessionHistory', { threadId: 'a', maxMessages: 32 }, expect.any(AbortSignal))
     fresh.resolve(page('a', [20, 21])); expect(await pending).toBe(true)
     expect(state.messages[a.sessionId]?.length).toBe(2)
     expect(client.request.mock.calls.map(c => c[0])).not.toContain('thread/resume')
@@ -307,6 +373,55 @@ describe('fast browsing without changing writer ownership', () => {
     expect(client.request).not.toHaveBeenCalled()
   })
 
+
+  it('prefetches beyond a single Codex prompt and pages past activity without losing the retry cursor', async () => {
+    const target = session('long')
+    const cursors: Array<number | undefined> = []
+    const prompt = (seq: number) => ({ type: 'event', event: {
+      type: 'user/message', seq, time: 1, data: {
+        id: `q${seq}`, source: { kind: 'user' }, content: [{ type: 'text', text: 'question' }],
+      },
+    } })
+    client.request.mockImplementation(async (method, args) => {
+      if (method === 'thread/read') return { thread: thread('long') }
+      const before = args.beforeSeq
+      cursors.push(before)
+      if (before === undefined) return { ...page('long', [], true), records: [prompt(50)] }
+      if (before === 20 && cursors.length === 5) return page('long', [], true)
+      if (before === 20) return { ...page('long', [], true), records: [
+        { type: 'event', event: { type: 'tool/call', seq: 10, time: 1, data: { name: 'shell', callId: 'tool' } } },
+      ] }
+      if (before === 10) return { ...page('long'), records: [prompt(0)] }
+      return page('long', [before - 10], true)
+    })
+    expect(await state.openSession(target)).toBe(true)
+    await vi.waitFor(() => expect(state.oldestLoadedSeq).toBe(20))
+    expect(cursors).toEqual([undefined, 50, 40, 30])
+    expect(client.request).toHaveBeenCalledWith('dsh/sessionHistory', { threadId: 'long', beforeSeq: 50, maxMessages: 120 }, expect.any(AbortSignal))
+    await state.loadOlderHistory()
+    expect(state.oldestLoadedSeq).toBe(20)
+    expect(state.historyHasMore).toBe(true)
+    await state.loadOlderHistory()
+    expect(cursors.slice(4)).toEqual([20, 20, 10])
+    expect(state.historyHasMore).toBe(false)
+    expect(state.messages[target.sessionId]?.map(item => item.id)).toEqual(['q0', 'tool', 'm20', 'm30', 'm40', 'q50'])
+  })
+
+  it('does not let a live Codex echo hide missing pages between a cached prefix and the new tail', async () => {
+    const a = session('a')
+    state.selectedSession = a
+    state.messages[a.sessionId] = [...foldHistory([event(1)], a.sessionId), {
+      kind: 'message', role: 'assistant', id: 'm40', text: 'live', sessionId: a.sessionId, createdAt: 1,
+    }]
+    state.oldestLoadedSeq = 1
+    state.historyHasMore = false
+    client.request.mockImplementation(async (method, args) => method === 'thread/read'
+      ? { thread: thread(args.threadId) } : page('a', [40, 41], true))
+    await state.openSession(a, { fillCompletedTurn: false })
+    expect(state.oldestLoadedSeq).toBe(40)
+    expect(state.historyHasMore).toBe(true)
+    expect(state.messages[a.sessionId]?.map(item => item.id)).toEqual(['m40', 'm41'])
+  })
 
   it('shows the tail first, caps background reads at three and resumes to the human prompt', async () => {
     const target = session('long', false)
@@ -405,8 +520,8 @@ describe('fast browsing without changing writer ownership', () => {
     const reconnect = deferred<boolean>(), timeout = Object.assign(new Error('RPC timed out'), { code: 'RPC_TIMEOUT' })
     client.request.mockRejectedValue(timeout)
     state.reconnect = vi.fn(() => reconnect.promise)
-    const old = state.openSession(session('a')); await tick()
-    expect(state.reconnect).toHaveBeenCalledOnce()
+    const old = state.openSession(session('a'))
+    await vi.waitFor(() => expect(state.reconnect).toHaveBeenCalledOnce())
     client.request.mockImplementation(async (method, args) => method === 'thread/read' ? { thread: thread(args.threadId) } : page(args.threadId))
     expect(await state.openSession(session('b'))).toBe(true)
     reconnect.resolve(true); expect(await old).toBe(false)

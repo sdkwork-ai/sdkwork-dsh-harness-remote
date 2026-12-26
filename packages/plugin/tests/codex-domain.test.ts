@@ -1,3 +1,4 @@
+import { HiveHost } from '../src/hive/host.js'
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
@@ -42,6 +43,74 @@ const cleanupScenario1 = async () => {
 afterEach(cleanupScenario1)
 
 describe('CodexRemoteDomain', () => {
+  it('changes only the selected Go Codex thread after opening with workspace defaults', async () => {
+    const { root } = await directories()
+    const app = new FakeAppServer(root)
+    const domain = new CodexRemoteDomain({ enabled: true, binary: 'codex' }, logger(), () => app)
+    await domain.start()
+    const peer = domain.createPeer({ connectionId: 'owner', peerDeviceId: 'phone' } as never, async (_, data) => {
+      hive.consume(data)
+    })!
+    const hive = new HiveHost(peer, () => domain.isAvailable())
+    const run = (request: unknown) => hive.call({ args: { request } })
+    try {
+      const open = { op: 'open', backend: 'codex', feed: true, lang: 'zh', mode: 'full-access' }
+      const created = await run({ ...open, target: { kind: 'create', cwd: root } })
+      expect(created).toMatchObject({ ok: true, result: { capabilities: { modes: { current: 'full-access' } } } })
+      const { key } = created.result as { key: string }
+      const settings = () => app.calls.filter(c => c.method === 'thread/settings/update').map(c => c.params)
+      expect(app.calls.find(c => c.method === 'thread/start')?.params).toMatchObject({
+        sandbox: 'workspace-write', approvalPolicy: 'on-request',
+      })
+      expect(settings()).toEqual([{ threadId: 'new-thread', sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' }])
+      expect(await run({ op: 'mode', key, mode: 'auto' })).toMatchObject({ ok: true, result: { mode: 'auto', synthetic: false } })
+      expect(settings()[1]).toMatchObject({ threadId: 'new-thread', sandboxPolicy: { type: 'workspaceWrite' }, approvalPolicy: 'on-request' })
+      expect(await run({ ...open, target: { kind: 'resume', sessionId: 'new-thread' } })).toMatchObject({
+        ok: true, result: { key, capabilities: { modes: { current: 'full-access' } } },
+      })
+      expect(await run({ op: 'submit', key, input: { clientMessageId: 'one', text: 'sample' } })).toMatchObject({ ok: true })
+      const turn = app.calls.find(c => c.method === 'turn/start')!
+      expect(turn.params).not.toHaveProperty('approvalPolicy')
+      expect(turn.params).not.toHaveProperty('sandboxPolicy')
+      expect(await run({ op: 'mode', key, mode: 'auto' })).toMatchObject({ ok: false })
+      expect(settings()).toHaveLength(3)
+    } finally {
+      hive.close()
+      await domain.close()
+    }
+  })
+
+  it('keeps Hive text turns inside workspace authority and rejects duplicate or cross-peer commands', async () => {
+    const { base, root } = await directories()
+    const app = new FakeAppServer(root)
+    const domain = new CodexRemoteDomain({ enabled: true, binary: 'codex' }, logger(), () => app)
+    await domain.start()
+    const makeHost = (connectionId: string) => {
+      const peer = domain.createPeer({ connectionId, peerDeviceId: connectionId } as never, async (_, data) => {
+        host.consume(data)
+      })!
+      const host = new HiveHost(peer, () => domain.isAvailable())
+      return (request: unknown) => host.call({ args: { request } })
+    }
+    try {
+      const run = makeHost('owner')
+      const open = (cwd: string) => run({ op: 'open', backend: 'codex', feed: true, target: { kind: 'create', cwd } })
+      expect(await open(join(base, 'missing'))).toMatchObject({ ok: false })
+      const created = await open(root)
+      expect(created).toMatchObject({ ok: true, result: { sessionId: 'new-thread' } })
+      const { key } = created.result as { key: string }
+      const submit = { op: 'submit', key, input: { clientMessageId: 'first', text: 'sample' } }
+      expect(await makeHost('other')(submit)).toMatchObject({ ok: false })
+      expect(await run(submit)).toMatchObject({ ok: true, result: { accepted: true } })
+      expect(await run(submit)).toMatchObject({ result: { accepted: false } })
+      expect(app.calls.filter(call => call.method === 'turn/start')).toHaveLength(1)
+      expect(await run({ op: 'cancel', key, target: { instanceId: key, turnToken: 0 } })).toMatchObject({ result: { outcome: 'unknown' } })
+      expect(app.calls.some(call => call.method === 'turn/interrupt')).toBe(false)
+    } finally {
+      await domain.close()
+    }
+  })
+
   it('enables and disables CodeX live without replacing authenticated peers', async () => {
     const app = new FakeAppServer('/unused')
     const domain = new CodexRemoteDomain({ enabled: false, binary: 'codex' }, logger(), () => app)
@@ -574,6 +643,47 @@ describe('CodexRemoteDomain', () => {
         }
       },
     })), cleanupScenario1)
+  })
+
+  it('restores only the Host-confirmed policy of a released thread and strips restore flags upstream', async () => {
+    const { restore } = JSON.parse(await readFile(new URL(
+      '../../protocol/fixtures/protocol/v1/codex/permission-snapshots.json', import.meta.url,
+    ), 'utf8'))
+    const { root } = await directories()
+    const app = new FakeAppServer(root)
+    const threadId = 'allowed-thread'
+    const domain = new CodexRemoteDomain({ enabled: true, binary: 'codex' }, logger(), () => app)
+    await domain.start()
+    const peer = domain.createPeer({ connectionId: 'desktop', peerDeviceId: 'device' }, async () => {})!
+    const upstream = app.call.bind(app)
+    let loaded = false
+    const resume = vi.fn(async (params: unknown) => ({
+      thread: { id: threadId, cwd: root }, approvalPolicy: 'never', sandbox: { type: 'dangerFullAccess' },
+    }))
+    vi.spyOn(app, 'call').mockImplementation(async (method, params) => {
+      if (method === 'thread/read') return { thread: { id: threadId, cwd: root, status: { type: loaded ? 'idle' : 'notLoaded' } } }
+      if (method === 'thread/resume') return resume(params)
+      return upstream(method, params)
+    })
+    try {
+      await peer.call(restore)
+      expect(resume).not.toHaveBeenCalled()
+      await expect(peer.call({ ...restore, params: { ...restore.params, permissionPreset: 'danger-full-access' } }))
+        .rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
+      await peer.call({ method: 'thread/resume', params: { threadId, permissionPreset: 'danger-full-access' } })
+      const history = { method: 'dsh/sessionHistory', params: { threadId } }
+      await expect(peer.call(history)).resolves.toMatchObject({ permissionPreset: null, lastConfirmedPermissionPreset: 'danger-full-access' })
+      loaded = true
+      await peer.call(restore)
+      expect(resume).not.toHaveBeenCalled()
+      loaded = false
+      await peer.call(restore)
+      expect(resume).toHaveBeenCalledWith({ threadId, cwd: root, approvalPolicy: 'never', sandbox: 'danger-full-access', excludeTurns: true })
+      loaded = true
+      await expect(peer.call(history)).resolves.toMatchObject({ permissionPreset: 'danger-full-access' })
+      await peer.call(restore)
+      expect(resume).toHaveBeenCalledTimes(1)
+    } finally { await domain.close() }
   })
 
   it('confirms permission changes and fails closed on rejected updates', async () => {
@@ -2765,6 +2875,37 @@ describe('CodexRemoteDomain', () => {
     }
   }, 15000)
 
+  it('pages Codex replies at 512 KiB without dropping the boundary message', async () => {
+    const { root } = await directories()
+    const app = new FakeAppServer(root)
+    const original = app.call.bind(app)
+    const items = Array.from({ length: 3 }, (_, index) => ({
+      id: `a-${index}`, type: 'agentMessage', text: 'x'.repeat(180 * 1024), status: 'completed',
+    }))
+    vi.spyOn(app, 'call').mockImplementation(async (method, params) => method === 'thread/turns/list'
+      ? { data: [{ id: 'turn', status: 'completed', itemsView: 'full', items }], nextCursor: null }
+      : original(method, params))
+    const domain = new CodexRemoteDomain({ enabled: true, binary: 'codex' }, logger(), () => app)
+    try {
+      await domain.start()
+      const read = async (beforeSeq?: number) => await domain.call('observer', {
+        method: 'dsh/sessionHistory', params: { threadId: 'allowed-thread', maxMessages: 120, beforeSeq },
+      }) as { records: Array<{ event: { seq: number; type: string } }>; hasMore: boolean }
+      const page = await read()
+      expect(page.hasMore).toBe(true)
+      const bytes = Buffer.byteLength(JSON.stringify(page))
+      expect(bytes).toBeGreaterThan(256 * 1024)
+      expect(bytes).toBeLessThanOrEqual(512 * 1024)
+      const firstSeq = page.records[0]!.event.seq
+      const older = await read(firstSeq)
+      expect(older.hasMore).toBe(false)
+      expect(older.records.at(-1)!.event.seq).toBe(firstSeq - 1)
+      expect([...older.records, ...page.records].filter(row => row.event.type === 'assistant/message')).toHaveLength(3)
+    } finally {
+      await domain.close()
+    }
+  })
+
   it('bounds >4 MiB dsh/sessionHistory responses below MAX_SECURE_MESSAGE_BYTES and fails closed with non-retryable RESPONSE_TOO_LARGE on un-compactable envelopes', async () => {
     const { root } = await directories()
     const hugeText = 'r'.repeat(4 * 1024 * 1024 + 64 * 1024)
@@ -4102,6 +4243,70 @@ describe('codexBinaryCandidates', () => {
     }
   })
 
+  it.runIf(process.platform !== 'win32')('coalesces concurrent Store package probes into one PowerShell invocation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-store-probe-flight-'))
+    cleanup.push(root)
+    const shellDir = join(root, 'System32', 'WindowsPowerShell', 'v1.0')
+    const packageRoot = join(root, 'Store Apps', 'OpenAI.Codex')
+    const bin = join(packageRoot, 'app', 'resources', 'codex.exe')
+    const runs = join(root, 'powershell-runs.log')
+    await mkdir(shellDir, { recursive: true })
+    await mkdir(join(packageRoot, 'app', 'resources'), { recursive: true })
+    await writeFile(bin, '')
+    await writeFile(
+      join(shellDir, 'powershell.exe'),
+      '#!/bin/sh\nprintf "x\\n" >> "$LOCALAPPDATA/powershell-runs.log"\nsleep 0.2\nprintf "%s\\n" "$LOCALAPPDATA/Store Apps/OpenAI.Codex"\n',
+      { mode: 0o700 },
+    )
+    vi.stubEnv('SystemRoot', root)
+    vi.stubEnv('LOCALAPPDATA', root)
+    try {
+      const [first, second] = await Promise.all([
+        codexBinaryCandidatesAsync('codex', 'win32', root),
+        codexBinaryCandidatesAsync('codex', 'win32', root),
+      ])
+      expect(first).toEqual([bin, 'codex'])
+      expect(second).toEqual([bin, 'codex'])
+      expect(await readFile(runs, 'utf8')).toBe('x\n')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it.runIf(process.platform !== 'win32')('caches the Store install root so repeated probes do not rerun PowerShell', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-store-probe-cache-'))
+    cleanup.push(root)
+    const shellDir = join(root, 'System32', 'WindowsPowerShell', 'v1.0')
+    const packageRoot = join(root, 'Store Apps', 'OpenAI.Codex')
+    const bin = join(packageRoot, 'app', 'resources', 'codex.exe')
+    const runs = join(root, 'powershell-runs.log')
+    await mkdir(shellDir, { recursive: true })
+    await mkdir(join(packageRoot, 'app', 'resources'), { recursive: true })
+    await writeFile(bin, '')
+    await writeFile(
+      join(shellDir, 'powershell.exe'),
+      '#!/bin/sh\nprintf "x\\n" >> "$LOCALAPPDATA/powershell-runs.log"\nprintf "%s\\n" "$LOCALAPPDATA/Store Apps/OpenAI.Codex"\n',
+      { mode: 0o700 },
+    )
+    vi.stubEnv('SystemRoot', root)
+    vi.stubEnv('LOCALAPPDATA', root)
+    try {
+      const probe = join(shellDir, 'powershell.exe')
+      const original = await readFile(probe)
+      await writeFile(probe, '#!/bin/sh\nexit 1\n')
+      expect(await codexBinaryCandidatesAsync('codex', 'win32', root)).toEqual(['codex'])
+      await writeFile(probe, original)
+      expect(await codexBinaryCandidatesAsync('codex', 'win32', root)).toEqual([bin, 'codex'])
+      expect(await codexBinaryCandidatesAsync('codex', 'win32', root)).toEqual([bin, 'codex'])
+      expect(await readFile(runs, 'utf8')).toBe('x\n')
+      await rm(bin)
+      expect(await codexBinaryCandidatesAsync('codex', 'win32', root)).toEqual(['codex'])
+      expect(await readFile(runs, 'utf8')).toBe('x\n')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('caches CODEX_BINARY_UNAVAILABLE across instances, skips non-binary failures, and handles async spawn close races', async () => {
     await runScenarios([
       {
@@ -4138,6 +4343,17 @@ describe('codexBinaryCandidates', () => {
 
           const healthy = new FakeAppServer(root)
           const create2 = vi.fn(() => healthy)
+          const recoveryCache = new BackendProbeCache(cacheFile, 60_000, () => nowMs)
+          let finishClear!: () => void
+          let startedClear!: () => void
+          const gate = new Promise<void>(resolve => { finishClear = resolve })
+          const clearing = new Promise<void>(resolve => { startedClear = resolve })
+          const clear = recoveryCache.clear.bind(recoveryCache)
+          vi.spyOn(recoveryCache, 'clear').mockImplementationOnce(async backend => {
+            startedClear()
+            await gate
+            await clear(backend)
+          })
           const domain2 = new CodexRemoteDomain(
             { enabled: true, binary: '/missing/codex' },
             logger(),
@@ -4149,7 +4365,7 @@ describe('codexBinaryCandidates', () => {
             undefined,
             undefined,
             undefined,
-            new BackendProbeCache(cacheFile, 60_000, () => nowMs),
+            recoveryCache,
           )
           await domain2.start()
           expect(create2).not.toHaveBeenCalled()
@@ -4157,6 +4373,12 @@ describe('codexBinaryCandidates', () => {
 
           // Explicit bypass recovers and clears the cached negative entry.
           domain2.tryRecoverOnDemand({ bypassNegativeCache: true })
+          await clearing
+          try {
+            expect(domain2.isAvailable()).toBe(false)
+          } finally {
+            finishClear()
+          }
           await vi.waitFor(() => expect(domain2.isAvailable()).toBe(true))
           expect(create2).toHaveBeenCalledTimes(1)
           await domain2.close()

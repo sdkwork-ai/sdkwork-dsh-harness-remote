@@ -306,12 +306,34 @@ function parseMissingFonts(value: unknown): string[] {
   return value.slice(0, MAX_MISSING_FONTS)
 }
 
-// Keep the encoder's temporary array bounded even for a full-size download.
-// Every non-final slice must end on a Base64 triplet boundary.
+const PREVIEW_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+// Fill a bounded ASCII buffer instead of allocating a string per triplet.
+// Keep canonical padding and the no-TextDecoder fallback in the shared codec.
 function encodePreview(bytes: Uint8Array): string {
   const stride = 3 * 64 * 1024
   const parts: string[] = []
-  for (let offset = 0; offset < bytes.length; offset += stride) {
+  const end = bytes.length - bytes.length % 3
+  let offset = 0
+  if (end >= 4096 && typeof TextDecoder !== 'undefined') {
+    const ascii = new Uint8Array(Math.min(stride, end) / 3 * 4)
+    while (offset < end) {
+      const stop = Math.min(offset + stride, end)
+      let written = 0
+      for (let i = offset; i < stop; i += 3) {
+        const value = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!
+        ascii[written++] = PREVIEW_ALPHABET.charCodeAt(value >>> 18)
+        ascii[written++] = PREVIEW_ALPHABET.charCodeAt((value >>> 12) & 63)
+        ascii[written++] = PREVIEW_ALPHABET.charCodeAt((value >>> 6) & 63)
+        ascii[written++] = PREVIEW_ALPHABET.charCodeAt(value & 63)
+      }
+      const part = decodeUtf8Bytes(ascii.subarray(0, written))
+      if (part === undefined) break
+      parts.push(part)
+      offset = stop
+    }
+  }
+  for (; offset < bytes.length; offset += stride) {
     parts.push(bytesToBase64(bytes.subarray(offset, offset + stride)))
   }
   return parts.join('')
@@ -533,4 +555,21 @@ export function sanitizeOpenFileName(rawName: string): string {
 export function safeOpenMimeType(fileName: string): string {
   const ext = extensionOf(fileName)
   return ext && Object.hasOwn(SAFE_OPEN_MIME_TYPES, ext) ? SAFE_OPEN_MIME_TYPES[ext]! : 'application/octet-stream'
+}
+
+// Only for user-initiated ACTION_VIEW. Never use wildcard types for saving or preview.
+export async function androidViewerMimeType(
+  name: string,
+  lookup?: (extension: string) => Promise<string | null>,
+): Promise<string> {
+  const ext = extensionOf(name)
+  if (!ext) return '*/*'
+  if (ext === 'apk') return 'application/vnd.android.package-archive'
+  if (/^(?:html?|xhtml|svgz?)$/u.test(ext)) return 'application/octet-stream'
+  const system = await lookup?.(ext)
+  if (system && system !== 'application/octet-stream' && system !== 'application/vnd.android.package-archive') {
+    return system
+  }
+  const fallback = safeOpenMimeType(name)
+  return fallback === 'application/octet-stream' ? '*/*' : fallback
 }

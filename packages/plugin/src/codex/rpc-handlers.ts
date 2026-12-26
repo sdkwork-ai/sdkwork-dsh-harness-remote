@@ -150,6 +150,8 @@ async function handleProjectCreate(
 
 // --- History and Directory handlers ---
 
+const CODEX_HISTORY_PAGE_BYTES = 512 * 1024
+
 async function handleSessionHistory(
   ctx: CodexRpcContext,
   connectionId: string,
@@ -171,6 +173,7 @@ async function handleSessionHistory(
     page = paginateCodexNativeHistory(
       projectCodexNativeHistory(thread, `codex:${threadId}`),
       {
+        maxBytes: CODEX_HISTORY_PAGE_BYTES,
         beforeSeq: optionalInteger(params.beforeSeq),
         throughSeq: optionalInteger(params.throughSeq),
         maxMessages: optionalInteger(params.maxMessages),
@@ -251,6 +254,7 @@ async function handleThreadList(
   return filterThreadListByWorkspaceAuthority(
     result,
     await ctx.workspaceAuthority.readWorkspaceAuthority(result.data),
+    ctx.workspaceAuthority.includeProjectless && params.archived !== true && params.sourceKinds === undefined,
   )
 }
 
@@ -420,6 +424,29 @@ async function handleThreadResume(
   const threadId = params.threadId as string
   const allowedThread = await authorizeThread(ctx, connectionId, threadId, assertCurrent, diagnosticScope)
   assertCurrent()
+  if (params.restoreLastConfirmed === true) {
+    const snapshot = ctx.getPermissionSnapshot(threadId)
+    const preset = snapshot.lastConfirmedPermissionPreset
+    const status = allowedThread.thread.status
+    if (snapshot.permissionPreset !== null || !preset || !isRecord(status) || status.type !== 'notLoaded'
+      || ctx.threadLifecycle.isActive(threadId) || ctx.getThreadGoalActive(threadId)
+      || ctx.approvalsAndTurns.getTurnOwner(threadId) || ctx.approvalsAndTurns.hasPendingApprovalForThread(threadId)) {
+      return { thread: allowedThread.thread }
+    }
+    // Resume once with the Host's own policy. Never force a settings change on a loaded thread.
+    const result = await ctx.callUpstream('thread/resume', {
+      threadId,
+      ...(allowedThread.cwd === undefined ? {} : { cwd: allowedThread.cwd }),
+      ...codexThreadPermissionParams(codexPermission({ threadId }, preset)),
+      excludeTurns: true,
+    })
+    assertCurrent()
+    if (extractThread(result)?.id !== threadId) throw new RpcError('CODEX_INVALID_RESPONSE', 'Unexpected resumed thread.')
+    await ctx.workspaceAuthority.assertResultThreadAllowed(result)
+    assertCurrent()
+    ctx.rememberPermission(threadId, result)
+    return result
+  }
   if (params.permissionPreset !== undefined) {
     const owner = ctx.approvalsAndTurns.getTurnOwner(threadId)
     if (owner !== undefined && owner.connectionId !== connectionId) {

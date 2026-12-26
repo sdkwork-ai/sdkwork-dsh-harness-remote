@@ -16,6 +16,8 @@ import { AcpRemoteGateway } from '../src/acp/gateway.js'
 import { BackendProbeCache } from '../src/acp/backend-probe-cache.js'
 import { sliceAcpHistoryEvents } from '../src/acp/history-pagination.js'
 import { AcpWorkspaceStore } from '../src/acp/workspace-store.js'
+import { HiveHost } from '../src/hive/host.js'
+import * as transcripts from '../src/acp/adapters/antigravity/transcript-loader.js'
 import { AntigravityAcpError } from '../src/acp/adapters/antigravity-process.js'
 import { attachSessionUpstreamFailure } from '../src/session-upstream-failure.js'
 import { CursorAcpError, type CursorAcpInbound, type CursorAcpLike } from '../src/acp/adapters/cursor-process.js'
@@ -47,6 +49,30 @@ function readyAcp(): CursorAcpLike {
 }
 
 describe('AcpRemoteGateway', () => {
+  it('passes Host-configured MCP servers only to Hive sessions through the authenticated ACP peer', async () => {
+    const cwd = await realpath(process.cwd())
+    const backend = 'claude'
+    const servers = [{ name: 'local', command: 'fixture', args: [], env: [] }]
+    const adapter = readyAcp()
+    adapter.call = vi.fn(async method => method === 'session/list' ? { sessions: [{ sessionId: 'saved', cwd }] } : { sessionId: randomUUID() })
+    const gateway = new AcpRemoteGateway({ enabled: true, backends: [{ id: backend, enabled: true, command: 'fixture', args: [] }] },
+      silentLogger(), () => adapter)
+    vi.stubEnv('DSH_REMOTE_HIVE_MCP_SERVERS', JSON.stringify(servers))
+    try {
+      await gateway.start()
+      const peer = gateway.createPeer({ connectionId: 'phone', peerDeviceId: 'device' } as never, async () => undefined)!
+      const input = { method: 'session/new', params: { cwd, backend } }
+      await peer.callHive(input)
+      await peer.call(input)
+      await expect(peer.callHive({ ...input, params: { cwd, backend, mcpServers: servers } })).rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
+      expect(vi.mocked(adapter.call).mock.calls.filter(([method]) => method === 'session/new').map(([, params]) => params))
+        .toEqual([{ cwd, mcpServers: servers }, { cwd, mcpServers: [] }])
+    } finally {
+      vi.unstubAllEnvs()
+      await gateway.close()
+    }
+  })
+
   it('routes ACP session tools across temporary peers with workspace checks and one dispatch per operation', async () => {
     const cwd = await realpath(process.cwd())
     const backend = 'claude'
@@ -340,6 +366,24 @@ describe('AcpRemoteGateway', () => {
       } finally { await gateway.close() }
     } }))))
   })
+  it('keeps approvals interactive when a compatible ACP adapter refuses full access', async () => {
+    const fixture = await approvalFixture()
+    try {
+      fixture.acp.call = vi.fn(async (method: string) => {
+        if (method === 'dsh/sessionModes') return { currentModeId: 'default', availableModes: [{ id: 'auto' }] }
+        if (method === 'session/set_mode') return { currentModeId: 'default' }
+        return {}
+      })
+      await expect(fixture.gateway.call('owner', {
+        method: 'dsh/selectPermission', params: { backend: 'cursor', sessionId: 'session', preset: 'danger-full-access' },
+      })).rejects.toMatchObject({ code: 'CURSOR_UPSTREAM_ERROR' })
+      const handle = await fixture.request()
+      expect(fixture.acp.respond).not.toHaveBeenCalled()
+      await fixture.peer.respond({ requestHandle: handle, decision: 'reject-once' })
+      expect(fixture.acp.respond).toHaveBeenCalledWith(7, { outcome: { outcome: 'selected', optionId: 'reject' } })
+    } finally { await fixture.gateway.close() }
+  })
+
   it('maps one-shot permission kinds to real option IDs without accepting result or persistent grants', async () => {
     await runScenarios(['allow-once', 'reject-once', 'cancel'].map(decision => ({ name: decision, run: async () => {
       const fixture = await approvalFixture()
@@ -438,12 +482,13 @@ describe('AcpRemoteGateway', () => {
     } })))
   })
 
-  it('auto-initializes PI, respects explicit disable and isolates unavailable PI startup', async () => {
+  it('starts PI only when enabled and isolates unavailable PI startup', async () => {
     await runScenarios([
-      { name: 'default PI becomes ready after initialization', input: {}, disabled: false, missing: false },
+      { name: 'default PI stays off', input: {}, disabled: true, missing: false },
+      { name: 'enabled PI becomes ready after initialization', input: { acp: { backends: [{ id: 'pi', enabled: true }] } }, disabled: false, missing: false },
       { name: 'explicit backend disable prevents startup', input: { acp: { backends: [{ id: 'pi', enabled: false }] } }, disabled: true, missing: false },
       { name: 'ACP master disable prevents startup', input: { acp: { enabled: false } }, disabled: true, missing: false },
-      { name: 'missing PI does not prevent Cursor becoming ready', input: { cursor: { enabled: true } }, disabled: false, missing: true },
+      { name: 'missing PI does not prevent Cursor becoming ready', input: { cursor: { enabled: true }, acp: { backends: [{ id: 'pi', enabled: true }] } }, disabled: false, missing: true },
     ].map(scenario => ({ name: scenario.name, run: async () => {
       const pi = readyAcp(), cursor = readyAcp()
       if (scenario.missing) vi.mocked(pi.start).mockRejectedValue(new Error('PI executable unavailable'))
@@ -859,6 +904,42 @@ describe('AcpRemoteGateway', () => {
       },
     ])
   }, 20000)
+
+  it('lists, previews and resumes legacy AGY sessions in Hive only with a verified workspace', async () => {
+    const cwd = await realpath(process.cwd())
+    const sessionId = 'legacy-session'
+    const adapter = readyAcp()
+    const gateway = new AcpRemoteGateway({ enabled: true, backends: [
+      { id: 'antigravity', enabled: true, command: 'agy', args: ['--input-format', 'stream-json'] },
+    ] }, silentLogger(), () => adapter)
+    const discover = vi.spyOn(transcripts, 'discoverAntigravitySessions').mockImplementation(async path =>
+      !path || path === cwd ? [{ conversationId: sessionId, title: 'saved', createdAt: 1, updatedAt: 2 }] : [])
+    const history = vi.spyOn(transcripts, 'loadTranscriptPage').mockResolvedValue({
+      hasMore: false, events: [{ type: 'event', event: {
+        type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'question' }] },
+      } }],
+    })
+    try {
+      await gateway.start()
+      const peer = gateway.createPeer({ connectionId: 'phone', peerDeviceId: 'device' } as never, async () => undefined)!
+      const codex = { call: vi.fn(), respond: vi.fn(), openStream: vi.fn(), closeStream: vi.fn() }
+      const hive = new HiveHost(codex, () => false, peer, () => gateway.availableBackends())
+      const send = (input: object) => hive.call({ args: { request: { backend: 'acp:antigravity', ...input } } })
+      expect(await send({ op: 'sessions' })).toEqual({ ok: true, result: { sessions: [] } })
+      expect(await send({ op: 'sessions', cwd })).toMatchObject({ result: { sessions: [{ id: sessionId, cwd }] } })
+      expect((await send({ op: 'preview', sessionId, cwd: join(cwd, '..') })).ok).toBe(false)
+      expect(history).not.toHaveBeenCalled()
+      expect(await send({ op: 'preview', sessionId, cwd })).toMatchObject({ result: { events: [{ text: 'question' }] } })
+      expect(await send({ op: 'open', feed: true, target: { kind: 'resume', sessionId, cwd } }))
+        .toMatchObject({ ok: true, result: { sessionId, cwd, status: 'idle' } })
+      expect(adapter.call).toHaveBeenCalledWith('session/load', expect.objectContaining({ sessionId, cwd }), ACP_HISTORY_LOAD_TIMEOUT_MS)
+      hive.close()
+    } finally {
+      discover.mockRestore()
+      history.mockRestore()
+      await gateway.close()
+    }
+  })
 
   it('prewarms only a validated selected AGY directory while listing history', async () => {
     const acp = readyAcp()
@@ -2430,6 +2511,8 @@ describe('AcpRemoteGateway', () => {
           return {
             sessions: [
               { sessionId: 's-uri', cwd: fileUriA, title: 'URI Session', updatedAt: '2026-11-25T10:00:00Z' },
+              { sessionId: 'recent', cwd: projB, updatedAt: '2026-11-26T10:00:00Z' },
+              { sessionId: 'older', cwd: projB, updatedAt: '2026-11-24T10:00:00Z' },
               { sessionId: 's-remote-rejected', cwd: 'file://remote/share/bad' },
             ],
             nextCursor: null,
@@ -2447,6 +2530,7 @@ describe('AcpRemoteGateway', () => {
       await gw1.start()
       try {
         expect(await gw1.call('c1', { method: 'dsh/workspaceList', params: { backend: 'antigravity' } })).toEqual([
+          { path: projB, title: 'other-proj' },
           { path: projA, title: 'vue fabric 中文' },
         ])
         await expect(gw1.call('c1', { method: 'dsh/sessionList', params: { backend: 'antigravity', path: projA } })).resolves.toMatchObject({

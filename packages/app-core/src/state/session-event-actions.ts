@@ -10,7 +10,7 @@ import {
   withCodexPermission,
 } from '../services/codex'
 import { isAcpManagedBackend } from '../lib/workspace-key'
-import { applyCursorFrame, cursorNativeId, normalizeAcpTodos } from '../services/cursor'
+import { applyCursorFrame, cursorNativeId, normalizeAcpNativeTitle, normalizeAcpTodos } from '../services/cursor'
 import type { ChatItem, RemoteSession } from '../types'
 import { applyMuxFrameToMessages, sessionRunningForMuxFrame, settleOrphanedQueuedItems } from './event-reducer'
 import { inboxRpcIds, reconcileUserQuestionsProjection } from './message-helpers'
@@ -30,12 +30,18 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
     const matchingFrames: { frame: AgentAcpFrameData; method: string }[] = []
     let nextTodos: ReturnType<typeof normalizeAcpTodos>
     let nextMode: string | undefined
+    let nextTitle: string | undefined
+    let nextModelSelection: { provider: string; model: string; reasoningEffort?: string } | undefined
+    let nextCurrentModelId: string | undefined
+    let shouldRefreshModels = false
     let nextCommands: RemoteSession['availableCommands']
     let nextContextPressure: { used: number; size: number; ratio: number } | undefined
     let runningState: boolean | undefined
     let markOpencodePending = false
     let failedError: string | undefined
     let shouldRefreshCatalog = false
+    let hasUserMessage = (get().messages[session.sessionId] ?? [])
+      .some(item => item.kind === 'message' && item.role === 'user')
 
     for (const frame of frames) {
       let safeMethod = 'unknown'
@@ -68,6 +74,55 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
           const parsed = normalizeAcpTodos((update ?? params)?.todos ?? (update ?? params)?.entries ?? (update ?? params)?.items)
           if (parsed !== undefined) nextTodos = parsed
         }
+        if (kind === 'session_info_update' && update !== undefined && typeof update.title === 'string') {
+          const normalizedTitle = normalizeAcpNativeTitle(session.backend, update.title)
+          if (normalizedTitle !== undefined) nextTitle = normalizedTitle
+        }
+        if (kind === 'model_selection' && update !== undefined && isRecord(update.selected)
+          && update.selected.provider === session.backend && typeof update.selected.model === 'string'
+          && update.selected.model.length > 0) {
+          nextModelSelection = {
+            provider: session.backend,
+            model: update.selected.model,
+            ...(typeof update.selected.reasoningEffort === 'string' && update.selected.reasoningEffort.length > 0
+              ? { reasoningEffort: update.selected.reasoningEffort }
+              : {}),
+          }
+          nextCurrentModelId = undefined
+        }
+        if (kind === 'current_model_update' && update !== undefined && typeof update.currentModelId === 'string'
+          && update.currentModelId.length > 0) {
+          nextCurrentModelId = update.currentModelId
+          nextModelSelection = undefined
+        }
+        if (kind === 'config_option_update' && update !== undefined && Array.isArray(update.configOptions)) {
+          const fallbackModel = get().sessionModels?.current
+          const effectiveModel: { provider: string; model: string; reasoningEffort?: string } | undefined =
+            nextModelSelection !== undefined
+              ? nextModelSelection
+              : nextCurrentModelId !== undefined
+                ? { provider: session.backend, model: nextCurrentModelId }
+                : fallbackModel
+          for (const option of update.configOptions) {
+            if (!isRecord(option)) continue
+            if ((option.id === 'mode' || option.category === 'mode')
+              && typeof option.currentValue === 'string' && option.currentValue.length > 0) {
+              nextMode = option.currentValue
+            }
+            if ((option.id === 'model' || option.category === 'model')
+              && typeof option.currentValue === 'string' && option.currentValue.length > 0
+              && (effectiveModel === undefined
+                || (effectiveModel.provider === session.backend && option.currentValue !== effectiveModel.model))) {
+              shouldRefreshModels = true
+            }
+            if ((option.id === 'effort' || option.id === 'thought_level' || option.category === 'thought_level')
+              && typeof option.currentValue === 'string' && option.currentValue.length > 0
+              && (effectiveModel === undefined
+                || (effectiveModel.provider === session.backend && option.currentValue !== effectiveModel.reasoningEffort))) {
+              shouldRefreshModels = true
+            }
+          }
+        }
         if (kind === 'current_mode_update' && update !== undefined) {
           const mode = typeof update.currentModeId === 'string' ? update.currentModeId
             : typeof update.modeId === 'string' ? update.modeId
@@ -86,6 +141,7 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
         if (kind === 'usage_update' && update !== undefined && typeof update.used === 'number' && typeof update.size === 'number') {
           nextContextPressure = { used: update.used, size: update.size, ratio: update.size > 0 ? Math.min(1, Math.max(0, update.used / update.size)) : 0 }
         }
+        if (kind === 'user_message_chunk') hasUserMessage = true
         if (kind === 'prompt_completed' || kind === 'prompt_failed') {
           runningState = false
           if (kind === 'prompt_completed') {
@@ -95,7 +151,8 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
             failedError = acpPromptFailureMessage(session.backend, update)
           }
         } else if (isAcpActiveUpdateKind(kind)
-          && !(kind === 'tool_call_update' && (update?.status === 'completed' || update?.status === 'failed'))) {
+          && !(kind === 'tool_call_update' && (update?.status === 'completed' || update?.status === 'failed'))
+          && !(frame.hostTurnActive === false && kind !== 'user_message_chunk' && !hasUserMessage)) {
           runningState = true
         }
       } catch {
@@ -104,6 +161,14 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
     }
 
     if (matchingFrames.length === 0) return
+
+    const effectiveNextTitle = nextTitle !== undefined && !session.titleOverridden ? nextTitle : undefined
+    if (effectiveNextTitle !== undefined) runtime.markAcpOpenLiveMeta?.(session.sessionId, 'title')
+    if (nextMode !== undefined) runtime.markAcpOpenLiveMeta?.(session.sessionId, 'mode')
+    if (nextCommands !== undefined) runtime.markAcpOpenLiveMeta?.(session.sessionId, 'commands')
+    if (nextTodos !== undefined) runtime.markAcpOpenLiveMeta?.(session.sessionId, 'todos')
+    if (nextContextPressure !== undefined) runtime.markAcpOpenLiveMeta?.(session.sessionId, 'contextPressure')
+    if (markOpencodePending) runtime.markAcpOpenLiveMeta?.(session.sessionId, 'pendingCatalog')
 
     const applySessionMetadata = (item: RemoteSession): RemoteSession => {
       if (item.sessionId !== session.sessionId) return item
@@ -116,6 +181,7 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
       return {
         ...item,
         ...(runningState === undefined ? {} : { running: runningState }),
+        ...(effectiveNextTitle !== undefined && !item.titleOverridden ? { title: effectiveNextTitle, blank: false } : {}),
         ...(nextMode !== undefined ? { agentPreset: nextMode } : {}),
         ...(nextCommands !== undefined ? { availableCommands: nextCommands } : {}),
         ...((nextTodos !== undefined || nextContextPressure !== undefined || markOpencodePending)
@@ -126,7 +192,9 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
     const needsRunningRestore = runningState === true
       && (!session.running || get().sessions.some(item => item.sessionId === session.sessionId && !item.running))
     const sessionMetaChanged = runningState === false || needsRunningRestore || markOpencodePending || failedError !== undefined
-      || nextTodos !== undefined || nextMode !== undefined || nextCommands !== undefined || nextContextPressure !== undefined
+      || nextTodos !== undefined || effectiveNextTitle !== undefined || nextMode !== undefined || nextCommands !== undefined || nextContextPressure !== undefined
+    const modelSelectionChanged = nextModelSelection !== undefined || nextCurrentModelId !== undefined
+    const modelRevision = modelSelectionChanged ? (runtime.bumpAcpModelRevision?.() ?? 0) : 0
     set(state => {
       const currentMessages = state.messages[session.sessionId] ?? []
       let nextMessages = currentMessages
@@ -140,7 +208,24 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
           console.warn('acp frame dropped:', entry.method)
         }
       }
-      if (nextMessages === currentMessages && !sessionMetaChanged) return {}
+      let nextSessionModels = state.sessionModels
+      if (modelSelectionChanged) {
+        if (state.sessionModels !== undefined && state.sessionModels.current.provider === session.backend) {
+          nextSessionModels = {
+            ...state.sessionModels,
+            current: nextModelSelection !== undefined
+              ? nextModelSelection
+              : nextCurrentModelId === state.sessionModels.current.model
+                ? state.sessionModels.current
+                : { provider: state.sessionModels.current.provider, model: nextCurrentModelId! },
+          }
+          runtime.clearPendingAcpModelSelection?.(session.sessionId)
+        } else if (state.sessionModels === undefined) {
+          runtime.recordPendingAcpModelSelection?.(session.sessionId, nextModelSelection, nextCurrentModelId, modelRevision)
+        }
+      }
+      const modelsChanged = nextSessionModels !== state.sessionModels
+      if (nextMessages === currentMessages && !sessionMetaChanged && !modelsChanged) return {}
       return {
         ...(nextMessages === currentMessages ? {} : {
           messages: {
@@ -148,6 +233,7 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
             [session.sessionId]: nextMessages,
           },
         }),
+        ...(modelsChanged ? { sessionModels: nextSessionModels } : {}),
         ...(sessionMetaChanged
           ? {
             sessions: state.sessions.map(applySessionMetadata),
@@ -157,6 +243,15 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
           : {}),
       }
     })
+    if (shouldRefreshModels && isAcpManagedBackend(session.backend)) {
+      const connGen = runtime.connectionGeneration
+      const loadGen = runtime.sessionLoadGeneration
+      const targetSession = get().selectedSession?.sessionId === session.sessionId ? get().selectedSession! : session
+      void runtime.refreshAcpModels(targetSession, () =>
+        runtime.connectionGeneration === connGen
+        && runtime.sessionLoadGeneration === loadGen
+        && get().selectedSession?.sessionId === session.sessionId)
+    }
     if (shouldRefreshCatalog && isAcpManagedBackend(session.backend)) {
       void runtime.refreshAcpCatalog(session.backend)
     }
@@ -493,9 +588,10 @@ export function createSessionEventActions({ get, set, runtime }: SessionAccess):
         const current = state.sessions.find(item => item.sessionId === next.session.id)
           ?? state.selectedSession
         if (current === undefined || current.backend !== 'codex') return {}
+        const updated = updateCodexSession(current, next.session, timeline.session)
         const session = framePermission === undefined
-          ? updateCodexSession(current, next.session)
-          : withCodexPermission(updateCodexSession(current, next.session), framePermission ?? undefined)
+          ? updated
+          : withCodexPermission(updated, framePermission ?? undefined)
         const withUsage = codexUsage === undefined ? session : {
           ...session,
           projections: {

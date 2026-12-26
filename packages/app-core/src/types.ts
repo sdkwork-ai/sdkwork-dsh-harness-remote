@@ -16,7 +16,6 @@ export type ConnectionStage =
   | 'authenticating'
   | 'transport'
   | 'secure'
-  | 'loading'
   | 'ready'
 
 export type ConnectionProbeTransport = 'lan' | 'p2p' | 'turn' | 'relay'
@@ -217,6 +216,7 @@ export interface RemoteSession {
   running: boolean
   blank: boolean
   title?: string
+  titleOverridden?: boolean
   parentSessionId?: string
   codexSubagent?: { agentPath: string; kind?: CodexSubagentActivity['kind'] }
   origin?: HarnessRemoteSession['origin']
@@ -259,6 +259,7 @@ export interface HistoryEntry {
 }
 
 export interface SessionHistoryPage {
+  compactOldestSeq?: number
   events: HistoryEntry[]
   hasMore: boolean
   activeTurnId?: string
@@ -283,6 +284,7 @@ export interface ChatItemBase {
 
 export interface ChatMessage extends ChatItemBase {
   codexTurnId?: string
+  acpMessageId?: string
   kind: 'message'
   role: 'user' | 'assistant' | 'system'
   text: string
@@ -313,7 +315,7 @@ export interface ChatMessage extends ChatItemBase {
   sendState?: 'queued' | 'failed' | 'unconfirmed' | 'canceled'
   /** Human-readable delivery failure reason kept on the row (single error surface). */
   sendError?: string
-  /** Local Harness submission optimistically placed in the idle transcript. */
+  /** Local idle Harness submission or a confirmed Codex turn/start (not a steer). */
   submittedWhileIdle?: boolean
   /** The Host inbox adopted this local prompt — it must never re-enter the local queue fallback. */
   queuedAdopted?: boolean
@@ -502,6 +504,8 @@ export interface ConnectionSnapshot {
   stats: TransportStats
   error?: string
   errorCode?: string
+  /** The current dial is consuming this outage’s one automatic Relay shortcut. */
+  quickRelay?: boolean
   /** False for protocol/security refusals or a replaced connection. */
   retryable?: boolean
 }

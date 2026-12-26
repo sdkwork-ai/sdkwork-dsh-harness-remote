@@ -1,3 +1,4 @@
+import { triggerLightHaptic, triggerSelectionHaptic } from '../ui/haptics'
 import { extractHandoffOriginFromItems, formatHandoffPayload, type PendingHandoffDraft } from '../lib/handoff-context'
 import { firstLineSnippet } from '../lib/handoff-preview'
 import { isSessionInTargetWorkspace } from '../lib/handoff-workspace'
@@ -8,9 +9,13 @@ import { isAbsoluteHostPath, isAcpManagedBackend } from '../lib/workspace-key'
 import { readAcpBackendHistory } from '../services/acp-backends'
 import { normalizeAcpModels, selectAcpModel } from '../services/acp-models'
 import { createCodexTimelineState, projectCodexThread } from '@ds-harness-remote/client-core'
+import { checkCarrierHealth } from '../services/connection-recovery'
 import { friendlyError, isRecoverableTransportError, isRpcTimeoutError, isStreamTimeoutError } from '../lib/errors'
+import { connectionErrorCode, connectionLog } from '../services/connection-log'
 import { strings as zhCN } from '../locales/i18n'
 import {
+  CODEX_HISTORY_PAGE_SIZE,
+  CODEX_INITIAL_HISTORY_SIZE,
   codexPermissionPresetFromResponse,
   codexSession,
   codexGoalFrame,
@@ -35,10 +40,10 @@ import {
 import { forkMessage } from '../services/message-actions'
 import * as browseMemoryModule from '../services/browse-memory'
 import { browseKey, browseScope, getCachedSessionMessages, recordHandoffOrigin, saveSessionMessagesSnapshot, updateBrowseEntry, useBrowseMemory } from '../services/browse-memory'
-import type { AgentBackend, ChatItem, RemoteSession, WorkspaceView } from '../types'
-import { syncActiveCodexTurn } from './codex-reconcile'
-import { withCodexPermissionState } from './codex-session-state'
-import { foldHistory, settleTurnItems } from './event-reducer'
+import type { AgentBackend, ChatItem, RemoteSession, SessionHistoryPage, WorkspaceView } from '../types'
+import { mergeCodexHistory, syncActiveCodexTurn } from './codex-reconcile'
+import { mergeCodexTitle, withCodexPermissionState } from './codex-session-state'
+import { foldHistory, hasVisibleMessageText, settleTurnItems } from './event-reducer'
 import { inboxRpcIds, isPendingInteraction, isSettledEphemeralInteraction, mergeHistoryAndLive, oldestSeq, prependHistory, reconcileDeliveryStates, reconcileUserQuestionsProjection, reuseUnchangedChatItems } from './message-helpers'
 import type { SessionAccess } from './session-runtime'
 import { applyFeedback, latestHistoryLifecycle, record } from './session-state'
@@ -47,10 +52,36 @@ import type { AppState, HandoffSessionResult } from './store-state'
 export const ACP_PAGE_SIZE = 60
 const BUILT_IN_ACP_HISTORY_BACKENDS = new Set<string>(ACP_BUILT_IN_BACKENDS.filter(backend => backend !== 'cursor'))
 const AUTO_HISTORY_PAGES = 3
+const RESTORE_READ_WINDOWS_MS = [[3_000, 8_000], [15_000, 30_000]] as const
+
+function transientRestoreFailure(error: unknown): boolean {
+  if (!(error instanceof Error) || ('retryable' in error && error.retryable === false)) return false
+  if (!('code' in error) || error.code === undefined) return isRpcTimeoutError(error)
+  return isRecoverableTransportError(error) || isStreamTimeoutError(error)
+    || error.code === 'RPC_TIMEOUT' || error.code === 'CONNECTION_FAILED'
+    || error.code === 'gateway/service-unavailable' || error.code === 'gateway/invocation-unavailable'
+}
+const CODEX_CONTEXT_PROMPTS = 8
 export const cachedSnapshotItems = new WeakSet<ChatItem>()
+
+function hasConversation(items: ChatItem[]): boolean {
+  return items.some(item => item.kind === 'message' && !item.context && !item.usageOnly
+    && (hasVisibleMessageText(item.text) || item.images?.length || item.files?.length))
+}
 
 function isHistoryPrompt(item: ChatItem): boolean {
   return item.kind === 'message' && item.role === 'user' && !item.id.startsWith('local:')
+}
+
+// The fast Codex tail counts tool results and reasoning against its message limit.
+// Prefetch recent conversation within the existing three-page background budget.
+function needsCodexContext(state: AppState, id: string): boolean {
+  if (state.selectedSession?.backend !== 'codex' || !state.historyHasMore) return false
+  let prompts = 0
+  for (const item of state.messages[id] ?? []) {
+    if (isHistoryPrompt(item) && ++prompts >= CODEX_CONTEXT_PROMPTS) return false
+  }
+  return true
 }
 
 function canFillTurn(state: AppState, id: string): boolean {
@@ -620,16 +651,33 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
       }
       const cachedPage = runtime.browsePages.get(pageKey(session.sessionId))
       const cachedItems = inMemoryMessages?.length ? preservedMessages ?? [] : []
-      const cachedIds = new Set(cachedItems.map(item => item.id))
+      const cachedById = new Map(cachedItems.map(item => [item.id, item]))
       let contiguousCache = false
+      let filteredStart: number | undefined
+      let fillFilteredPage = false
+      const noteFilteredPage = (start: number | undefined, items: ChatItem[]) => {
+        filteredStart = start
+        fillFilteredPage = start !== undefined && !hasConversation(items)
+      }
       const browseLive = (items: import('../types').ChatItem[], existing: import('../types').ChatItem[]) => {
-        contiguousCache = items.some(item => cachedIds.has(item.id))
+        // A live Codex echo can overlap a fresh tail even after a gap in the
+        // persisted records. Only matching history positions bridge the gap.
+        contiguousCache = items.some(item => {
+          const cached = cachedById.get(item.id)
+          return cached !== undefined && (session.backend !== 'codex'
+            || (item.nativeSeq !== undefined && cached.nativeSeq === item.nativeSeq))
+        })
         // When the tail no longer overlaps, pagination starts from the new tail.
         // Retain live/optimistic rows and pending approvals/questions, not a misleading gap in cached history.
         const retained = contiguousCache
           ? existing
-          : existing.filter(item => !cachedIds.has(item.id) || item.id.startsWith('local:') || isPendingInteraction(item))
-        return retained.filter(item => !isSettledEphemeralInteraction(item))
+          : existing.filter(item => !cachedById.has(item.id) || item.id.startsWith('local:') || isPendingInteraction(item))
+        // Do not resurrect completed tools from a previously live/cached tail.
+        // New frames and the older prefix are outside the refreshed snapshot.
+        return retained.filter(item => !isSettledEphemeralInteraction(item)
+          && !(filteredStart !== undefined && item.kind === 'tool'
+            && (cachedById.get(item.id) === item || cachedSnapshotItems.has(item))
+            && (item.nativeSeq ?? Infinity) >= filteredStart))
       }
       runtime.clearCodexRecoveryTimer()
       runtime.clearCursorRecoveryTimer()
@@ -710,7 +758,10 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           const isCurrentCodexSession = () => current()
             && get().connection.phase === 'connected'
             && get().selectedSession?.sessionId === session.sessionId
+          const mergeSnapshot = (items: ChatItem[], existing: ChatItem[]) =>
+            mergeHistoryAndLive(items, browseLive(items, existing))
           const applyCodexSnapshot = (
+            titleAtRead: string | undefined,
             read: Awaited<ReturnType<typeof readCodexSession>>,
             history: Awaited<ReturnType<typeof readCodexHistoryPage>>,
           ) => {
@@ -725,18 +776,21 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             if (history.goalActive !== undefined) timeline.session.goalActive = history.goalActive
             runtime.activeCodexTimeline = syncActiveCodexTurn(timeline, activeTurnId)
             const items = foldHistory(history.events, session.sessionId, true)
+            noteFilteredPage(history.compactOldestSeq, items)
             set(state => {
               const latestSession = state.sessions.find(item => item.sessionId === session.sessionId) ?? session
-              const snapshot = {
+              const first = history.hasMore ? undefined : items.find(item => item.kind === 'message' && item.role === 'user')
+              const snapshot = mergeCodexTitle({
                 ...latestSession,
                 ...read.session,
+                ...(latestSession.title && latestSession.title !== titleAtRead ? { title: latestSession.title } : {}),
                 running: activeTurnId !== undefined || history.goalActive === true,
-              }
+              }, latestSession, first?.kind === 'message' ? first.text : undefined)
               const nextSession = history.permissionPreset === undefined
                 ? snapshot
                 : withCodexPermission(snapshot, history.permissionPreset)
               const prevList = state.messages[session.sessionId]
-              const codexMerged = mergeHistoryAndLive(items, browseLive(items, prevList ?? []))
+              const codexMerged = mergeCodexHistory(history.events, items, prevList ?? [], mergeSnapshot)
               completed = completed && !codexMerged.some(isPendingInteraction)
               const codexSettled = activeTurnId !== undefined
                 ? settleTurnItems(codexMerged, undefined, activeTurnId)
@@ -753,7 +807,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
                     ...state.messages,
                     [session.sessionId]: nextList,
                   },
-                ...pageState(history.hasMore, oldestSeq(history.events), items),
+                ...pageState(history.hasMore, history.compactOldestSeq ?? oldestSeq(history.events), items),
               }
             })
           }
@@ -763,6 +817,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             goalBeforeRefresh: boolean | undefined,
           ) => {
             const items = foldHistory(history.events, session.sessionId, true)
+            noteFilteredPage(history.compactOldestSeq, items)
             const activeTurnId = history.activeTurnId !== undefined
               && !runtime.isCodexTurnCompleted(threadId, history.activeTurnId)
               ? history.activeTurnId
@@ -787,7 +842,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             set(state => {
               const prevList = state.messages[session.sessionId]
               completed = completed && !running
-              const codexMerged = mergeHistoryAndLive(items, browseLive(items, prevList ?? []))
+              const codexMerged = mergeCodexHistory(history.events, items, prevList ?? [], mergeSnapshot)
               completed = completed && !codexMerged.some(isPendingInteraction)
               const codexSettled = effectiveActiveTurnId !== undefined
                 ? settleTurnItems(codexMerged, undefined, effectiveActiveTurnId)
@@ -807,7 +862,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
                     ...state.messages,
                     [session.sessionId]: nextList,
                   },
-                ...pageState(history.hasMore, oldestSeq(history.events), items),
+                ...pageState(history.hasMore, history.compactOldestSeq ?? oldestSeq(history.events), items),
               }
             })
           }
@@ -856,7 +911,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
               const goalBeforeRefresh = runtime.activeCodexTimeline?.session.goalActive
               let refreshed: Awaited<ReturnType<typeof readCodexHistoryPage>>
               try {
-                refreshed = await readCodexHistoryPage(client, threadId, undefined, 16, readAbort.signal)
+                refreshed = await readCodexHistoryPage(client, threadId, undefined, CODEX_INITIAL_HISTORY_SIZE, readAbort.signal)
               } catch (error) {
                 if (runtime.activeCodexStream === stream) {
                   runtime.activeCodexStream = undefined
@@ -895,14 +950,23 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             }).catch(() => undefined)
             void runtime.refreshCodexModels(session.sessionId)
           }
-          const loadAndApplyCodexSnapshot = async (activeCheck: () => boolean) => {
+          const loadAndApplyCodexSnapshot = async (activeCheck: () => boolean, restorePermission = false) => {
             if (!activeCheck()) return false
+            const titleAtRead = get().sessions.find(item => item.sessionId === session.sessionId)?.title
             const [read, history] = await Promise.all([
               readCodexSession(client, threadId, readAbort.signal),
-              readCodexHistoryPage(client, threadId, undefined, 16, readAbort.signal),
+              readCodexHistoryPage(client, threadId, undefined, CODEX_INITIAL_HISTORY_SIZE, readAbort.signal),
             ])
             if (!activeCheck()) return false
-            applyCodexSnapshot(read, history)
+            if (restorePermission && history.lastConfirmedPermissionPreset && !history.activeTurnId && !history.goalActive) {
+              // The Host checks its own live state. Never supply a cached preset as an override.
+              const result = await client.request('thread/resume', { threadId, restoreLastConfirmed: true }, readAbort.signal)
+                .catch(() => undefined)
+              if (!activeCheck()) return false
+              const confirmed = codexPermissionPresetFromResponse(result)
+              if (confirmed) history.permissionPreset = confirmed
+            }
+            applyCodexSnapshot(titleAtRead, read, history)
             return true
           }
           const scheduleCodexRecovery = (attempt: number) => {
@@ -928,7 +992,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
               })()
             })
           }
-          if (!await loadAndApplyCodexSnapshot(current)) return
+          if (!await loadAndApplyCodexSnapshot(current, true)) return
           await openCodexSubscription(false)
           return
         }
@@ -944,6 +1008,16 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           // Retire or drop dead in-flight streaming chunks from the prior connection
           const cleanExisting = existingMessages.filter(item => !(item.kind === 'message' && (item.streaming || item.id === 'cursor-assistant-live' || item.id === 'cursor-user-live')))
           const initialAcpIds = new Set(cleanExisting.map(item => item.id))
+          const initialTitle = session.title
+          const initialBlank = session.blank
+          const initialTitleOverridden = session.titleOverridden
+          const initialAgentPreset = session.agentPreset
+          const initialAvailableCommands = session.availableCommands
+          const initialTodos = session.projections?.values?.todos
+          const initialContextPressure = session.projections?.values?.contextPressure
+          runtime.beginAcpOpenMeta?.(session.sessionId)
+          runtime.clearPendingAcpModelSelection?.()
+          const openModelRevision = runtime.bumpAcpModelRevision?.() ?? 0
           // History replaces the previous connection's projection. Retain existing displayed
           // messages so opening or reconnecting does not flash white, then in-place merge.
           set(state => ({
@@ -987,13 +1061,23 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           // against. Cursor is excluded: its history reader is optional on the
           // Host, which answers with an empty list even for a session that does
           // have history, so emptiness proves nothing there.
-          if (acpBackend !== 'cursor' && details.running === false && details.events.length === 0) {
+          if (acpBackend !== 'cursor' && details.running === false && details.events.length === 0 && details.compactOldestSeq === undefined) {
             runtime.emptyAcpHistory = { sessionId: session.sessionId, loadGeneration, connectionGeneration }
           } else if (runtime.emptyAcpHistory?.sessionId === session.sessionId) {
             runtime.emptyAcpHistory = undefined
           }
           const models = normalizeAcpModels(details.models, acpBackend)
           const items = foldAcpHistory(details.events, session.sessionId)
+          noteFilteredPage(details.compactOldestSeq, items)
+          const historyContextPressure = details.contextUsage !== undefined
+            ? {
+                used: details.contextUsage.used,
+                size: details.contextUsage.size,
+                ratio: details.contextUsage.size > 0
+                  ? Math.min(1, Math.max(0, details.contextUsage.used / details.contextUsage.size))
+                  : 0,
+              }
+            : undefined
           let enrichedSession: RemoteSession = {
             ...session,
             ...(details.modes?.currentModeId ? { agentPreset: details.modes.currentModeId } : {}),
@@ -1002,6 +1086,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
               ...session.projections,
               values: {
                 ...session.projections?.values,
+                ...(historyContextPressure !== undefined ? { contextPressure: historyContextPressure } : {}),
                 permissions: details.permissionPreset
                   ? acpPermissionsValue(details.permissionPreset)
                   : (session.projections?.values?.permissions ?? acpPermissionsValue()),
@@ -1051,9 +1136,65 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             const nextList = reuseUnchangedChatItems(prevList, paged.tail)
             if (nextList !== prevList && canPersistSnapshot()) saveSessionMessagesSnapshot(memoryScope, session.sessionId, nextList)
             syncHandoffOrigin(settled)
-            const active = state.selectedSession?.sessionId === session.sessionId
-              ? { ...state.selectedSession, ...enrichedSession, running: resolvedRunning }
-              : { ...enrichedSession, running: resolvedRunning }
+            const liveSelected = state.selectedSession?.sessionId === session.sessionId
+              ? state.selectedSession
+              : undefined
+            const liveFields = runtime.getAcpOpenLiveMeta?.(session.sessionId)
+            const keepLiveTitle = liveSelected !== undefined && (
+              liveSelected.title !== initialTitle
+              || liveSelected.blank !== initialBlank
+              || liveSelected.titleOverridden !== initialTitleOverridden
+              || liveFields?.has('title') === true
+            )
+            const keepLiveMode = liveSelected?.agentPreset !== undefined && (
+              liveSelected.agentPreset !== initialAgentPreset
+              || liveFields?.has('mode') === true
+            )
+            const keepLiveCommands = liveSelected?.availableCommands !== undefined && (
+              liveSelected.availableCommands !== initialAvailableCommands
+              || liveFields?.has('commands') === true
+            )
+            const liveTodos = liveSelected?.projections?.values?.todos
+            const keepLiveTodos = liveTodos !== undefined && (
+              liveTodos !== initialTodos
+              || liveFields?.has('todos') === true
+            )
+            const liveContextPressure = liveSelected?.projections?.values?.contextPressure
+            const keepLiveContextPressure = liveContextPressure !== undefined && (
+              liveContextPressure !== initialContextPressure
+              || liveFields?.has('contextPressure') === true
+            )
+            const keepLivePendingCatalog = liveSelected?.projections?.values?.pendingCatalog === true
+              || liveFields?.has('pendingCatalog') === true
+            const mergedSession: RemoteSession = {
+              ...enrichedSession,
+              ...(keepLiveTitle ? {
+                title: liveSelected.title,
+                blank: liveSelected.blank,
+                ...(liveSelected.titleOverridden ? { titleOverridden: true } : {}),
+              } : {}),
+              ...(keepLiveMode ? { agentPreset: liveSelected.agentPreset } : {}),
+              ...(keepLiveCommands ? { availableCommands: liveSelected.availableCommands } : {}),
+              ...(keepLiveTodos || keepLiveContextPressure || keepLivePendingCatalog
+                ? {
+                    projections: {
+                      ...enrichedSession.projections,
+                      values: {
+                        ...enrichedSession.projections?.values,
+                        ...(keepLiveTodos ? { todos: liveTodos } : {}),
+                        ...(keepLiveContextPressure ? { contextPressure: liveContextPressure } : {}),
+                        ...(keepLivePendingCatalog ? { pendingCatalog: true } : {}),
+                      },
+                    },
+                  }
+                : {}),
+            }
+            const resolvedModels = runtime.applyPendingAcpModelSelection
+              ? runtime.applyPendingAcpModelSelection(session.sessionId, acpBackend, models, openModelRevision)
+              : models
+            const active = liveSelected !== undefined
+              ? { ...liveSelected, ...mergedSession, running: resolvedRunning }
+              : { ...mergedSession, running: resolvedRunning }
             enrichedSession = active
             return {
               selectedSession: active,
@@ -1066,7 +1207,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
                   ...state.messages,
                   [session.sessionId]: nextList,
                 },
-              sessionModels: state.sessionModels ?? models,
+              sessionModels: state.sessionModels ?? resolvedModels,
               historyHasMore: paged.historyHasMore,
               oldestLoadedSeq: paged.oldestLoadedSeq,
               busyAction: undefined,
@@ -1075,7 +1216,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
                 ? {
                     agentPresetOptions: details.modes.availableModes.map(m => ({
                       id: m.id,
-                      isDefault: m.id === 'default' || m.id === details.modes?.currentModeId,
+                      isDefault: m.id === 'default' || m.id === (keepLiveMode ? liveSelected.agentPreset : details.modes?.currentModeId),
                       ...(m.name !== undefined ? { name: m.name } : {}),
                       ...(m.description !== undefined ? { description: m.description } : {}),
                     })),
@@ -1100,6 +1241,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
         runtime.flushPendingMuxFrames()
         const ratings = feedback === undefined ? undefined : new Map(feedback.map(row => [row.messageId, row.rating]))
         const items = foldHistory(history.events, session.sessionId, true)
+        noteFilteredPage(history.compactOldestSeq, items)
         set(state => {
           const latest = state.sessions.find(item => item.sessionId === session.sessionId)
             ?? (state.selectedSession?.sessionId === session.sessionId ? state.selectedSession : session)
@@ -1163,31 +1305,55 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             messages: nextList === prevList
               ? state.messages
               : { ...state.messages, [session.sessionId]: nextList },
-            ...pageState(history.hasMore, oldestSeq(history.events), items),
+            ...pageState(history.hasMore, history.compactOldestSeq ?? oldestSeq(history.events), items),
             busyAction: undefined,
           }
         })
         void runtime.refreshSessionModels(session.sessionId)
       }
+      const restoreStartedAt = Date.now()
+      const attempt = options?.recoveryAttempt
+      if (attempt !== undefined) connectionLog('session-restore', { generation: connectionGeneration, phase: 'starting', attempt })
       try {
         await load()
         if (!current()) return false
         runtime.offlineOnlySessionIds.delete(session.sessionId)
         const opened = await finishOpen()
-        if (opened && current() && options?.fillCompletedTurn !== false && completed && !hasPrompt
-          && get().historyHasMore && canFillTurn(get(), session.sessionId)) {
-          set({ historyTurnIncomplete: true })
+        if (attempt !== undefined && opened && current()) connectionLog('session-restore', {
+          generation: connectionGeneration, phase: 'ready', attempt, durationMs: Date.now() - restoreStartedAt,
+        })
+        const fillTurn = completed && (!hasPrompt || needsCodexContext(get(), session.sessionId))
+          && canFillTurn(get(), session.sessionId)
+        if (opened && current() && options?.fillCompletedTurn !== false && get().historyHasMore
+          && (fillFilteredPage || fillTurn)) {
+          if (fillTurn && !hasPrompt) set({ historyTurnIncomplete: true })
+          const before = get().oldestLoadedSeq
           setTimeout(() => {
-            if (current() && get().historyTurnIncomplete) void get().loadOlderHistory('auto')
+            if (current() && get().oldestLoadedSeq === before) void get().loadOlderHistory(fillTurn ? 'auto' : 'page')
           }, 0)
         }
         return opened
       } catch (error) {
         if (!current()) return false
-        // A subagent address that never answers must not burn a full reconnect
-        // cycle on every open; top-level session stalls still fall back to
-        // forceRelay once (the pre-bounding recovery path).
-        const transportRetry = (isRpcTimeoutError(error) || isRecoverableTransportError(error))
+        // A new carrier is already authenticated. Retry only the read and
+        // subscription path, outside reconnectFlight, never another dial.
+        if (attempt !== undefined) {
+          set({ busyAction: undefined, error: friendlyError(error) })
+          const window = RESTORE_READ_WINDOWS_MS[attempt]
+          const retryable = transientRestoreFailure(error) && !(isStreamTimeoutError(error) && isSubagentSession(session))
+          connectionLog('session-restore', { generation: connectionGeneration, phase: 'failed', attempt,
+            code: connectionErrorCode(error), retryable, durationMs: Date.now() - restoreStartedAt })
+          if (!window || !retryable) return false
+          const [start, end] = window
+          const delayMs = Math.round(start + Math.random() * (end - start))
+          runtime.scheduleSessionRestore(session, attempt + 1, delayMs)
+          return false
+        }
+        // A stalled subscription can be local to this session. Confirm the
+        // carrier independently before retiring other live subscriptions.
+        const transportRetry = transientRestoreFailure(error)
+          && (connectionErrorCode(error) === 'RPC_TIMEOUT' || isRpcTimeoutError(error)
+            || isStreamTimeoutError(error) || isRecoverableTransportError(error))
           && !(isStreamTimeoutError(error) && isSubagentSession(session))
           && !runtime.sessionReadRetry
         if (transportRetry) {
@@ -1195,14 +1361,15 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             set({ busyAction: undefined, error: friendlyError(error) })
             return false
           }
-          // session.history is read-only, so it is safe to recover the stale
-          // path with a fresh Relay-only connection and retry exactly once.
-          // Mutating Harness calls deliberately do not use this path because a
-          // timeout leaves their result unknown.
-          const recovered = await get().reconnect({ forceRelay: true, restoreSession: false })
+          const canRetry = () => current() && !get().reauthRequired && !runtime.reconnectFlight
+            && get().selectedDevice?.deviceId === hostId && get().connection.phase === 'connected'
+          if (!canRetry()) return false
+          const result = await checkCarrierHealth(runtime.connection, canRetry, true)
+          if (!result || !canRetry()) return false
+          // Retry only the bounded session read, never a Prompt or mutation.
+          const recovered = result.healthy || await get().reconnect({ forceRelay: true, restoreSession: false })
           if (runtime.sessionReadAbort !== readAbort || get().selectedDevice?.deviceId !== hostId) return false
           if (recovered) {
-            // The replaced connection owns a new abort/generation scope.
             // Mark this bounded retry so another failed read cannot reconnect in a loop.
             runtime.sessionReadRetry = true
             try { return await get().openSession(session, options) }
@@ -1223,6 +1390,10 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
       if (source.backend === 'codex') {
         if (typeof message.turn !== 'string' || !message.turn) return false
         return !!await get().forkSession(source.sessionId, source.backend, message.codexTurnId ?? message.turn, message.id)
+      }
+      if (source.backend === 'antigravity') {
+        if (!get().acpMessageForkSupported || typeof message.acpMessageId !== 'string' || !message.acpMessageId.trim()) return false
+        return !!await get().forkSession(source.sessionId, source.backend, undefined, message.acpMessageId)
       }
       if (!isHarnessBackend(source.backend)) return false
       set({ busyAction: `fork:${message.id}`, error: undefined })
@@ -1596,7 +1767,16 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             forked = codexSession(display, codexPermissionPresetFromResponse(result))
           } else {
             const client = acpClientForBackend(runtime.connection, effectiveBackend)
-            const result = await client.forkSession(cursorNativeId(targetSession), effectiveBackend)
+            if (messageId !== undefined && (effectiveBackend !== 'antigravity' || !get().acpMessageForkSupported || !messageId.trim())) {
+              set({ busyAction: undefined })
+              return undefined
+            }
+            const result = await client.forkSession(
+              cursorNativeId(targetSession),
+              effectiveBackend,
+              undefined,
+              messageId !== undefined ? { messageId } : undefined,
+            )
             if (generation !== runtime.connectionGeneration) return undefined
             forked = createAcpSessionForBackend(effectiveBackend, result.sessionId, targetSession.cwd)
           }
@@ -1697,6 +1877,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             } : {}),
           }))
           persistCatalogState()
+          triggerLightHaptic()
           return true
         }
         if (isAcpManagedBackend(session?.backend)) {
@@ -1726,6 +1907,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             } : {}),
           }))
           persistCatalogState()
+          triggerLightHaptic()
           return true
         }
         const proxy = runtime.connection.requireProxy()
@@ -1751,6 +1933,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           } : {}),
         }))
         persistCatalogState()
+        triggerLightHaptic()
         return true
       } catch (error) {
         if (generation !== runtime.connectionGeneration) return false
@@ -1774,6 +1957,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
         if (!get().sessions.some(item => item.sessionId === sessionId) && generation === runtime.connectionGeneration) {
           await get().syncHarnessCatalog()
         }
+        if (generation === runtime.connectionGeneration) triggerLightHaptic()
         return true
       } catch (error) {
         if (generation !== runtime.connectionGeneration) return false
@@ -1798,6 +1982,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             busyAction: undefined,
           }))
           persistCatalogState()
+          triggerSelectionHaptic()
           return true
         } catch (error) {
           if (generation !== runtime.connectionGeneration) return false
@@ -1818,6 +2003,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           busyAction: undefined,
         }))
         persistCatalogState()
+        triggerSelectionHaptic()
         return true
       } catch (error) {
         if (generation !== runtime.connectionGeneration) return false
@@ -1843,6 +2029,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             busyAction: undefined,
           }))
           persistCatalogState()
+          triggerSelectionHaptic()
           return true
         } catch (error) {
           if (generation !== runtime.connectionGeneration) return false
@@ -1864,6 +2051,7 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
           busyAction: undefined,
         }))
         persistCatalogState()
+        triggerSelectionHaptic()
         return true
       } catch (error) {
         if (generation !== runtime.connectionGeneration) return false
@@ -1874,10 +2062,39 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
 
     async renameSession(sessionId, title, backend) {
       if (get().connection.phase !== 'connected') return false
-      if (!isHarnessTarget(sessionId, backend)) return false
-      const generation = runtime.connectionGeneration
+      const targetSession = get().sessions.find(item => item.sessionId === sessionId)
+      const effectiveBackend = backend ?? targetSession?.backend
       const trimmed = title.trim()
       if (!trimmed) return false
+      if (isAcpManagedBackend(effectiveBackend) && targetSession !== undefined) {
+        const generation = runtime.connectionGeneration
+        set({ busyAction: `rename:${sessionId}`, error: undefined })
+        try {
+          const result = await acpClientForBackend(runtime.connection, effectiveBackend).renameSession(
+            cursorNativeId(targetSession),
+            effectiveBackend,
+            trimmed,
+          )
+          if (generation !== runtime.connectionGeneration) return false
+          invalidateCatalogMetadata(runtime.connection, effectiveBackend)
+          const updatedTitle = result.title || trimmed
+          set(state => ({
+            busyAction: undefined,
+            sessions: state.sessions.map(s => (s.sessionId === sessionId ? { ...s, title: updatedTitle, blank: false, titleOverridden: true } : s)),
+            selectedSession: state.selectedSession?.sessionId === sessionId
+              ? { ...state.selectedSession, title: updatedTitle, blank: false, titleOverridden: true }
+              : state.selectedSession,
+          }))
+          persistCatalogState()
+          return true
+        } catch (error) {
+          if (generation !== runtime.connectionGeneration) return false
+          set({ busyAction: undefined, error: friendlyError(error) })
+          return false
+        }
+      }
+      if (!isHarnessTarget(sessionId, backend)) return false
+      const generation = runtime.connectionGeneration
       set({ busyAction: `rename:${sessionId}`, error: undefined })
       try {
         const proxy = runtime.connection.requireProxy()
@@ -1929,6 +2146,8 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
         if (isAcpManagedBackend(session.backend)) {
           const models = await selectAcpModel(acpClientForBackend(runtime.connection, session.backend), cursorNativeId(session), session.backend, selection)
           if (!isCurrent()) { releaseIfLatest(); return false }
+          runtime.bumpAcpModelRevision?.()
+          runtime.clearPendingAcpModelSelection?.(session.sessionId)
           set({ sessionModels: models, modelSelecting: false })
           return true
         }
@@ -2198,18 +2417,20 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
       const current = () => generation === runtime.sessionLoadGeneration && connectionGeneration === runtime.connectionGeneration
         && get().selectedSession?.sessionId === id
       const filling = mode !== 'page'
-      const budget = mode === 'auto' ? AUTO_HISTORY_PAGES : mode === 'page' ? 1 : Infinity
+      // Only a filtered/hidden page consumes another read in manual mode.
+      const budget = mode === 'turn' ? Infinity : AUTO_HISTORY_PAGES
       set({ historyLoadingOlder: true })
       try {
         for (let pageIndex = 0; pageIndex < budget; pageIndex++) {
-          if (filling && (!get().historyTurnIncomplete || !canFillTurn(get(), id))) {
+          const prefetch = mode === 'auto' && needsCodexContext(get(), id)
+          if (filling && ((!get().historyTurnIncomplete && !prefetch) || !canFillTurn(get(), id))) {
             set({ historyTurnIncomplete: false })
             return
           }
           if (isAcpManagedBackend(session.backend)) {
             const buffer = acpOlderHistory.get(id) ?? []
             if (buffer.length > 0) {
-              let start = Math.max(0, buffer.length - ACP_PAGE_SIZE * budget)
+              let start = Math.max(0, buffer.length - ACP_PAGE_SIZE * (filling ? budget : 1))
               if (filling) {
                 for (let index = buffer.length - 1; index >= start; index--) {
                   if (isHistoryPrompt(buffer[index]!)) {
@@ -2266,12 +2487,13 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
                 oldestLoadedSeq: nextHasMore ? validOlderSeq : undefined,
               }
             })
-            if (!get().historyTurnIncomplete || validOlderSeq === undefined) return
+            if (!nextHasMore || validOlderSeq === undefined) return
+            if (filling ? !get().historyTurnIncomplete : page.compactOldestSeq === undefined || hasConversation(items)) return
             beforeSeq = validOlderSeq
             continue
           }
-          const page = session.backend === 'codex'
-            ? await readCodexHistoryPage(runtime.connection.requireCodex(), codexThreadId(session), beforeSeq, 60, runtime.sessionReadAbort?.signal)
+          const page: SessionHistoryPage = session.backend === 'codex'
+            ? await readCodexHistoryPage(runtime.connection.requireCodex(), codexThreadId(session), beforeSeq, CODEX_HISTORY_PAGE_SIZE, runtime.sessionReadAbort?.signal)
             : await runtime.connection.requireProxy().sessionHistory(id, beforeSeq, 60, isSubagentSession(session) ? session.parentSessionId : undefined)
           if (!current() || get().oldestLoadedSeq !== beforeSeq) return
           if (filling && !canFillTurn(get(), id)) {
@@ -2279,16 +2501,26 @@ export function createSessionActions({ get, set, runtime }: SessionAccess): Pick
             return
           }
           const items = foldHistory(page.events, id, true)
-          const older = oldestSeq(page.events)
+          const older = page.compactOldestSeq ?? oldestSeq(page.events)
           const hasMore = page.hasMore && older !== undefined && older < beforeSeq
-          set(state => ({
-            messages: { ...state.messages, [id]: applyFeedback(prependHistory(items, state.messages[id] ?? []),
-              session.backend === 'codex' ? undefined : state.feedbackBySession[id]) },
-            historyHasMore: hasMore,
-            historyTurnIncomplete: state.historyTurnIncomplete && hasMore && !items.some(isHistoryPrompt),
-            oldestLoadedSeq: older ?? beforeSeq,
-          }))
-          if (!get().historyTurnIncomplete || older === undefined) return
+          set(state => {
+            const existing = state.messages[id] ?? []
+            const merged = session.backend === 'codex'
+              ? mergeCodexHistory(page.events, items, existing, prependHistory)
+              : applyFeedback(prependHistory(items, existing), state.feedbackBySession[id])
+            return {
+              messages: { ...state.messages, [id]: merged },
+              historyHasMore: hasMore,
+              historyTurnIncomplete: state.historyTurnIncomplete && hasMore && !items.some(isHistoryPrompt),
+              oldestLoadedSeq: older ?? beforeSeq,
+            }
+          })
+          if (!hasMore || older === undefined) return
+          if (mode === 'page') {
+            // A byte-limited page can consist entirely of collapsed tool
+            // activity. Keep the rows and continue to visible conversation.
+            if ((session.backend !== 'codex' && page.compactOldestSeq === undefined) || hasConversation(items)) return
+          }
           beforeSeq = older
         }
       } catch (error) {

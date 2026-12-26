@@ -1,4 +1,5 @@
 import { readdir, realpath, stat } from 'node:fs/promises'
+import { homedir as codexHostHome } from 'node:os'
 import { basename, isAbsolute, posix, relative, resolve, win32 } from 'node:path'
 import { deriveCodexCwdWorkspaces } from '@ds-harness-remote/client-core'
 import { RpcError } from '../safe-error.js'
@@ -11,9 +12,10 @@ import {
   sanitizeProjectList,
   sanitizeThreadList,
 } from './sanitizers.js'
+import { codexHistoryPages, codexThreadPages } from './thread-pages.js'
 
 const CODEX_PAGE_LIMIT = 100
-const MAX_CODEX_PAGES = 32
+const MAX_PROJECT_PAGES = 32
 const CODEX_DIRECTORY_ENTRY_LIMIT = 500
 const CODEX_PATH_GUARD_OPTIONS = {
   invalidCode: 'CODEX_PATH_NOT_ALLOWED',
@@ -63,6 +65,7 @@ export class CodexWorkspaceAuthorityService {
 
   constructor(
     private readonly callUpstream: (method: string, params: unknown, timeoutMs?: number) => Promise<unknown>,
+    readonly includeProjectless = false,
   ) {}
 
   reset(): void {
@@ -100,7 +103,7 @@ export class CodexWorkspaceAuthorityService {
     if (thread === undefined || typeof thread.id !== 'string') {
       throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid thread.')
     }
-    if (!(await isAllowedCodexThread(thread, await this.readWorkspaceAuthority()))) {
+    if (!(await this.isKnownThreadAllowed(thread, await this.readWorkspaceAuthority()))) {
       throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'The Codex thread is not available through this Remote Host.')
     }
   }
@@ -201,7 +204,7 @@ export class CodexWorkspaceAuthorityService {
     const roots: string[] = []
     let cursor: string | null | undefined
     try {
-      for (let page = 0; page < MAX_CODEX_PAGES; page += 1) {
+      for (let page = 0; page < MAX_PROJECT_PAGES; page += 1) {
         const result = await filterProjectListByWorkspaceGuard(
           sanitizeProjectList(await this.callUpstream('project/list', {
             limit: CODEX_PAGE_LIMIT,
@@ -221,21 +224,9 @@ export class CodexWorkspaceAuthorityService {
     }
     if (roots.length > 0) return { projectIds, roots }
 
-    const threads: Record<string, unknown>[] = listedThreads === undefined ? [] : [...listedThreads]
+    const threads = listedThreads ?? []
     if (listedThreads === undefined) {
-      cursor = undefined
-      for (let page = 0; page < MAX_CODEX_PAGES; page += 1) {
-        const result = sanitizeThreadList(await this.callUpstream('thread/list', {
-          limit: CODEX_PAGE_LIMIT,
-          sortKey: 'updated_at',
-          sortDirection: 'desc',
-          archived: false,
-          ...(cursor === undefined ? {} : { cursor }),
-        })) as { data: Record<string, unknown>[]; nextCursor?: string | null }
-        threads.push(...result.data)
-        cursor = typeof result.nextCursor === 'string' && result.nextCursor.length > 0 ? result.nextCursor : undefined
-        if (cursor === undefined) break
-      }
+      for await (const page of this.threadPages()) threads.push(...page)
     }
     const derivedPaths = deriveCodexCwdWorkspaces(threads)
       .map(workspace => workspace.path)
@@ -249,45 +240,58 @@ export class CodexWorkspaceAuthorityService {
     return { projectIds, roots }
   }
 
-  private async readKnownThreadUncached(threadId: string): Promise<KnownCodexThread> {
+  readHistoryThread(threadId: string): Promise<KnownCodexThread> {
+    // Never share a pending history-only check with resume, turn or file calls.
+    return this.includeProjectless ? this.readKnownThreadUncached(threadId, true) : this.readKnownThread(threadId)
+  }
+
+  private async readKnownThreadUncached(threadId: string, historyOnly = false): Promise<KnownCodexThread> {
     const authority = await this.readWorkspaceAuthority()
     let result: unknown
     try {
       result = await this.callUpstream('thread/read', { threadId, includeTurns: false })
     } catch (error) {
       if (!isHistoryReadRecoverable(error)) throw error
-      const listed = await this.findKnownThreadInList(threadId, authority)
+      const listed = await this.findKnownThreadInList(threadId, authority, historyOnly)
       if (listed === undefined) {
         throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'The Codex thread is not available through this Remote Host.')
       }
       return { thread: listed, ...(typeof listed.cwd === 'string' && listed.cwd.length > 0 ? { cwd: listed.cwd } : {}) }
     }
     const thread = extractThread(result)
-    if (thread === undefined || thread.id !== threadId || !(await isAllowedCodexThread(thread, authority))) {
+    if (thread === undefined || thread.id !== threadId || !(await this.isKnownThreadAllowed(thread, authority, historyOnly))) {
       throw new RpcError('CODEX_THREAD_NOT_ALLOWED', 'The Codex thread is not available through this Remote Host.')
     }
     return { thread, ...(typeof thread.cwd === 'string' && thread.cwd.length > 0 ? { cwd: thread.cwd } : {}) }
   }
 
+  private async isKnownThreadAllowed(thread: Record<string, unknown>, authority: CodexWorkspaceAuthority, historyOnly = false) {
+    if (isThreadAllowedByWorkspaceAuthority(thread, authority)) return isAllowedCodexThread(thread, authority)
+    if (!this.includeProjectless || !isProjectlessThread(thread)) return false
+    // Never grant a directory or trust a client-supplied id/cwd. Check the
+    // exact pair against the current interactive, unarchived catalog.
+    const listed = await this.findKnownThreadInList(thread.id, authority, historyOnly)
+    return listed !== undefined && isProjectlessThread(listed) && listed.cwd === thread.cwd
+  }
+
+  private threadPages() {
+    return codexThreadPages(async params => sanitizeThreadList(await this.callUpstream('thread/list', params)))
+  }
+
   private async findKnownThreadInList(
     threadId: string,
     authority: CodexWorkspaceAuthority,
+    historyOnly: boolean,
   ): Promise<Record<string, unknown> | undefined> {
-    let cursor: string | null | undefined
-    for (let page = 0; page < MAX_CODEX_PAGES; page += 1) {
-      const result = sanitizeThreadList(await this.callUpstream('thread/list', {
-        limit: 100,
-        sortKey: 'updated_at',
-        sortDirection: 'desc',
-        archived: false,
-        ...(cursor === undefined ? {} : { cursor }),
-      })) as { data: Record<string, unknown>[]; nextCursor?: string | null }
-      const thread = result.data.find(item => item.id === threadId)
+    const pages = this.includeProjectless
+      ? codexHistoryPages(async params => sanitizeThreadList(await this.callUpstream('thread/list', params)))
+      : this.threadPages()
+    for await (const page of pages) {
+      const thread = page.find(item => item.id === threadId)
       if (thread !== undefined) {
-        return (await isAllowedCodexThread(thread, authority)) ? thread : undefined
+        if (historyOnly && this.includeProjectless && isHomeHistory(thread)) return thread
+        return (await isAllowedCodexThread(thread, authority, undefined, this.includeProjectless)) ? thread : undefined
       }
-      cursor = typeof result.nextCursor === 'string' && result.nextCursor.length > 0 ? result.nextCursor : undefined
-      if (cursor === undefined) break
     }
     return undefined
   }
@@ -393,12 +397,24 @@ export async function filterProjectListByWorkspaceGuard(
   }
 }
 
+function isProjectlessThread(thread: Record<string, unknown>): thread is Record<string, unknown> & { id: string; cwd: string } {
+  return typeof thread.id === 'string' && thread.id.length > 0 && thread.projectId == null
+    && thread.archived !== true && typeof thread.cwd === 'string' && isAbsolute(thread.cwd)
+}
+
+// Older CLI chats may have been started directly in the user home. They
+// have a transcript but home must never be usable as a remote workspace.
+function isHomeHistory(thread: Record<string, unknown>): boolean {
+  return isProjectlessThread(thread) && normalizeCodexPathForCompare(thread.cwd) === normalizeCodexPathForCompare(codexHostHome())
+}
+
 async function isAllowedCodexThread(
   thread: Record<string, unknown>,
   authority: CodexWorkspaceAuthority,
   pathCheckCache?: Map<string, Promise<boolean>>,
+  includeProjectless = false,
 ): Promise<boolean> {
-  if (!isThreadAllowedByWorkspaceAuthority(thread, authority)) return false
+  if (!isThreadAllowedByWorkspaceAuthority(thread, authority) && !(includeProjectless && isProjectlessThread(thread))) return false
   const cwd = typeof thread.cwd === 'string' && thread.cwd.length > 0 ? thread.cwd : undefined
   if (cwd !== undefined && !(await isAllowedCodexWorkspacePath(cwd, pathCheckCache))) return false
   return true
@@ -407,6 +423,7 @@ async function isAllowedCodexThread(
 export async function filterThreadListByWorkspaceAuthority(
   result: unknown,
   authority: CodexWorkspaceAuthority,
+  includeProjectless = false,
 ): Promise<unknown> {
   if (!isRecord(result) || !Array.isArray(result.data)) {
     throw new RpcError('CODEX_INVALID_RESPONSE', 'Codex App Server returned an invalid thread list.')
@@ -414,11 +431,16 @@ export async function filterThreadListByWorkspaceAuthority(
   const records = result.data.filter((record): record is Record<string, unknown> => isRecord(record))
   const pathCheckCache = new Map<string, Promise<boolean>>()
   const allowedFlags = await Promise.all(
-    records.map(record => isAllowedCodexThread(record, authority, pathCheckCache)),
+    records.map(record => isAllowedCodexThread(record, authority, pathCheckCache, includeProjectless)),
   )
   return {
     ...result,
-    data: records.filter((_, index) => allowedFlags[index] === true),
+    data: records.flatMap((thread, index) => {
+      if (allowedFlags[index]) return [thread]
+      if (!includeProjectless || !isHomeHistory(thread)) return []
+      const { id, name, preview, updatedAt } = thread
+      return [{ id, name, preview, updatedAt, historyOnly: true }]
+    }),
   }
 }
 

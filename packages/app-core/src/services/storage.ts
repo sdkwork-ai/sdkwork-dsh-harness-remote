@@ -36,6 +36,7 @@ const KEYS = {
   activityDockMode: 'dshremote.activity-dock-mode.v1',
   quickPromptActionMode: 'dshremote.quick-prompt-action-mode.v1',
   busySendMode: 'dshremote.busy-send-mode.v1',
+  hapticsEnabled: 'dshremote.haptics.v1',
   compactHistory: 'dshremote.compact-history.v1',
   memberShortcutScopes: 'dshremote.member-shortcut-scopes.v1',
   membershipLinkHiddenUntil: 'dshremote.membership-link-hidden.v1',
@@ -143,6 +144,22 @@ export async function loadLastConnectedDeviceId(): Promise<string | undefined> {
 
 async function gatewayStorageKey(scope: string): Promise<string> {
   return 'dshremote.gateway.v2.' + await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, scope)
+}
+
+// Store only a timestamp. This key is separate from gateway routing and credentials.
+async function lanStorageKey(scope: string): Promise<string> {
+  return 'dshremote.lan.v1.' + await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, scope)
+}
+
+export async function readLanSuccess(scope: string): Promise<number> {
+  const key = await lanStorageKey(scope)
+  return Number(await SecureStore.getItemAsync(key, secureOptions))
+}
+
+export async function saveLanSuccess(scope: string, success: boolean): Promise<void> {
+  const key = await lanStorageKey(scope)
+  if (success) await SecureStore.setItemAsync(key, String(Date.now()), secureOptions)
+  else await SecureStore.deleteItemAsync(key, secureOptions)
 }
 
 export async function loadHostGateway(scope: string): Promise<string | null> {
@@ -618,6 +635,15 @@ export function saveCustomPrompts(items: readonly CustomPrompt[], removed: reado
   })
   customPromptsWrite = nextWrite.catch(() => undefined)
   return nextWrite
+}
+
+export async function loadHapticsEnabled(): Promise<boolean> {
+  const stored = await readJson<{ value: unknown }>(KEYS.hapticsEnabled)
+  return stored?.value !== false
+}
+
+export async function saveHapticsEnabled(value: boolean): Promise<void> {
+  await writeJson(KEYS.hapticsEnabled, { value })
 }
 
 export async function loadCompactHistory(): Promise<boolean> {

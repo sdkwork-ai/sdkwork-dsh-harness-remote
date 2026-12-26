@@ -139,9 +139,9 @@ export interface FollowState {
   activeToolCalls: Set<string>
   piToolOutputs: Map<string, { text: string; overflow: boolean }>
   piToolCalls: Map<string, { name: string; input?: unknown; titleArguments?: string }>
-  piStep?: number
-  piAfterTools?: boolean
-  piReasoning?: string
+  step: number
+  advanceStep: boolean
+  messageId?: string
   close?: () => Promise<void>
 }
 
@@ -191,6 +191,7 @@ export interface AcpClientLike {
     modes?: AcpSessionModes
     availableCommands?: AcpAvailableCommand[]
     commands?: AcpAvailableCommand[]
+    contextUsage?: AcpContextUsage
     permissionPreset?: string
     running?: boolean
     hasMore?: boolean
@@ -318,7 +319,7 @@ export function isAcpPermissionPreset(value: string): value is AcpPermissionPres
   return value === 'workspace-write' || value === 'danger-full-access'
 }
 
-export function acpPermissionsProjection(preset: AcpPermissionPreset | undefined): unknown {
+export function acpPermissionsProjection(preset: AcpPermissionPreset | undefined) {
   return {
     options: [
       {
@@ -334,4 +335,9 @@ export function acpPermissionsProjection(preset: AcpPermissionPreset | undefined
     ],
     currentValue: preset ?? 'Host settings (not reported)',
   }
+}
+
+export function acpPermissionCatalog() {
+  const { options } = acpPermissionsProjection(undefined)
+  return { options, defaultOptions: options.filter(option => option.value === 'workspace-write'), defaultPreset: 'workspace-write' }
 }

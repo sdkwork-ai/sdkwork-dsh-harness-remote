@@ -52,7 +52,7 @@ function collectGatewayCapabilities(
   hostCapabilities: readonly string[],
 ): string[] {
   const remoteAvailable = hostCapabilities.includes('harness.remote.v1') || hostCapabilities.includes('harness.remote.v3')
-  const extras: string[] = ['remote.history.compact.v1']
+  const extras: string[] = ['remote.history.compact.v1', 'remote.history.filter-tools.v1']
   if (deps.enableLargeSecureMessages) extras.push(LARGE_SECURE_MESSAGES_CAPABILITY)
   if (deps.harnessRemote !== undefined && remoteAvailable) extras.push('harness.remote.stream.transfer.v1', 'harness.remote.core03.v1')
   if (remoteAvailable && deps.harnessRemote?.supportsBinaryWorkspaceRead()) {
@@ -77,6 +77,7 @@ function collectPeerFeatureCapabilities(deps: NormalizedRpcRouterDeps): string[]
   if (deps.dshWeb?.supportsServices()) extras.push(DSH_WEB_SERVICE_CAPABILITY)
   if (deps.transportUpgrade !== undefined) extras.push(TRANSPORT_UPGRADE_CAPABILITY)
   if (deps.attention !== undefined) extras.push(ATTENTION_INBOX_CAPABILITY)
+  if (deps.pluginStream) extras.push('plugin.stream.v1')
   // Clients gate the whole feature on this flag. Only advertise lending when this Host can serve it.
   if (deps.modelShare !== undefined) extras.push(MODEL_SHARE_CAPABILITY)
   return extras

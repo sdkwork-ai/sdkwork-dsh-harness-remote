@@ -1,3 +1,5 @@
+import { AgentShareLease } from './agent-share.js'
+import { createHash } from 'node:crypto'
 import { RelaySendPacer, waitForRelayCapacity, SerialSend, ControlLease } from '@ds-harness-remote/webrtc'
 import {
   NoiseIkSession,
@@ -6,12 +8,17 @@ import {
   toBase64Url,
 } from '@ds-harness-remote/crypto'
 import {
+  AGENT_SHARE_CAPABILITY,
+  AGENT_SHARE_SCOPE,
+  agentShareLeaseSchema,
   ATTENTION_SIGNAL_CAPABILITY,
   DEFAULT_HEARTBEAT_INTERVAL_MS,
   DEFAULT_PREVIOUS_LEG_DRAIN_MS,
   PROTOCOL_VERSION,
   SequencedCiphertextReorderBuffer,
   wireFromTransportTier,
+  FAST_LAN_CAPABILITY,
+  ICE_PREFETCH_CAPABILITY,
   WEBRTC_RESUME_CAPABILITY,
   RELAY_RESUME_CAPABILITY,
   attentionDigestSchema,
@@ -51,17 +58,19 @@ import {
   type RtcSelectedTransport,
   type RtcSignal,
 } from '@ds-harness-remote/webrtc'
-import type { ConnectionCloseDetail, ConnectionController } from './connection-controller.js'
+import { safeControlLogCode as allowlistedControlLogCode, type ConnectionCloseDetail, type ConnectionController } from './connection-controller.js'
 import type { ResolvedConfig } from './config.js'
 import type { HostIdentity, IdentityStore, TrustedPeer } from './identity-store.js'
 import type { SafeLogger } from './logging.js'
 import type { AuthorizedPeerDevice, HostServerApi } from './server-api.js'
 import { ServerApiError } from './server-api.js'
+import { credentialGeneration } from './server-credentials.js'
 import { createNodeWebSocket } from './node-websocket.js'
 import { TransportUpgradeHost, wrapUpgradedTransportFrame } from './transport-upgrade.js'
 import type { AuthenticatedPeerChannel } from './types.js'
 import { PLUGIN_VERSION } from './version.js'
 import { isIpv6OnLink } from './ipv6-on-link.js'
+import { hasStunIceServer, warnIfNoStunIceServer } from './ice-servers.js'
 
 interface WebSocketLike {
   readonly readyState: number
@@ -84,13 +93,19 @@ interface PendingTunnel {
   relayRecoveryTicket?: string
   lease?: ControlLease
   connectionId: string
-  membershipId: string
-  peer: TrustedPeer
+  membershipId?: string
+  share?: AgentShareLease
+  peer: TrustedPeer | Pick<TrustedPeer, 'deviceId' | 'publicKey'>
   preferredTransports: ConnectIncomingPayload['preferredTransports']
   noise: NoiseIkSession
   transport: 'negotiating' | SelectedTransport
   transportMode?: 'LAN' | 'P2P' | 'TURN'
   rtc?: RtcDataChannelTransport
+  fastLan?: boolean
+  iceRequest?: {
+    controller: AbortController
+    result: Promise<{ servers: RtcIceServer[] } | { error: unknown }>
+  }
   rtcOfferCount?: number
   drainingRtcs?: Set<RtcDataChannelTransport>
   channel?: ServerNoiseChannel
@@ -116,6 +131,8 @@ export function resolveWebRtcNegotiateTimeoutMs(hint: unknown): number {
   return Math.min(MAX_WEBRTC_NEGOTIATE_TIMEOUT_MS, Math.max(MIN_WEBRTC_NEGOTIATE_TIMEOUT_MS, hint))
 }
 
+type StoredAuthorizationRevision = { captured: true; revision: string | undefined } | { captured: false }
+
 export class HostServerConnection {
   private socket?: WebSocketLike
   private forceCloseSocket?: (code: number, reason: string) => void
@@ -128,10 +145,13 @@ export class HostServerConnection {
   private lastActiveAt?: number
   private reconnectRequested = false
   private resumeQueued = false
+  private awaitingCredentialRenewal = false
+  private failedCredentialRevision: StoredAuthorizationRevision | undefined
   private authRecoveryAttempted = false
   private attempt = 0
   private rtcFactory?: RtcPeerConnectionFactory
   private negotiatedCapabilities: string[] = ['transport.relay']
+  private serverWebRtcEnabled = true
   private controlFrameLimits: ControlFrameByteLimits = {}
   private gatewayBaseUrl?: string
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
@@ -149,6 +169,7 @@ export class HostServerConnection {
     private readonly hostCapabilities: () => readonly string[] = () => [],
     private readonly harnessVersion?: string,
     private readonly onOnline?: () => void,
+    private readonly credentialRenewalPollMs: number = CREDENTIAL_RENEWAL_POLL_MS,
   ) {}
 
   start(): void {
@@ -169,7 +190,7 @@ export class HostServerConnection {
     this.resumeQueued = true
     void this.running.finally(() => {
       this.resumeQueued = false
-      if (!this.stopped) this.start()
+      if (!this.stopped && this.terminalError !== 'CONNECTION_REPLACED') this.start()
     })
   }
 
@@ -198,7 +219,7 @@ export class HostServerConnection {
     try {
       this.sendControl('host.attention.signal', { digest: validated })
     } catch (error) {
-      this.logger.debug('host attention signal skipped', { code: errorCode(error) })
+      this.logger.debug('host attention signal skipped', { code: safeControlLogCode(errorCode(error)) })
     }
   }
 
@@ -214,7 +235,9 @@ export class HostServerConnection {
 
   lastActivity(): number | undefined { return this.lastActiveAt }
 
-  isReconnecting(): boolean { return !this.online && !this.stopped && this.running !== undefined }
+  isReconnecting(): boolean {
+    return !this.online && !this.stopped && this.running !== undefined && !this.awaitingCredentialRenewal
+  }
 
   reconnect(): void {
     this.online = false
@@ -237,19 +260,26 @@ export class HostServerConnection {
 
   private async run(): Promise<void> {
     this.authRecoveryAttempted = false
+    let retryAfterDisconnect = false
     while (!this.stopped) {
       try {
-        await this.connectOnce()
+        await this.connectOnce(retryAfterDisconnect)
+        retryAfterDisconnect = !this.reconnectRequested
       } catch (error) {
+        retryAfterDisconnect = false
         if (this.stopped) return
         const code = errorCode(error)
         if (code === 'CREDENTIALS_REFRESHED') continue
         this.terminalError = code
         this.logger.warn('server control connection failed', {
-          code, retryable: isRetryable(error),
+          code: safeControlLogCode(code, error instanceof ControlConnectionError ? error.closeCode : undefined),
+          retryable: isRetryable(error),
           ...(error instanceof ServerApiError && error.phase !== undefined ? { phase: error.phase } : {}),
           ...(error instanceof ServerApiError && error.status !== undefined ? { status: error.status } : {}),
           ...(error instanceof ServerApiError && error.reason !== undefined ? { reason: error.reason } : {}),
+          ...(error instanceof ControlConnectionError && error.phase !== undefined ? { phase: error.phase } : {}),
+          ...(error instanceof ControlConnectionError && error.closeCode !== undefined ? { closeCode: error.closeCode } : {}),
+          ...(error instanceof ControlConnectionError && error.reason !== undefined ? { reason: error.reason } : {}),
         })
         if (code === 'UNSUPPORTED_VERSION') {
           this.logger.warn('Server does not support the Remote protocol version; automatic reconnect is paused.')
@@ -262,6 +292,18 @@ export class HostServerConnection {
         if (TERMINAL_AUTH_ERRORS.has(code) || code === 'UNSUPPORTED_VERSION'
           || code === 'SERVER_CREDENTIALS_LOCK_DIRECTORY' || code === 'SERVER_CREDENTIALS_LOCK_UNSUPPORTED') {
           await this.dropTunnels()
+          if (code === 'CONNECTION_REPLACED') {
+            // A wake queued before the replacement must not reclaim the control socket.
+            this.reconnectRequested = false
+            return
+          }
+          if (this.config.reconnect.enabled
+            && (code === 'ACCOUNT_AUTH_REQUIRED' || code === 'AUTH_INVALID' || code === 'TOKEN_EXPIRED')
+            && await this.waitForCredentialRenewal(this.failedCredentialRevision)) continue
+          if (!this.stopped && this.reconnectRequested) {
+            this.reconnectRequested = false
+            continue
+          }
           return
         }
         if (!this.config.reconnect.enabled) return
@@ -278,22 +320,31 @@ export class HostServerConnection {
       // turn into a tight reconnect loop either.
       await this.waitBeforeRetry()
       if (this.reconnectRequested) {
+        retryAfterDisconnect = false
         this.reconnectRequested = false
         continue
       }
     }
   }
 
-  private async connectOnce(): Promise<void> {
-    const gatewayBaseUrl = await this.api.discoverHostGateway(this.identity) ?? this.api.baseUrl
+  private async connectOnce(retryAfterDisconnect: boolean): Promise<void> {
+    this.failedCredentialRevision = await this.readStoredAuthorizationRevision()
+    const route = await this.api.discoverHostGateway(this.identity)
+    const gatewayBaseUrl = route?.origin ?? this.api.baseUrl
     if (this.stopped) return
+    // Only shorten the first automatic retry of a previously online, cached endpoint.
+    const retryCached = retryAfterDisconnect && route?.source === 'cache' && gatewayBaseUrl === this.gatewayBaseUrl
     if (this.gatewayBaseUrl !== undefined && gatewayBaseUrl !== this.gatewayBaseUrl) await this.dropTunnels()
     this.gatewayBaseUrl = gatewayBaseUrl
     const credentials = await this.api.authenticate(this.identity)
+    // Use the receipt of the exact bearer sent in hello. A newer generation can
+    // already be on disk when authentication returns a cached credential.
+    this.failedCredentialRevision = { captured: true, revision: credentialGeneration(credentials) }
     if (this.stopped) return
     const offeredCapabilities = this.rtcFactoryProvider === undefined || this.config.forceRelay
       ? [RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
-      : [WEBRTC_RESUME_CAPABILITY, RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
+      : [FAST_LAN_CAPABILITY, ICE_PREFETCH_CAPABILITY, WEBRTC_RESUME_CAPABILITY, RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, 'transport.lan', 'transport.p2p', 'transport.turn', 'transport.relay', 'transport.relay.attach', ...this.hostCapabilities()]
+    offeredCapabilities.push(AGENT_SHARE_CAPABILITY)
     const recoveryTickets = [...this.tunnels.values()].flatMap(tunnel => tunnel.lease?.recoveryTicket() ?? []).slice(0, 64)
     const attempt = ++this.attempt
     this.logger.debug('server control connect started', {
@@ -315,11 +366,15 @@ export class HostServerConnection {
     this.heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
     this.webRtcNegotiateTimeoutMs = DEFAULT_WEBRTC_NEGOTIATE_TIMEOUT_MS
     let reroute = false
+    let opened = false
     let acknowledged = false
+    let onlineAt: number | undefined
+    let sessionId: string | undefined
     let retainOnClose = false
     let invalidControl = false
     let socketError: string | undefined
     let helloStartedAt: number | undefined
+    let lastSocketErrorReason: string | undefined
     let messageQueue = Promise.resolve()
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -371,7 +426,7 @@ export class HostServerConnection {
         const cleanup = preserve
           ? Promise.all([...this.tunnels.values()].filter(tunnel => !tunnel.lease?.canDetach()).map(tunnel => this.dropTunnel(tunnel.connectionId)))
           : this.dropTunnels()
-        const invalidate = reroute || (!acknowledged && !this.stopped && error !== undefined)
+        const invalidate = reroute || (!acknowledged && !this.stopped && isGatewayHandshakeFailure(error))
           ? this.api.forgetHostGateway() : Promise.resolve()
         void Promise.allSettled([invalidate, cleanup]).finally(() => error === undefined ? resolve() : reject(error))
       }
@@ -386,6 +441,8 @@ export class HostServerConnection {
           return
         }
         closing = true
+        // Revoke data-plane access before waiting for queued control frames.
+        for (const tunnel of this.tunnels.values()) tunnel.share?.stop()
         reroute = event.code === 1013 && event.reason === 'rediscover gateway'
         clearLiveness()
         const closeSemantics = classifyControlClose(event.code, event.reason)
@@ -411,15 +468,27 @@ export class HostServerConnection {
           if (settled) return
           if (this.stopped) { finish(); return }
           if (event.code === 4003 || event.reason === 'CONNECTION_REPLACED' || socketError === 'CONNECTION_REPLACED') {
-            finish(new ControlConnectionError('CONNECTION_REPLACED', 'Another instance connected with this Host identity.'))
+            finish(new ControlConnectionError('CONNECTION_REPLACED', 'Another instance connected with this Host identity.', {
+              ...(acknowledged ? {} : { phase: opened ? 'ws_hello' : 'ws_upgrade' }),
+              ...(safeCloseCode(event.code) === undefined ? {} : { closeCode: safeCloseCode(event.code) }),
+              reason: 'connection_replaced',
+            }))
             return
           }
           if (event.code === 4004 || event.reason === 'DEVICE_REVOKED' || socketError === 'DEVICE_REVOKED' || this.terminalError === 'DEVICE_REVOKED') {
-            finish(new ControlConnectionError('DEVICE_REVOKED', 'The Server revoked this Host device.'))
+            finish(new ControlConnectionError('DEVICE_REVOKED', 'The Server revoked this Host device.', {
+              ...(acknowledged ? {} : { phase: opened ? 'ws_hello' : 'ws_upgrade' }),
+              ...(safeCloseCode(event.code) === undefined ? {} : { closeCode: safeCloseCode(event.code) }),
+              reason: 'device_revoked',
+            }))
             return
           }
           if (event.code === 4011 || event.reason === 'UNSUPPORTED_VERSION' || socketError === 'UNSUPPORTED_VERSION' || this.terminalError === 'UNSUPPORTED_VERSION') {
-            finish(new ControlConnectionError('UNSUPPORTED_VERSION', 'The Server does not support the Remote protocol version.'))
+            finish(new ControlConnectionError('UNSUPPORTED_VERSION', 'The Server does not support the Remote protocol version.', {
+              ...(acknowledged ? {} : { phase: opened ? 'ws_hello' : 'ws_upgrade' }),
+              ...(safeCloseCode(event.code) === undefined ? {} : { closeCode: safeCloseCode(event.code) }),
+              reason: 'unsupported_version',
+            }))
             return
           }
           if (!acknowledged && recoveryTickets.length && ([4008, 4012].includes(event.code)
@@ -443,7 +512,11 @@ export class HostServerConnection {
             || (event.code === 4001 && (event.reason === 'AUTH_INVALID' || event.reason === 'TOKEN_EXPIRED'))
           if (isAuthRejection) {
             if (this.authRecoveryAttempted) {
-              finish(new ControlConnectionError('AUTH_INVALID', 'Server rejected refreshed credentials.'))
+              finish(new ControlConnectionError('AUTH_INVALID', 'Server rejected refreshed credentials.', {
+                ...(acknowledged ? {} : { phase: opened ? 'ws_hello' : 'ws_upgrade' }),
+                ...(safeCloseCode(event.code) === undefined ? {} : { closeCode: safeCloseCode(event.code) }),
+                reason: classifyControlCloseReason(event.code, event.reason, socketError),
+              }))
               return
             }
             this.terminalError = undefined
@@ -452,7 +525,10 @@ export class HostServerConnection {
                 this.api.refreshCredentials(credentials.accessToken),
                 new Promise<never>((_, rejectRefresh) => {
                   refreshTimer = setTimeout(
-                    () => rejectRefresh(new ControlConnectionError('CONNECTION_FAILED', 'Credential refresh timed out.')),
+                    () => rejectRefresh(new ControlConnectionError('CONNECTION_FAILED', 'Credential refresh timed out.', {
+                      phase: 'credential_refresh',
+                      reason: 'timeout',
+                    })),
                     15_000,
                   )
                 }),
@@ -475,6 +551,18 @@ export class HostServerConnection {
             // Transient refresh errors must remain eligible for normal backoff.
             this.authRecoveryAttempted = true
             this.terminalError = undefined
+            if (acknowledged) {
+              const safeClose = safeCloseCode(event.code)
+              this.logger.info('server control connection closed', {
+                code: safeControlLogCode(socketError ?? closeCode(event.code), event.code),
+                ...(safeClose === undefined ? {} : { closeCode: safeClose }),
+                reason: classifyControlCloseReason(event.code, event.reason, socketError, lastSocketErrorReason),
+                ...(sessionId === undefined ? {} : { connectionSessionId: sessionId }),
+                ...(onlineAt === undefined ? {} : { uptimeMs: Math.max(0, Date.now() - onlineAt) }),
+                retainOnClose,
+                authRefreshed: true,
+              })
+            }
             finish(new ControlConnectionError('CREDENTIALS_REFRESHED', 'Retry hello with refreshed credentials.'))
             return
           }
@@ -486,17 +574,28 @@ export class HostServerConnection {
             return
           }
           const finalCode = socketError ?? closeCode(event.code)
-          if (acknowledged && this.terminalError === undefined) this.terminalError = finalCode
-          const closeFields = {
-            attempt,
-            closeCode: event.code,
-            code: finalCode,
-            wasOnline: acknowledged,
-            tunnels: this.tunnels.size,
+          const safeClose = safeCloseCode(event.code)
+          const closeReason = classifyControlCloseReason(event.code, event.reason, socketError, lastSocketErrorReason)
+          if (acknowledged) {
+            if (this.terminalError === undefined) this.terminalError = finalCode
+            this.logger.info('server control connection closed', {
+              code: safeControlLogCode(finalCode, event.code),
+              ...(safeClose === undefined ? {} : { closeCode: safeClose }),
+              reason: closeReason,
+              ...(sessionId === undefined ? {} : { connectionSessionId: sessionId }),
+              ...(onlineAt === undefined ? {} : { uptimeMs: Math.max(0, Date.now() - onlineAt) }),
+              retainOnClose,
+              tunnels: this.tunnels.size,
+              ...(reroute ? { reroute: true } : {}),
+            })
+            finish()
+            return
           }
-          if (acknowledged) this.logger.info('server control connection closed', closeFields)
-          else this.logger.warn('server control connection closed before hello.ack', closeFields)
-          finish(acknowledged ? undefined : new ControlConnectionError(finalCode, event.reason || 'Server control connection closed.'))
+          finish(new ControlConnectionError(finalCode, event.reason || 'Server control connection closed.', {
+            phase: opened ? 'ws_hello' : 'ws_upgrade',
+            ...(safeClose === undefined ? {} : { closeCode: safeClose }),
+            reason: closeReason,
+          }))
         }
         void close()
       }
@@ -529,10 +628,11 @@ export class HostServerConnection {
         }, timeoutMs)
         ;(livenessTimer as { unref?: () => void }).unref?.()
       }
-      upgradeTimer = setTimeout(() => closeSocket(4001, 'upgrade timeout'), 30_000)
+      upgradeTimer = setTimeout(() => closeSocket(4001, 'upgrade timeout'), retryCached ? 10_000 : 30_000)
       ;(upgradeTimer as { unref?: () => void }).unref?.()
       socket.onopen = () => {
         if (settled || closing || this.socket !== socket) return
+        opened = true
         if (upgradeTimer !== undefined) {
           clearTimeout(upgradeTimer)
           upgradeTimer = undefined
@@ -565,6 +665,9 @@ export class HostServerConnection {
           const preview = decodeControl(event.data, this.controlFrameLimits)
           if (preview.type === 'error') {
             const payload = requireControlError(preview.payload)
+            if (payload.code === 'AGENT_SHARE_REVOKED' && payload.connectionId !== undefined) {
+              this.tunnels.get(payload.connectionId)?.share?.stop()
+            }
             if (payload.code === 'DEVICE_REVOKED' || payload.connectionId === undefined) {
               socketError = payload.code
               if (payload.code !== 'AUTH_INVALID' && payload.code !== 'TOKEN_EXPIRED') {
@@ -590,6 +693,7 @@ export class HostServerConnection {
               maxRelayFrameBytes: payload.maxRelayFrameBytes,
             }
             this.negotiatedCapabilities = acceptNegotiatedCapabilities(offeredCapabilities, payload.capabilities)
+            this.serverWebRtcEnabled = payload.webrtcEnabled !== false
             if (!this.negotiatedCapabilities.some(capability =>
               capability === 'transport.relay'
               || capability === 'transport.lan'
@@ -598,12 +702,14 @@ export class HostServerConnection {
               throw new ControlConnectionError('INVALID_MESSAGE', 'Server did not negotiate a transport capability.')
             }
             acknowledged = true
+            onlineAt = Date.now()
+            sessionId = sessionIdDigest(payload.connectionSessionId)
             clearTimeout(helloTimer)
             armLiveness()
             // Warm the RTC backend right away: loading it lazily inside the
             // first signal.offer handler added seconds to every first WebRTC
             // negotiation and blocked the control frame queue.
-            if (this.rtcFactory === undefined && this.rtcFactoryProvider !== undefined && !this.config.forceRelay) {
+            if (this.rtcFactory === undefined && this.rtcFactoryProvider !== undefined && !this.config.forceRelay && this.canUseWebRtc()) {
               void this.rtcFactoryProvider().then(factory => {
                 if (factory !== undefined) this.rtcFactory ??= factory
               }).catch(() => undefined)
@@ -616,7 +722,7 @@ export class HostServerConnection {
             this.terminalError = undefined
             this.logger.info('server control connection online', {
               serverVersion: payload.serverVersion,
-              connectionSessionId: shortId(payload.connectionSessionId),
+              connectionSessionId: sessionId,
               attempt,
               protocol: payload.protocol,
               capabilities: payload.capabilities?.length ?? 0,
@@ -632,6 +738,7 @@ export class HostServerConnection {
           if (!acknowledged && (frame.type !== 'error' || requireControlError(frame.payload).connectionId !== undefined)) {
             throw new ControlConnectionError('INVALID_MESSAGE', 'Server sent a frame before hello.ack.')
           }
+          if (closing && frame.type === 'connect.incoming') return
           await this.handleFrame(frame)
           if (!acknowledged && !closing) closeSocket(4001, socketError ?? 'hello rejected')
         }).catch(error => {
@@ -640,14 +747,23 @@ export class HostServerConnection {
           const code = errorCode(error)
           this.terminalError = code
           this.logger.error('server control frame failed', {
-            code,
+            code: safeControlLogCode(code),
             reason: diagnosticReason(error),
           })
           closeSocket(4008, 'invalid control frame')
         })
       }
-      socket.onerror = () => {
-        if (!acknowledged) finish(new ControlConnectionError('CONNECTION_FAILED', 'Unable to open the Server WebSocket.'))
+      socket.onerror = event => {
+        const reason = classifySocketErrorReason(event)
+        if (reason !== 'socket_error' || lastSocketErrorReason === undefined) {
+          lastSocketErrorReason = reason
+        }
+        if (!acknowledged) {
+          finish(new ControlConnectionError('CONNECTION_FAILED', 'Unable to open the Server WebSocket.', {
+            phase: opened ? 'ws_hello' : 'ws_upgrade',
+            reason,
+          }))
+        }
       }
       socket.onclose = event => {
         handleClose(event)
@@ -655,7 +771,7 @@ export class HostServerConnection {
     }).catch(async error => {
       if (!this.stopped && errorCode(error) === 'DEVICE_REVOKED') {
         const cleared = await this.api.clearAuthorization(credentials).catch(clearError => {
-          this.logger.error('failed to clear revoked Host authorization', { code: errorCode(clearError) })
+          this.logger.error('failed to clear revoked Host authorization', { code: safeControlLogCode(errorCode(clearError)) })
         })
         if (cleared === false) {
           this.terminalError = undefined
@@ -675,6 +791,11 @@ export class HostServerConnection {
       this.sendControl('pong', { nonce })
       return
     }
+    if (frame.type === 'agent-share.lease') {
+      const lease = agentShareLeaseSchema.parse(frame.payload)
+      this.tunnels.get(lease.connectionId)?.share?.renew(lease.grantId, lease.leaseExpiresAt, frame.timestamp)
+      return
+    }
     if (frame.type === 'connection.lease.ack') {
       const ack = frame.payload as ConnectionLeaseAck
       this.tunnels.get(ack.connectionId)?.lease?.acknowledge(ack)
@@ -682,7 +803,7 @@ export class HostServerConnection {
     }
     if (frame.type === 'pong') return
     if (frame.type === 'connect.incoming') {
-      await this.handleConnectIncoming(requireConnectIncoming(frame.payload))
+      await this.handleConnectIncoming(requireConnectIncoming(frame.payload), frame.timestamp)
       return
     }
     if (frame.type === 'secure.handshake') {
@@ -696,7 +817,7 @@ export class HostServerConnection {
       return
     }
     if (frame.type === 'signal.offer') {
-      if (!this.canUseWebRtc()) {
+      if (!this.hasNegotiatedWebRtcCapability()) {
         throw new ControlConnectionError('INVALID_MESSAGE', 'Server forwarded WebRTC signaling without negotiating it.')
       }
       // RTC backend loading and the TURN credential fetch must not block the
@@ -729,7 +850,7 @@ export class HostServerConnection {
           retryable: payload.retryable,
         })
         const fields = {
-          code: payload.code,
+          code: safeControlLogCode(payload.code),
           connectionId: shortId(payload.connectionId),
           retryable: payload.retryable,
         }
@@ -739,90 +860,119 @@ export class HostServerConnection {
         if (payload.retryable) this.logger.info('server closed a remote connection', fields)
         else this.logger.warn('server closed a remote connection', fields)
       } else if (payload.code === 'AUTH_INVALID' || payload.code === 'TOKEN_EXPIRED') {
-        this.logger.warn('server returned a control error', { code: payload.code, retryable: payload.retryable })
+        this.logger.warn('server returned a control error', { code: safeControlLogCode(payload.code), retryable: payload.retryable })
         if (this.forceCloseSocket) this.forceCloseSocket(4002, payload.code)
         else this.socket?.close(4002, payload.code)
       } else if (payload.code === 'UNSUPPORTED_VERSION') {
         this.terminalError = payload.code
-        this.logger.warn('server returned a control error', { code: payload.code, retryable: payload.retryable })
+        this.logger.warn('server returned a control error', { code: safeControlLogCode(payload.code), retryable: payload.retryable })
         if (this.forceCloseSocket) this.forceCloseSocket(4011, 'unsupported version')
         else this.socket?.close(4011, 'unsupported version')
       } else if (payload.code === 'CONNECTION_REPLACED') {
         this.terminalError = payload.code
-        this.logger.warn('server returned a control error', { code: payload.code, retryable: payload.retryable })
+        this.logger.warn('server returned a control error', { code: safeControlLogCode(payload.code), retryable: payload.retryable })
         if (this.forceCloseSocket) this.forceCloseSocket(4003, 'connection replaced')
         else this.socket?.close(4003, 'connection replaced')
       } else {
         this.terminalError = payload.code
-        this.logger.warn('server returned a control error', { code: payload.code, retryable: payload.retryable })
+        this.logger.warn('server returned a control error', { code: safeControlLogCode(payload.code), retryable: payload.retryable })
       }
       return
     }
     throw new ControlConnectionError('INVALID_MESSAGE', `Unexpected Server control frame: ${frame.type}`)
   }
 
-  private async handleConnectIncoming(payload: ConnectIncomingPayload): Promise<void> {
+  private async handleConnectIncoming(payload: ConnectIncomingPayload, issuedAt: number): Promise<void> {
     const sourceSocket = this.socket
-    let descriptor: AuthorizedPeerDevice
-    try {
-      descriptor = await this.api.deviceFor(payload.clientDeviceId)
-    } catch (error) {
-      if (this.socket !== sourceSocket) return
+    if (payload.fastLan && (!this.canUseWebRtc() || !this.negotiatedCapabilities.includes(FAST_LAN_CAPABILITY)
+      || !this.negotiatedCapabilities.includes('transport.lan') || !payload.preferredTransports.includes('lan')
+      || this.config.forceRelay)) {
       this.sendControl('connect.rejected', { connectionId: payload.connectionId })
-      this.logger.warn('connection rejected by account authorization', {
-        clientDeviceId: shortId(payload.clientDeviceId),
-        code: errorCode(error),
-        ...(error instanceof ServerApiError && error.phase !== undefined ? { phase: error.phase } : {}),
-        ...(error instanceof ServerApiError && error.reason !== undefined ? { reason: error.reason } : {}),
-        ...(error instanceof ServerApiError && error.status !== undefined ? { status: error.status } : {}),
-      })
       return
     }
-    if (this.socket !== sourceSocket) return
-    if (descriptor.role !== 'client' || descriptor.deviceId !== payload.clientDeviceId
-      || descriptor.identityKey !== payload.clientIdentityKey) {
+    let peer: Pick<TrustedPeer, 'deviceId' | 'publicKey'>
+    let membershipId: string | undefined
+    let share: AgentShareLease | undefined
+    if (this.tunnels.has(payload.connectionId)) {
       this.sendControl('connect.rejected', { connectionId: payload.connectionId })
-      this.logger.warn('connection rejected by peer identity validation', {
-        clientDeviceId: shortId(payload.clientDeviceId),
-      })
       return
     }
-    const existing = this.identities.trustedPeer(descriptor.deviceId)
-    const stalePin = existing !== undefined && existing.publicKey !== descriptor.identityKey
-    // A stale pin means the peer re-authorized with the account and obtained a new
-    // identity key. descriptor.identityKey has already been validated against the
-    // account directory above, so rotating the pin for the same membership is safe
-    // when the operator opts in via config.rotatePinnedPeerKey.
-    const rotateStalePin = stalePin
-      && this.config.rotatePinnedPeerKey
-      && existing.membershipId === descriptor.membershipId
-    if (stalePin && !rotateStalePin) {
-      this.sendControl('connect.rejected', { connectionId: payload.connectionId })
-      this.logger.warn('connection rejected by pinned peer identity', {
-        clientDeviceId: shortId(payload.clientDeviceId),
-      })
-      return
-    }
-    if (rotateStalePin) {
-      this.logger.warn('rotating pinned peer identity for same-membership device', {
-        clientDeviceId: shortId(payload.clientDeviceId),
-      })
-    }
-    const peer = existing !== undefined && !stalePin
-      && existing.membershipId === descriptor.membershipId
-      && existing.name === descriptor.name
-      && existing.platform === descriptor.platform
-      ? existing
-      : await this.identities.trustPeer({
-          deviceId: descriptor.deviceId,
-          name: descriptor.name,
-          platform: descriptor.platform,
-          publicKey: descriptor.identityKey,
-          membershipId: descriptor.membershipId,
+    if (payload.authorization === 'agent-share') {
+      if (!this.negotiatedCapabilities.includes(AGENT_SHARE_CAPABILITY)
+        || payload.scope !== AGENT_SHARE_SCOPE || !payload.grantId || !payload.leaseExpiresAt) {
+        this.sendControl('connect.rejected', { connectionId: payload.connectionId })
+        return
+      }
+      share = new AgentShareLease(payload, payload.grantId, payload.leaseExpiresAt, () => {
+        if (this.tunnels.get(payload.connectionId)?.share === share) void this.dropTunnel(payload.connectionId, 'AGENT_SHARE_REVOKED')
+      }, issuedAt)
+      if (!share.valid()) {
+        share.stop()
+        this.sendControl('connect.rejected', { connectionId: payload.connectionId })
+        return
+      }
+      peer = { deviceId: payload.clientDeviceId, publicKey: payload.clientIdentityKey }
+    } else {
+      let descriptor: AuthorizedPeerDevice
+      try {
+        descriptor = await this.api.deviceFor(payload.clientDeviceId)
+      } catch (error) {
+        if (this.socket !== sourceSocket) return
+        this.sendControl('connect.rejected', { connectionId: payload.connectionId })
+        this.logger.warn('connection rejected by account authorization', {
+          clientDeviceId: shortId(payload.clientDeviceId),
+          code: errorCode(error),
+          ...(error instanceof ServerApiError && error.phase !== undefined ? { phase: error.phase } : {}),
+          ...(error instanceof ServerApiError && error.reason !== undefined ? { reason: error.reason } : {}),
+          ...(error instanceof ServerApiError && error.status !== undefined ? { status: error.status } : {}),
         })
+        return
+      }
+      if (this.socket !== sourceSocket) return
+      if (descriptor.role !== 'client' || descriptor.deviceId !== payload.clientDeviceId
+        || descriptor.identityKey !== payload.clientIdentityKey) {
+        this.sendControl('connect.rejected', { connectionId: payload.connectionId })
+        this.logger.warn('connection rejected by peer identity validation', {
+          clientDeviceId: shortId(payload.clientDeviceId),
+        })
+        return
+      }
+      membershipId = descriptor.membershipId
+      const existing = this.identities.trustedPeer(descriptor.deviceId)
+      const stalePin = existing !== undefined && existing.publicKey !== descriptor.identityKey
+      // A stale pin means the peer re-authorized with the account and obtained a new
+      // identity key. descriptor.identityKey has already been validated against the
+      // account directory above, so rotating the pin for the same membership is safe
+      // when the operator opts in via config.rotatePinnedPeerKey.
+      const rotateStalePin = stalePin
+        && this.config.rotatePinnedPeerKey
+        && existing.membershipId === descriptor.membershipId
+      if (stalePin && !rotateStalePin) {
+        this.sendControl('connect.rejected', { connectionId: payload.connectionId })
+        this.logger.warn('connection rejected by pinned peer identity', {
+          clientDeviceId: shortId(payload.clientDeviceId),
+        })
+        return
+      }
+      if (rotateStalePin) {
+        this.logger.warn('rotating pinned peer identity for same-membership device', {
+          clientDeviceId: shortId(payload.clientDeviceId),
+        })
+      }
+      peer = existing !== undefined && !stalePin
+        && existing.membershipId === descriptor.membershipId
+        && existing.name === descriptor.name
+        && existing.platform === descriptor.platform
+        ? existing
+        : await this.identities.trustPeer({
+            deviceId: descriptor.deviceId,
+            name: descriptor.name,
+            platform: descriptor.platform,
+            publicKey: descriptor.identityKey,
+            membershipId: descriptor.membershipId,
+          })
+    }
     if (this.socket !== sourceSocket) return
-    const previous = this.tunnels.get(payload.connectionId)
-    previous?.noise.destroy()
     const noise = new NoiseIkSession({
       role: 'responder',
       localPrivateKey: this.identity.privateKey,
@@ -835,9 +985,11 @@ export class HostServerConnection {
       recoveryTicket: this.negotiatedCapabilities.includes(WEBRTC_RESUME_CAPABILITY) ? payload.recoveryTicket : undefined,
       relayRecoveryTicket: this.negotiatedCapabilities.includes(RELAY_RESUME_CAPABILITY) ? payload.relayRecoveryTicket : undefined,
       connectionId: payload.connectionId,
-      membershipId: descriptor.membershipId,
+      membershipId,
+      share,
       peer,
       preferredTransports: payload.preferredTransports,
+      fastLan: payload.fastLan,
       noise,
       transport: 'negotiating',
       ...(typeof payload.relayEndpoint === 'string' && typeof payload.relayTicket === 'string'
@@ -846,6 +998,26 @@ export class HostServerConnection {
     }
     this.tunnels.set(payload.connectionId, tunnel)
     this.sendControl('connect.accepted', { connectionId: payload.connectionId })
+    if (!tunnel.fastLan && !this.config.forceRelay && this.rtcFactoryProvider
+      && this.negotiatedCapabilities.includes(ICE_PREFETCH_CAPABILITY)
+      && this.tunnelAllowsWebRtc(tunnel)) {
+      void this.startIceRequest(tunnel, true)
+    }
+  }
+
+  private startIceRequest(tunnel: PendingTunnel, prefetch: boolean) {
+    const controller = new AbortController()
+    const started = performance.now()
+    // A speculative request may never have an Offer waiting for it.
+    const result = this.api.turnCredentials(tunnel.connectionId, this.gatewayBaseUrl, controller.signal)
+      .then(servers => ({ servers }), (error: unknown) => ({ error }))
+    void result.then(outcome => {
+      if (!controller.signal.aborted) this.logger.info('host ICE configuration', {
+        hostIceMs: Math.round(performance.now() - started), prefetch, success: 'servers' in outcome,
+      })
+    })
+    tunnel.iceRequest = { controller, result }
+    return result
   }
 
   private async handleHandshake(payload: SecureHandshakePayload): Promise<void> {
@@ -890,13 +1062,20 @@ export class HostServerConnection {
     if (!tunnel.noise.complete) throw new ControlConnectionError('SECURE_CHANNEL_FAILED', 'Noise IK handshake did not complete.')
     const viaWebRtc = tunnel.rtc !== undefined
       && (tunnel.transport === 'lan' || tunnel.transport === 'p2p' || tunnel.transport === 'turn')
-    if (!viaWebRtc && tunnel.transport === 'negotiating') tunnel.transport = 'relay'
+    if (!viaWebRtc && tunnel.transport === 'negotiating') {
+      tunnel.iceRequest?.controller.abort()
+      tunnel.iceRequest = undefined
+      tunnel.transport = 'relay'
+    }
     const mode = viaWebRtc
       ? tunnel.transportMode ?? (tunnel.transport === 'turn' ? 'TURN' : tunnel.transport === 'lan' ? 'LAN' : 'P2P')
       : 'Relay'
     const transmit = viaWebRtc
       ? (ciphertext: Uint8Array) => tunnel.rtc!.send(ciphertext)
       : (ciphertext: Uint8Array) => this.sendRelay(tunnel, ciphertext)
+    const allowTransportUpgrade = this.rtcFactoryProvider !== undefined
+      && !this.config.forceRelay
+      && this.tunnelAllowsWebRtc(tunnel)
     const channel: ServerNoiseChannel = new ServerNoiseChannel(tunnel, transmit, async () => {
       // The connection controller may close the channel directly. If it still
       // owns this tunnel, clean up its transport without re-entering the
@@ -904,6 +1083,7 @@ export class HostServerConnection {
       if (this.tunnels.get(tunnel.connectionId) !== tunnel) return
       this.notifyTunnelClosed(tunnel)
       this.tunnels.delete(tunnel.connectionId)
+      tunnel.share?.stop()
       tunnel.lease?.stop()
       try {
         await tunnel.rtc?.close()
@@ -920,7 +1100,7 @@ export class HostServerConnection {
       tunnel.dataSocket = undefined
       tunnel.dataReady = false
       dataSocket?.close()
-    }, mode, this.rtcFactoryProvider === undefined || this.config.forceRelay ? undefined : (publishEvent: (message: RemoteMessage) => Promise<void>): TransportUpgradeHost => new TransportUpgradeHost({
+    }, mode, !allowTransportUpgrade ? undefined : (publishEvent: (message: RemoteMessage) => Promise<void>): TransportUpgradeHost => new TransportUpgradeHost({
       connectionId: tunnel.connectionId,
       peerDeviceId: tunnel.peer.deviceId,
       currentMode: () => channel.mode,
@@ -932,7 +1112,9 @@ export class HostServerConnection {
         return this.rtcFactory
       },
       fetchIceServers: async id => {
-        const servers = await this.api.turnCredentials(id, this.gatewayBaseUrl).catch(() => [] as RtcIceServer[])
+        // Let failures propagate: TransportUpgradeHost logs an explicit
+        // no-STUN warning and falls back to host candidates only (#965).
+        const servers = await this.api.turnCredentials(id, this.gatewayBaseUrl)
         return tunnel.preferredTransports.includes('turn') ? servers : stunOnlyIceServers(servers)
       },
       onReceiveSequencedCiphertext: (counter, ciphertext, source) => {
@@ -1008,7 +1190,9 @@ export class HostServerConnection {
       logger: this.logger,
     }))
     tunnel.channel = channel
-    await this.connections.accept(channel)
+    if (tunnel.share) await this.connections.accept(channel, tunnel.share)
+    else await this.connections.accept(channel)
+    if (this.tunnels.get(tunnel.connectionId) !== tunnel || (tunnel.share && !tunnel.share.valid())) return
     // Publish the responder handshake only after the channel is registered.
     // The Client starts its first RPC as soon as step 2 arrives; sending the
     // reply earlier lets WebRTC deliver that RPC while tunnel.channel is still
@@ -1091,14 +1275,18 @@ export class HostServerConnection {
       this.logger.warn('stale webrtc offer ignored', { connectionId: shortId(payload.connectionId) })
       return
     }
-    if (tunnel.channel !== undefined || tunnel.rtc !== undefined) {
+    if (tunnel.channel !== undefined || tunnel.rtc !== undefined || tunnel.rtcOfferCount !== undefined || tunnel.transport !== 'negotiating') {
       // Late or duplicate offer after relay establishment / RTC start: ignore.
       this.logger.warn('duplicate webrtc offer ignored', { connectionId: shortId(tunnel.connectionId) })
       return
     }
-    if (this.config.forceRelay) {
-      // Device-level forced degradation (webrtc plan §11).
-      this.logger.warn('webrtc offer ignored: forceRelay is enabled', { connectionId: shortId(tunnel.connectionId) })
+    if (this.config.forceRelay || !this.serverWebRtcEnabled) {
+      // Device-level or server-advertised relay-only mode (webrtc plan §11):
+      // ignore the offer so only this tunnel falls back to Relay.
+      this.logger.warn(
+        this.config.forceRelay ? 'webrtc offer ignored: forceRelay is enabled' : 'webrtc offer ignored: server disabled WebRTC',
+        { connectionId: shortId(tunnel.connectionId) },
+      )
       return
     }
     tunnel.rtcOfferCount = (tunnel.rtcOfferCount ?? 0) + 1
@@ -1106,25 +1294,59 @@ export class HostServerConnection {
       this.rtcFactory = await this.rtcFactoryProvider().catch(() => undefined)
     }
     if (this.rtcFactory === undefined) {
+      tunnel.iceRequest?.controller.abort()
+      tunnel.iceRequest = undefined
       // No Node RTC backend on this Host (webrtc plan §6.2): drop the offer so
       // the initiator times out and falls back to the Relay data plane.
       this.logger.warn('webrtc offer ignored: no RTC backend available', { connectionId: shortId(tunnel.connectionId) })
       return
     }
     let iceServers: RtcIceServer[] = []
-    try {
-      iceServers = await this.api.turnCredentials(tunnel.connectionId, this.gatewayBaseUrl)
-    } catch (error) {
-      this.logger.warn('TURN credentials unavailable; trying direct candidates', {
-        connectionId: shortId(tunnel.connectionId),
-        code: errorCode(error),
-      })
+    let iceFetchFailed = false
+    if (!tunnel.fastLan) {
+      try {
+        if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.transport !== 'negotiating') return
+        const prefetched = tunnel.iceRequest
+        let result = await (prefetched?.result ?? this.startIceRequest(tunnel, false))
+        // HTTP can overtake connect.accepted on the control socket. An Offer
+        // proves the gateway has now accepted this particular connection.
+        if (prefetched && !prefetched.controller.signal.aborted && 'error' in result
+          && result.error instanceof ServerApiError && result.error.status === 404
+          && result.error.code === 'CONNECTION_NOT_FOUND' && this.tunnels.get(tunnel.connectionId) === tunnel
+          && tunnel.transport === 'negotiating') {
+          result = await this.startIceRequest(tunnel, false)
+        }
+        if ('error' in result) throw result.error
+        iceServers = result.servers
+      } catch (error) {
+        if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.transport !== 'negotiating') return
+        iceFetchFailed = true
+        this.logger.warn('TURN credentials unavailable; trying direct candidates', {
+          connectionId: shortId(tunnel.connectionId),
+          code: errorCode(error),
+        })
+      } finally {
+        tunnel.iceRequest = undefined
+      }
     }
     // Authorization/credentials can finish after this connection was dropped
     // or after the initiator gave up and selected the relay data plane.
     if (this.stopped || this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.rtc !== undefined
       || tunnel.channel !== undefined || tunnel.transport !== 'negotiating') return
+    const fetchedIceServerCount = iceServers.length
+    const fetchedHasStun = hasStunIceServer(iceServers)
     if (!tunnel.preferredTransports.includes('turn')) iceServers = stunOnlyIceServers(iceServers)
+    // Empty / TURN-only lists must not silently fall back to a hardcoded
+    // public STUN server in the RTC backend (#965): warn explicitly and
+    // gather host candidates only (plus TURN relay candidates if present).
+    if (!tunnel.fastLan) warnIfNoStunIceServer(this.logger, iceServers, {
+      connectionId: shortId(tunnel.connectionId),
+      reason: iceFetchFailed
+        ? 'fetch-failed'
+        : fetchedIceServerCount > 0 && !fetchedHasStun
+          ? 'no-stun'
+          : undefined,
+    })
     const rtc = new RtcDataChannelTransport({
       role: 'responder',
       factory: this.rtcFactory,
@@ -1168,11 +1390,12 @@ export class HostServerConnection {
   }
 
   private handleSignalIce(payload: SignalIcePayload): void {
-    if (!this.canUseWebRtc()) {
+    if (!this.hasNegotiatedWebRtcCapability()) {
       throw new ControlConnectionError('INVALID_MESSAGE', 'Server forwarded WebRTC signaling without negotiating it.')
     }
     const tunnel = this.tunnels.get(payload.connectionId)
     if (tunnel === undefined || payload.targetDeviceId !== this.identity.deviceId) return
+    if (this.config.forceRelay || !this.serverWebRtcEnabled) return
     const rtc = tunnel.rtc
     if (rtc !== undefined) {
       rtc.handleSignal({ type: 'ice', candidate: payload.candidate })
@@ -1209,6 +1432,25 @@ export class HostServerConnection {
         `Client selected unnegotiated transport: ${payload.transport}`,
       )
     }
+    if (payload.transport !== 'relay' && !this.serverWebRtcEnabled) {
+      this.logger.warn('client selected WebRTC while server disabled WebRTC', {
+        connectionId: shortId(tunnel.connectionId),
+        peerDeviceId: shortId(tunnel.peer.deviceId),
+        transport: payload.transport,
+      })
+      await this.dropTunnel(tunnel.connectionId, 'CAPABILITY_NOT_SUPPORTED')
+      if (this.socket?.readyState === 1) {
+        try {
+          this.sendControl('error', {
+            code: 'CAPABILITY_NOT_SUPPORTED',
+            message: 'WebRTC is disabled by the server.',
+            retryable: false,
+            connectionId: tunnel.connectionId,
+          })
+        } catch { /* control socket already closed */ }
+      }
+      return
+    }
     if (payload.transport === 'relay') {
       const rtc = tunnel.rtc
       if (tunnel.transport !== 'relay' && (rtc !== undefined || (tunnel.rtcOfferCount ?? 0) > 0)) {
@@ -1218,6 +1460,8 @@ export class HostServerConnection {
           ...webrtcSummaryLogFields(rtc === undefined ? undefined : rtcDiagnostics(rtc)),
         })
       }
+      tunnel.iceRequest?.controller.abort()
+      tunnel.iceRequest = undefined
       tunnel.rtc = undefined
       tunnel.transport = 'relay'
       tunnel.transportMode = undefined
@@ -1262,10 +1506,20 @@ export class HostServerConnection {
     await this.resumePendingHandshake(tunnel)
   }
 
-  private canUseWebRtc(): boolean {
+  private hasNegotiatedWebRtcCapability(): boolean {
     return this.negotiatedCapabilities.includes('transport.lan')
       || this.negotiatedCapabilities.includes('transport.p2p')
       || this.negotiatedCapabilities.includes('transport.turn')
+  }
+
+  private canUseWebRtc(): boolean {
+    return this.serverWebRtcEnabled && this.hasNegotiatedWebRtcCapability()
+  }
+
+  private tunnelAllowsWebRtc(tunnel: Pick<PendingTunnel, 'preferredTransports'>): boolean {
+    return this.canUseWebRtc() && Array.isArray(tunnel.preferredTransports) && tunnel.preferredTransports.some(
+      transport => transport !== 'relay' && this.negotiatedCapabilities.includes(`transport.${transport}`),
+    )
   }
 
   private sendRtcSignal(tunnel: PendingTunnel, signal: RtcSignal): void {
@@ -1464,12 +1718,14 @@ export class HostServerConnection {
     const wireFrame = usingDataSocket
       ? encodeRelayDataFrame(createRelayDataFrame('relay', relayPayload), this.controlFrameLimits)
       : encodeControlFrame(createControlFrame('relay', relayPayload), this.controlFrameLimits)
-    const pacer = tunnel.relayPacer ??= new RelaySendPacer()
+    const wireBytes = Buffer.byteLength(wireFrame, 'utf8')
+    const pacer = tunnel.relayPacer ??= new RelaySendPacer({ burstBytes: HOST_RELAY_WINDOW_BYTES })
     await pacer.consume(
-      Buffer.byteLength(wireFrame, 'utf8'),
+      wireBytes,
       () => this.tunnels.get(tunnel.connectionId) === tunnel && tunnel.channel !== undefined && socket.readyState === 1,
     )
-    await waitForRelayCapacity(socket)
+    // Reserve space for the encoded frame, including its base64 and envelope overhead.
+    await waitForRelayCapacity(socket, { highWaterBytes: Math.max(0, HOST_RELAY_WINDOW_BYTES - wireBytes) })
     if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.channel === undefined) {
       throw new Error('Relay tunnel closed')
     }
@@ -1610,6 +1866,8 @@ export class HostServerConnection {
     const tunnels = [...this.tunnels.values()]
     this.tunnels.clear()
     await Promise.all(tunnels.map(async tunnel => {
+      tunnel.iceRequest?.controller.abort()
+      tunnel.share?.stop()
       tunnel.lease?.stop()
       tunnel.abortDataSocketOpen?.()
       tunnel.relayPacer?.close()
@@ -1633,6 +1891,8 @@ export class HostServerConnection {
     if (tunnel === undefined) return
     this.notifyTunnelClosed(tunnel)
     this.tunnels.delete(connectionId)
+    tunnel.iceRequest?.controller.abort()
+    tunnel.share?.stop()
     tunnel.lease?.stop()
     tunnel.abortDataSocketOpen?.()
     tunnel.relayPacer?.close()
@@ -1668,6 +1928,99 @@ export class HostServerConnection {
     }
   }
 
+  private async readStoredAuthorizationRevision(): Promise<StoredAuthorizationRevision> {
+    if (typeof this.api.storedAuthorizationRevision !== 'function') return { captured: false }
+    try {
+      return { captured: true, revision: await this.api.storedAuthorizationRevision() }
+    } catch {
+      return { captured: false }
+    }
+  }
+
+  /** Wait for a new authorization without replaying a rejected credential. */
+  private async waitForCredentialRenewal(captured: StoredAuthorizationRevision | undefined): Promise<boolean> {
+    if (typeof this.api.hasUsableStoredAuthorization !== 'function') return false
+    const revisionProbe = typeof this.api.storedAuthorizationRevision === 'function'
+      ? this.api.storedAuthorizationRevision.bind(this.api)
+      : undefined
+    let initialRevision = captured?.captured === true ? captured.revision : undefined
+    if (captured?.captured !== true && revisionProbe !== undefined) {
+      try {
+        initialRevision = await revisionProbe()
+      } catch {
+        initialRevision = undefined
+      }
+    }
+    this.awaitingCredentialRenewal = true
+    try {
+      return await new Promise<boolean>(resolve => {
+        let settled = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const finish = (renewed: boolean): void => {
+          if (settled) return
+          settled = true
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          if (this.retryWake === wake) this.retryWake = undefined
+          resolve(renewed)
+        }
+        const check = async (): Promise<void> => {
+          if (settled) return
+          if (this.stopped || this.reconnectRequested) {
+            finish(false)
+            return
+          }
+          let usable = false
+          try {
+            usable = await this.api.hasUsableStoredAuthorization()
+          } catch {
+            usable = false
+          }
+          if (usable && revisionProbe !== undefined) {
+            try {
+              const currentRevision = await revisionProbe()
+              usable = initialRevision === undefined
+                ? currentRevision !== undefined
+                : currentRevision !== initialRevision
+            } catch {
+              usable = false
+            }
+          }
+          if (settled) return
+          if (usable) {
+            this.api.resetCachedCredentials?.()
+            this.terminalError = undefined
+            finish(true)
+            return
+          }
+          if (this.stopped || this.reconnectRequested) {
+            finish(false)
+            return
+          }
+          timer = setTimeout(() => {
+            timer = undefined
+            void check()
+          }, this.credentialRenewalPollMs)
+          timer.unref?.()
+        }
+        const wake = (): void => {
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          if (this.stopped || this.reconnectRequested) finish(false)
+          else void check()
+        }
+        this.retryWake = wake
+        void check()
+      })
+    } finally {
+      this.awaitingCredentialRenewal = false
+    }
+  }
+
   private waitBeforeRetry(): Promise<void> {
     // Full jitter over the configured maximum (AWS "full jitter"): every
     // retry draws uniformly from [0, maxDelayMs], so the fleet spreads out
@@ -1687,6 +2040,8 @@ export class HostServerConnection {
   }
 }
 
+const CREDENTIAL_RENEWAL_POLL_MS = 5_000
+
 const TERMINAL_AUTH_ERRORS = new Set([
   'CONNECTION_REPLACED',
   'ACCOUNT_AUTH_REQUIRED',
@@ -1704,6 +2059,7 @@ interface DrainingLeg {
   readonly dispose: () => void
 }
 
+const HOST_RELAY_WINDOW_BYTES = 256 * 1024
 const LARGE_RPC_RESPONSE_PRIORITY_THRESHOLD_BYTES = 32 * 1024
 
 export class ServerNoiseChannel implements AuthenticatedPeerChannel {
@@ -1870,8 +2226,14 @@ export class ServerNoiseChannel implements AuthenticatedPeerChannel {
 
   async send(message: RemoteMessage): Promise<void> {
     if (this.closed) throw new Error('secure channel is closed')
-    const encoded = encodeMessage(message)
-    const priority = this.mode === 'Relay' && (message.type !== 'rpc.response' || encoded.byteLength <= LARGE_RPC_RESPONSE_PRIORITY_THRESHOLD_BYTES)
+    await this.sendEncoded(message, encodeMessage(message))
+  }
+
+  async sendEncoded(message: RemoteMessage, encoded: Uint8Array): Promise<void> {
+    if (this.closed) throw new Error('secure channel is closed')
+    // Schedule only whole messages before encryption. Never interleave Noise fragments.
+    const prioritizeInteractive = this.mode === 'Relay' || this.mode === 'P2P'
+    const priority = prioritizeInteractive && (message.type !== 'rpc.response' || encoded.byteLength <= LARGE_RPC_RESPONSE_PRIORITY_THRESHOLD_BYTES)
       ? 'high'
       : 'normal'
     await this.sends.run(encoded.byteLength, async () => {
@@ -1879,6 +2241,7 @@ export class ServerNoiseChannel implements AuthenticatedPeerChannel {
         if (this.closed) throw new Error('secure channel is closed')
         if (this.tunnel.lease && !this.tunnel.lease.valid()) throw new Error('Control lease expired')
         for (const plaintext of this.outgoing.encode(encoded)) {
+          if (this.tunnel.share && !this.tunnel.share.valid()) throw new Error('Share lease expired')
           if (this.closed) throw new Error('Secure channel closed')
           const ciphertext = this.tunnel.noise.encrypt(plaintext)
           const frameCounter = Number(this.tunnel.noise.sendingCounter() - 1n)
@@ -1917,6 +2280,7 @@ export class ServerNoiseChannel implements AuthenticatedPeerChannel {
   }
 
   receive(counter: number | undefined, ciphertext: Uint8Array, _source?: RtcDataChannelTransport): void {
+    if (this.tunnel.share && !this.tunnel.share.valid()) return
     if (this.tunnel.lease && !this.tunnel.lease.valid()) return
     if (this.closed) return
     if (counter !== undefined) {
@@ -1959,8 +2323,128 @@ export class ServerNoiseChannel implements AuthenticatedPeerChannel {
   }
 }
 
+type ControlConnectionPhase = 'ws_upgrade' | 'ws_hello' | 'credential_refresh'
+
+interface ControlConnectionErrorMeta {
+  phase?: ControlConnectionPhase
+  closeCode?: number
+  reason?: string
+}
+
 class ControlConnectionError extends Error {
-  constructor(readonly code: string, message: string) { super(message) }
+  readonly phase?: ControlConnectionPhase
+  readonly closeCode?: number
+  readonly reason?: string
+  constructor(readonly code: string, message: string, meta: ControlConnectionErrorMeta = {}) {
+    super(message)
+    this.phase = meta.phase
+    this.closeCode = meta.closeCode
+    this.reason = meta.reason
+  }
+}
+
+// Authentication, recovery-ticket rejection, throttling and protocol errors do
+// not invalidate a working route. Explicit rediscovery is handled separately.
+function isGatewayHandshakeFailure(error: Error | undefined): boolean {
+  if (!(error instanceof ControlConnectionError) || error.code !== 'CONNECTION_FAILED') return false
+  if (error.phase === 'ws_upgrade' && error.reason?.startsWith('http_')) {
+    return error.reason !== 'http_429' && error.reason !== 'http_401' && error.reason !== 'http_403'
+  }
+  return (error.phase === 'ws_upgrade' || error.phase === 'ws_hello')
+    && error.closeCode !== 4008 && error.closeCode !== 4012
+}
+
+const KNOWN_CONTROL_CLOSE_REASONS: Readonly<Record<string, string>> = {
+  'server shutdown': 'server_shutdown',
+  'heartbeat timeout': 'heartbeat_timeout',
+  'rediscover gateway': 'rediscover_gateway',
+  'upgrade timeout': 'upgrade_timeout',
+  'hello timeout': 'hello_timeout',
+  'hello rejected': 'hello_rejected',
+  'invalid control frame': 'invalid_control_frame',
+  'manual reconnect': 'manual_reconnect',
+  'recovery authorization rejected': 'recovery_authorization_rejected',
+  'device revoked': 'device_revoked',
+  CONNECTION_FAILED: 'connection_failed',
+  CONNECTION_REPLACED: 'connection_replaced',
+  DEVICE_REVOKED: 'device_revoked',
+  UNSUPPORTED_VERSION: 'unsupported_version',
+  AUTH_INVALID: 'auth_invalid',
+  TOKEN_EXPIRED: 'token_expired',
+  RATE_LIMITED: 'rate_limited',
+  MEMBERSHIP_REQUIRED: 'membership_required',
+}
+
+const SAFE_SOCKET_ERROR_CODE_RE = /^(?:E[A-Z0-9_]{2,31}|ERR_TLS_[A-Z0-9_]{2,40}|CERT_[A-Z0-9_]{2,40}|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?)$/
+const UNEXPECTED_SERVER_RESPONSE_RE = /\bUnexpected server response:\s*([1-5]\d{2})\b/
+
+function safeCloseCode(code: number): number | undefined {
+  return Number.isSafeInteger(code) && code >= 0 && code <= 65_535 ? code : undefined
+}
+
+function safeControlLogCode(code: string, wsCloseCode?: number): string {
+  return allowlistedControlLogCode(code, wsCloseCode === undefined ? 'CONNECTION_FAILED' : closeCode(wsCloseCode))
+}
+
+/**
+ * Digest a Server-supplied control session ID so logs can correlate online and
+ * closed events without ever echoing raw characters (including short values or
+ * path-like strings).
+ */
+function sessionIdDigest(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 12)
+}
+
+/**
+ * Map a WebSocket error event to a small allowlisted diagnostic token without
+ * leaking hostnames, URLs, tokens or raw TLS/network error messages.
+ */
+function classifySocketErrorReason(event: unknown): string {
+  const err = typeof event === 'object' && event !== null && 'error' in event
+    ? (event as { error?: unknown }).error
+    : event
+  if (typeof err === 'object' && err !== null) {
+    const code = 'code' in err ? (err as { code?: unknown }).code : undefined
+    if (typeof code === 'string' && SAFE_SOCKET_ERROR_CODE_RE.test(code)) return code
+    const message = 'message' in err ? (err as { message?: unknown }).message : undefined
+    if (typeof message === 'string') {
+      const status = UNEXPECTED_SERVER_RESPONSE_RE.exec(message)?.[1]
+      if (status !== undefined) return `http_${status}`
+    }
+  }
+  return 'socket_error'
+}
+
+/**
+ * Classify a WebSocket close into a fixed allowlist of safe reason tokens.
+ * Never echo untrusted wire close text verbatim into logs.
+ */
+function classifyControlCloseReason(
+  code: number,
+  rawReason: string | undefined,
+  socketError?: string,
+  socketErrorReason?: string,
+): string {
+  if (socketError !== undefined && Object.hasOwn(KNOWN_CONTROL_CLOSE_REASONS, socketError)) {
+    return KNOWN_CONTROL_CLOSE_REASONS[socketError]!
+  }
+  const trimmed = typeof rawReason === 'string' ? rawReason.trim() : ''
+  if (trimmed.length > 0 && Object.hasOwn(KNOWN_CONTROL_CLOSE_REASONS, trimmed)) {
+    return KNOWN_CONTROL_CLOSE_REASONS[trimmed]!
+  }
+  if (code === 1006 && socketErrorReason !== undefined && socketErrorReason !== 'socket_error') {
+    return socketErrorReason
+  }
+  if (code === 1000) return 'normal_closure'
+  if (code === 1001) return 'going_away'
+  if (code === 1006) return 'abnormal_closure'
+  if (code === 1011) return 'server_error'
+  if (code === 1012) return 'service_restart'
+  if (code === 1013) return 'try_again_later'
+  if (code === 4007) return 'rate_limited'
+  if (code === 4008) return 'invalid_control_frame'
+  if (code === 4012) return 'recovery_authorization_rejected'
+  return 'closed'
 }
 
 function websocketUrl(baseUrl: string): string {
@@ -1988,7 +2472,7 @@ function requireHelloAck(value: unknown): HelloAckPayload {
 function requireConnectIncoming(value: unknown): ConnectIncomingPayload {
   const payload = requireObject(value)
   if (typeof payload.connectionId !== 'string' || typeof payload.clientDeviceId !== 'string'
-    || typeof payload.clientIdentityKey !== 'string' || payload.authorization !== 'account'
+    || typeof payload.clientIdentityKey !== 'string' || (payload.authorization !== 'account' && payload.authorization !== 'agent-share')
     || !Array.isArray(payload.preferredTransports)) {
     throw new ControlConnectionError('INVALID_MESSAGE', 'connect.incoming payload is invalid.')
   }

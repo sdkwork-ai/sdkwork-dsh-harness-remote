@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { connectionLog } from './src/services/connection-log'
 import { Platform, StyleSheet, Text, View } from 'react-native'
 import * as SplashScreen from 'expo-splash-screen'
 import { StatusBar } from 'expo-status-bar'
@@ -18,11 +19,16 @@ import { useAttentionStore } from './src/state/attention-store'
 import { useAppStore } from './src/state/store'
 import { AlertHost } from './src/ui/alert'
 import { Button } from './src/ui/components'
+import { bindHaptics } from './src/ui/haptics'
+import { playNativeHaptic } from './src/ui/native-haptics'
 import { MermaidRendererHost } from './src/ui/mermaid/mermaid-renderer'
 import { useResponsiveLayout } from './src/ui/responsive'
+import { clearActiveAndroidSelectionScope } from './src/ui/selectable-text'
 import { spacing, type } from './src/ui/theme'
 import { ThemeProvider, useTheme, type ThemeColors } from './src/ui/theme-context'
 import { useThemedStyles } from './src/ui/use-themed-styles'
+
+bindHaptics(kind => playNativeHaptic(kind, useAppStore.getState().hapticsEnabled))
 
 // Keep the native first frame visible until boot completes. The native splash
 // is the only startup view; the app then enters the login or chat route.
@@ -47,7 +53,17 @@ function AppShell() {
     <>
       <ThemedStatusBar />
       <SafeAreaView style={styles.safeArea} edges={['left', 'right']}>
-        <AppNavigator />
+        <View
+          style={styles.safeArea}
+          onStartShouldSetResponderCapture={Platform.OS === 'android'
+            ? () => {
+              clearActiveAndroidSelectionScope()
+              return false
+            }
+            : undefined}
+        >
+          <AppNavigator />
+        </View>
       </SafeAreaView>
     </>
   )
@@ -64,6 +80,7 @@ function AppNavigator() {
   const { splitNav } = useResponsiveLayout()
   const config = useAppStore(state => state.config)
   const devices = useAppStore(state => state.devices)
+  const startupPins = useAppStore(state => state.startupPins)
   const selectedDevice = useAppStore(state => state.selectedDevice)
   const connectionPhase = useAppStore(state => state.connection.phase)
   const connectionError = useAppStore(state => state.connection.error)
@@ -73,6 +90,8 @@ function AppNavigator() {
   const clearError = useAppStore(state => state.clearError)
   const attentionInboxOpen = useAttentionStore(state => state.inboxOpen)
   const setAttentionInboxOpen = useAttentionStore(state => state.setInboxOpen)
+  const { systemHighContrastResolved } = useTheme()
+  const highContrastPreference = useAppStore(state => state.highContrastPreference)
   const hostScope = browseScope({ config, selectedDevice })
   const botMode = useBrowseMemory(state => state.hostModes[hostScope] === 'bot')
   const autoConnectHost = useBrowseMemory(state => state.autoConnectHost)
@@ -86,6 +105,8 @@ function AppNavigator() {
   const { pop } = nav
   const lifecycle = useAppLifecycle({
     routeName: nav.route.name, reset: nav.reset, hostSwitcherOpen, setHostSwitcherOpen, homeMenuOpen, setHomeMenuOpen,
+    // Explicit on/off never needs the OS signal; only `system` waits for it.
+    systemHighContrastResolved: highContrastPreference !== 'system' || (systemHighContrastResolved ?? true),
   })
   const routing = useSessionRouting({
     push: nav.push, reset: nav.reset, goHomeChat: nav.goHomeChat, routeRef: nav.routeRef, setHostSwitcherOpen,
@@ -93,7 +114,7 @@ function AppNavigator() {
   const deepLinks = useDeepLinksAndShare({
     bootPhase: lifecycle.bootPhase, bootstrapComplete: lifecycle.bootstrapComplete, browseReady: lifecycle.browseReady,
     didChooseInitialRoute: lifecycle.didChooseInitialRoute, reauthRequired, routeName: nav.route.name, routeRef: nav.routeRef,
-    devices, push: nav.push, reset: nav.reset, openKnownSession: routing.openKnownSession,
+    devices, startupPins, push: nav.push, reset: nav.reset, openKnownSession: routing.openKnownSession,
     openAttentionTarget: routing.openAttentionTarget, selectOfflineTrustedDevice: routing.selectOfflineTrustedDevice,
     setHostSwitcherOpen, setHomeMenuOpen,
   })
@@ -106,8 +127,21 @@ function AppNavigator() {
   })
 
   const resolveDeviceForRoute = (target: AppRoute) => findDeviceForRoute(target, devices, selectedDevice)
+    ?? (isSheetConnectionRoute(target) && startupPins ? findDeviceForRoute(target, startupPins) : undefined)
   const deviceForRoute = resolveDeviceForRoute(nav.route)
   const startupConnection = isSheetConnectionRoute(nav.route)
+  const startupDial = useRef<'waiting' | 'dialing' | 'done'>('waiting')
+  useEffect(() => {
+    if (startupDial.current === 'waiting' && startupConnection && nav.route.name === 'connecting' && !nav.route.manual) {
+      startupDial.current = 'dialing'
+      connectionLog('startup', { autoConnectWaitMs: Date.now() - lifecycle.startupAt })
+    }
+    if (startupDial.current !== 'dialing') return
+    if (connectionPhase === 'connected') {
+      connectionLog('startup', { startupToReadyMs: Date.now() - lifecycle.startupAt })
+      startupDial.current = 'done'
+    } else if (!startupConnection || connectionPhase === 'offline') startupDial.current = 'done'
+  }, [startupConnection, nav.route, connectionPhase, lifecycle.startupAt])
 
   useEffect(() => {
     if (lifecycle.bootPhase === 'ready' && startupConnection && deviceForRoute === undefined) pop()

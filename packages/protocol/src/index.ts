@@ -75,6 +75,9 @@ import { WORKSPACE_GIT_METHODS } from './workspace-git.js'
 import { MODEL_SHARE_METHODS } from './model-share.js'
 import { z } from 'zod'
 
+export const FAST_LAN_CAPABILITY = 'transport.lan.fast.v1'
+export const FAST_LAN_TIMEOUT_MS = 800
+export const ICE_PREFETCH_CAPABILITY = 'transport.ice.prefetch.v1'
 export const WEBRTC_RESUME_CAPABILITY = 'transport.webrtc.resume.v1'
 export const RELAY_RESUME_CAPABILITY = 'transport.relay.resume.v1'
 export const WEBRTC_LEASE_MS = 300_000
@@ -180,6 +183,7 @@ export const ACP_OPENCODE_CAPABILITY = 'agent.acp.opencode.v1' as const
 export const ACP_OPENCODE_ARCHIVE_CAPABILITY = 'agent.acp.opencode.archive.v1' as const
 export const ACP_SESSION_TOOLS_CAPABILITY = 'agent.acp.session.tools.v1' as const
 export const ACP_HISTORY_PAGE_CAPABILITY = 'agent.acp.history.page.v1' as const
+export const ACP_FORK_MESSAGE_CAPABILITY = 'agent.acp.fork.message.v1' as const
 export const ACP_TOOL_CALL_ENDPOINTS = ['workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/readAll',
   'terminal/environment', 'terminal/shells', 'terminal/list', 'terminal/create', 'terminal/write', 'terminal/resize', 'terminal/rename', 'terminal/close'] as const
 export const ACP_TOOL_STREAM_ENDPOINTS = ['workspaceFiles/changes', 'terminal/follow', 'terminal/retain'] as const
@@ -252,6 +256,7 @@ export const controlFrameTypes = [
   'signal.ice',
   'transport.selected',
   'connection.lease.request',
+  'agent-share.lease',
   'connection.lease.ack',
   'connection.lease.close',
   'host.attention.signal',
@@ -342,6 +347,7 @@ export const rpcMethods = [
   'acp.session.cancel',
   'acp.session.set_mode',
   'plugin.route.call',
+  'plugin.stream',
 ] as const
 
 export const remoteEvents = [
@@ -359,6 +365,7 @@ export const remoteEvents = [
   'acp.session.closed',
   'remote.transport.upgrade.ice',
   'attention.follow.event',
+  'plugin.stream.frame',
 ] as const
 
 export const errorCodes = [
@@ -379,6 +386,8 @@ export const errorCodes = [
   'DEVICE_NOT_FOUND',
   'DEVICE_REVOKED',
   'DEVICE_OWNERSHIP_REQUIRED',
+  'AGENT_SHARE_REVOKED',
+  'AGENT_SHARE_FORBIDDEN',
   'MEMBERSHIP_REQUIRED',
   'PEER_IDENTITY_MISMATCH',
   'HOST_REGISTRATION_CODE_NOT_FOUND',
@@ -524,19 +533,27 @@ export interface HelloAckPayload {
   webrtcFallbackTimeoutMs?: number
 }
 
+export const AGENT_SHARE_CAPABILITY = 'agent-share-v1'
+export const AGENT_SHARE_SCOPE = 'dsh-agent-share/sshDevice'
+
 export interface ConnectRequestPayload {
+  grantId?: string
   hostDeviceId: string
   preferredTransports: Array<'lan' | 'p2p' | 'turn' | 'relay'>
 }
 
 export interface ConnectIncomingPayload {
+  fastLan?: true
   memberUploadExpiresAt?: number
   relayRecoveryTicket?: string
   recoveryTicket?: string
   connectionId: string
   clientDeviceId: string
   clientIdentityKey: string
-  authorization: 'account'
+  authorization: 'account' | 'agent-share'
+  grantId?: string
+  scope?: typeof AGENT_SHARE_SCOPE
+  leaseExpiresAt?: number
   preferredTransports: Array<'lan' | 'p2p' | 'turn' | 'relay'>
   /** Optional independent Relay data-plane assignment. */
   relayEndpoint?: string
@@ -546,6 +563,7 @@ export interface ConnectIncomingPayload {
 }
 
 export interface ConnectAcceptedPayload {
+  fastLan?: true
   webrtcFallbackTimeoutMs?: number
   parallelConnections?: boolean
   relayRecoveryTicket?: string
@@ -635,6 +653,8 @@ export const transportCapabilities = [
 /** Known control-channel capabilities negotiated in ``hello`` / ``hello.ack``. */
 export const controlCapabilities = [
   ...transportCapabilities,
+  FAST_LAN_CAPABILITY,
+  ICE_PREFETCH_CAPABILITY,
   WEBRTC_RESUME_CAPABILITY,
   RELAY_RESUME_CAPABILITY,
   ATTENTION_SIGNAL_CAPABILITY,
@@ -652,6 +672,9 @@ export const controlCapabilities = [
 export const WORKSPACE_DOWNLOAD_CAPABILITY = 'workspace.download.binary.v1' as const
 export const WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY = 'workspace.download.office.v1' as const
 export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY = 'workspace.download.chunk.1m.v1' as const
+export const AGENT_BACKENDS_CAPABILITY = 'agent.backends.v1' as const
+export const DSH_GO_AGENTS_CAPABILITY = 'dsh.go.agents.v1' as const
+export const DSH_GO_AGENTS_ONLY_CAPABILITY = 'dshgo.agents-only.v1' as const
 export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES = 1024 * 1024
 
 export const workspaceDownloadFileSchema = z.object({
@@ -678,10 +701,27 @@ export const workspaceDownloadDescriptorSchema = z.object({
   office: workspaceOfficeMetadataSchema.strict().optional(),
 }).strict()
 
+// Filtered pages may have no remaining events. A boundary must still move
+// strictly backwards and cannot skip over the first retained event.
+export function compactPageBoundary(value: unknown, beforeSeq?: number, events?: readonly { event: { seq: number } }[]): { compactOldestSeq?: number } {
+  if (value === undefined) return {}
+  const seq = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).parse(value)
+  if ((beforeSeq !== undefined && seq >= beforeSeq) || events?.some(row => row.event.seq >= 0 && row.event.seq < seq)) {
+    throw new Error('Invalid compact history boundary')
+  }
+  return { compactOldestSeq: seq }
+}
+
+export const historyConfigureSchema = z.union([
+  z.object({ compact: z.boolean() }).strict(),
+  z.object({ compact: z.literal(true), filterTools: z.literal(true) }).strict(),
+])
+
 export const harnessCapabilityValues = [
   'session.transfer.export.v1',
   'session.transfer.import.v1',
   'remote.history.compact.v1',
+  'remote.history.filter-tools.v1',
   'remote.compaction.async.v1',
   'remote.session.events.v1',
   'remote.session.list.archive-filter.v1',
@@ -701,6 +741,10 @@ export const harnessCapabilityValues = [
   'codex.appserver.transfer.v1',
   'codex.project.manage.v1',
   'plugin.route.v1',
+  'plugin.stream.v1',
+  AGENT_BACKENDS_CAPABILITY,
+  DSH_GO_AGENTS_CAPABILITY,
+  DSH_GO_AGENTS_ONLY_CAPABILITY,
 ] as const
 
 export type TransportCapability = typeof transportCapabilities[number]
@@ -813,8 +857,20 @@ export interface TransportStats {
   bytesReceived?: number
 }
 
+/** Exact registration key, never a URL, prefix, query or caller-selected authority. */
+export const pluginHttpCallSchema = z.object({
+  route: z.literal('plugin.http'),
+  body: z.object({
+    packageName: z.string().min(1).max(214),
+    endpoint: z.string().max(256).regex(/^(fetch|web) (GET|POST) (?:\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}){2,12}$/),
+    payload: z.record(z.string(), z.unknown()).optional(),
+  }).strict(),
+}).strict().refine(({ body }) => body.endpoint.includes(' POST ') === (body.payload !== undefined))
+export type PluginHttpCall = z.infer<typeof pluginHttpCallSchema>
+
 /** Local plugin web route call tunneled inside the authenticated business channel. */
 export type PluginRouteCallParams =
+  | PluginHttpCall
   | { route: 'api/bot' | 'api/session/uploadFileBinary'; body: { endpoint: string; payload?: Record<string, unknown> | null } }
   | { route: 'plugin/git-worktree/worktree'; body: {
     workspaceId: string; repoPath: string; branch: string; cutout?: boolean; name?: string
@@ -1019,6 +1075,9 @@ export interface RemoteHistoryConfigureParams {
 
 export interface HarnessTransportDescription {
   capabilities: string[]
+  harnessVersion?: string | null
+  hasDsh?: boolean
+  gatewayId?: string | null
   workspaceTypes?: RemoteWorkspaceTypeDescription[]
   sameLinkIpv6Endpoints?: string[]
   sameLinkIpv6PairProbe?: true
@@ -1029,7 +1088,7 @@ export type CodexPermissionPreset = 'workspace-write' | 'danger-full-access'
 /** Optional dsh/sessionHistory metadata; null means the Host has no confirmed preset. */
 export interface CodexPermissionSnapshot {
   permissionPreset?: CodexPermissionPreset | null
-  /** Display only when permissionPreset is null. Never send as an execution policy. */
+  /** Only when permissionPreset is null. A client can request Host-side restoration without sending the value. */
   lastConfirmedPermissionPreset?: CodexPermissionPreset
 }
 
@@ -1182,9 +1241,9 @@ const deviceIdSchema = z.string().refine(value => (
   /^[0-9A-HJKMNP-TV-Z]{26}$/iu.test(value)
   || /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value)
 ), 'Device ID must be a ULID or UUID.')
-const deviceNameSchema = boundedUtf8Schema(1, MAX_DEVICE_NAME_LENGTH)
+export const deviceNameSchema = boundedUtf8Schema(1, MAX_DEVICE_NAME_LENGTH)
   .refine(value => value.trim().length > 0, 'Device name must contain visible text.')
-const devicePlatformSchema = z.string().min(1).max(MAX_DEVICE_PLATFORM_LENGTH)
+export const devicePlatformSchema = z.string().min(1).max(MAX_DEVICE_PLATFORM_LENGTH)
   .regex(/^[a-z0-9][a-z0-9._-]*$/u)
 const identityKeySchema = z.string().regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u)
 const canonicalBase64UrlSchema = z.string().min(1).regex(/^[A-Za-z0-9_-]+$/u).refine(value => {
@@ -1388,7 +1447,15 @@ export function parseRemoteWorkspaceTypes(value: unknown): RemoteWorkspaceTypeDe
   return types
 }
 
+const grantIdSchema = z.string().min(1).max(256).refine(value => value === value.trim())
+export const agentShareLeaseSchema = z.object({
+  connectionId: z.string().min(1),
+  grantId: grantIdSchema,
+  leaseExpiresAt: z.number().int().positive(),
+})
+
 export const connectRequestPayloadSchema = z.object({
+  grantId: grantIdSchema.optional(),
   hostDeviceId: z.string().min(1),
   preferredTransports: z.array(z.unknown()).min(1).max(MAX_PREFERRED_TRANSPORT_ENTRIES).pipe(
     z.array(transportEnum),
@@ -1396,13 +1463,17 @@ export const connectRequestPayloadSchema = z.object({
 })
 
 export const connectIncomingPayloadSchema = z.object({
+  fastLan: z.literal(true).optional(),
   memberUploadExpiresAt: z.number().int().positive().optional(),
   relayRecoveryTicket: z.string().min(1).max(4096).optional(),
   recoveryTicket: z.string().min(1).max(4096).optional(),
   connectionId: z.string().min(1),
   clientDeviceId: z.string().min(1),
   clientIdentityKey: identityKeySchema,
-  authorization: z.literal('account'),
+  authorization: z.enum(['account', 'agent-share']),
+  grantId: grantIdSchema.optional(),
+  scope: z.literal(AGENT_SHARE_SCOPE).optional(),
+  leaseExpiresAt: z.number().int().positive().optional(),
   preferredTransports: z.array(z.unknown()).min(1).max(MAX_PREFERRED_TRANSPORT_ENTRIES).pipe(
     z.array(transportEnum),
   ),
@@ -1410,9 +1481,13 @@ export const connectIncomingPayloadSchema = z.object({
   relayTicket: z.string().min(1).optional(),
   relayNodeId: z.string().min(1).optional(),
   relayEpoch: z.number().int().nonnegative().optional(),
-})
+}).refine(value => value.authorization === 'account'
+  ? value.grantId === undefined && value.scope === undefined && value.leaseExpiresAt === undefined
+  : value.grantId !== undefined && value.scope !== undefined && value.leaseExpiresAt !== undefined
+    && value.recoveryTicket === undefined && value.relayRecoveryTicket === undefined)
 
 export const connectAcceptedPayloadSchema = z.object({
+  fastLan: z.literal(true).optional(),
   webrtcFallbackTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
   parallelConnections: z.boolean().optional(),
   relayRecoveryTicket: z.string().min(1).max(4096).optional(),
@@ -1505,6 +1580,7 @@ const controlFramePayloadSchemas: Record<ControlFrameType, z.ZodType> = {
   'signal.ice': signalIcePayloadSchema,
   'transport.selected': transportSelectedPayloadSchema,
   'connection.lease.request': connectionLeaseRequestSchema,
+  'agent-share.lease': agentShareLeaseSchema,
   'connection.lease.ack': connectionLeaseAckSchema,
   'connection.lease.close': z.object({ connectionId: z.string().min(1).max(128) }),
   'host.attention.signal': hostAttentionSignalPayloadSchema,
@@ -1513,10 +1589,28 @@ const controlFramePayloadSchemas: Record<ControlFrameType, z.ZodType> = {
   'error': controlErrorPayloadSchema,
 }
 
+const streamId = z.string().uuid()
+const streamSequence = z.number().int().nonnegative().safe()
+const streamData = z.object({
+  op: z.literal('data'), id: streamId, seq: streamSequence,
+  bytes: z.string().min(4).max(32768).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+}).strict()
+const streamClose = z.object({ op: z.literal('close'), id: streamId }).strict()
+export const pluginStreamFrameSchema = z.discriminatedUnion('op', [streamData, streamClose])
+export const pluginStreamRequestSchema = z.discriminatedUnion('op', [
+  streamData, streamClose,
+  z.object({ op: z.literal('ack'), id: streamId, seq: streamSequence }).strict(),
+  z.object({
+    op: z.literal('open'), id: streamId, deviceId: z.string().min(1).max(256),
+    packageName: z.string().min(1).max(214), endpoint: z.string().max(129).regex(/^[\w.-]+\/[\w.-]+$/),
+  }).strict(),
+])
+export type PluginStreamFrame = z.infer<typeof pluginStreamFrameSchema>
+
 export const rpcRequestPayloadSchema = z.object({
   method: rpcMethodSchema,
   params: z.unknown(),
-}) as unknown as z.ZodType<RpcRequestPayload>
+}).refine(value => value.method !== 'plugin.stream' || pluginStreamRequestSchema.safeParse(value.params).success) as unknown as z.ZodType<RpcRequestPayload>
 
 export const rpcResponsePayloadSchema = z.object({
   requestId: z.string().min(1),

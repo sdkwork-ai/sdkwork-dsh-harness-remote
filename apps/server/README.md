@@ -12,11 +12,43 @@ The `/` landing page links to `/app/login`; a successful sign-in continues to `/
 
 The device list lets you rename a device and revoke ones you no longer use (`DELETE /api/v1/account/devices/:id`, requires a Web session). A revoked device disappears from the list immediately and all of its access/refresh credentials stop working; the record is kept as a revoked tombstone, so the same `deviceId` cannot register again with either the original or a new key. The device itself clears its local credentials on `DEVICE_REVOKED` and registers a rotated identity the next time you sign in.
 
+## QR pairing and upgrades
+
+[QR pairing](../../docs/device-pairing-v1.md) is enabled by default. Set `DSH_SERVER_DEVICE_PAIRING_ENABLED=0` in `.env` and recreate the container to disable it. This clears pairing recovery records. Revoke existing relationships separately.
+
+Each instance has one Web login (`DSH_SERVER_ACCOUNT`) and supports multiple paired devices. Either the Host or the phone must already have an active registration under that account. If both devices are new, sign in and register either one before scanning. Each confirmation authorizes only that pair. Restoring a revoked relationship requires explicit pairing again.
+
+The self-hosted Server no longer creates independent `device_only` accounts. Upgrades retain their device identities but reject their credentials and never transfer the devices to the configured account.
+
+**Stop the Server and back up the data volume before upgrading.** Startup migrates the state file to v2. Older builds reject it. To roll back, stop the Server and restore the backup, including its original authorization and revocation state. Never edit the version number manually.
+
+The single-process Server encrypts short-lived pairing records with a key derived separately from the configured password. Restarting with unchanged credentials preserves the original deadlines and token pairs. Changing the password clears recovery records and invalidates device tokens.
+
 ## Refresh response recovery
 
 If a refresh succeeds but its response is lost, retrying the previous refresh token returns the same successor pair, including after a Server restart. Recovery remains available until that successor is rotated again, revoked, or expired; it does not extend either token's lifetime. An expired recovered access token can be replaced by rotating the recovered refresh token. Older tokens are rejected without revoking current credentials.
 
 Existing device state remains compatible. Tokens already consumed before this Server upgrade have no recovery metadata and cannot be recovered. Revoked or expired credentials still require sign-in. Updating the Plugin alone does not add this Server behavior. Recovery metadata contains no plaintext bearer tokens; see [the refresh protocol](../../docs/protocol.md#82-refresh).
+
+## Headless Host reauthorization
+
+After a Headless Host's refresh token expires, it can renew device credentials without enrolling a new device:
+
+```http
+POST /api/v1/devices/reauthorize
+Authorization: Bearer <webAccountToken>
+```
+
+The body matches `/api/v1/devices/register`. The Server issues a new token pair only when that `deviceId` already exists, is not revoked, and its `role` and `identityKey` match exactly. The original identity is preserved so paired Clients keep trusting its public key. A missing record returns `404 DEVICE_NOT_FOUND`, a revoked one `403 DEVICE_REVOKED`, and a mismatch `409 PEER_IDENTITY_MISMATCH`; none of these enroll a new device. Older Servers return `404 METHOD_NOT_FOUND`, which the Plugin reports as unsupported instead of falling back to ordinary registration.
+
+Run this locally on the Host:
+
+```bash
+DSH_REMOTE_SERVER=https://remote.example.com \
+  ds-harness-remote reauthorize --email owner@example.com
+```
+
+The command renews credentials for the existing Host identity and preserves its device name and version information. Hosts waiting for credentials with automatic reconnect enabled resume after renewal. Otherwise start or restart Harness. See [the Host plugin integration guide](../../docs/plugin-integration.md#55-已有设备的重新授权不新建登记) for details.
 
 ## Docker deployment
 
@@ -93,6 +125,7 @@ Open <http://localhost:8080>. Set the same Server URL on your Host and Client, t
 | `DSH_SERVER_DATA_FILE` | Default `data/state.json`, relative to the working directory |
 | `DSH_SERVER_TRUSTED_PROXY_IPS` | Comma-separated trusted reverse-proxy peer IPs; empty (default) disables forwarded-IP handling |
 | `DSH_SERVER_P2P_ENABLED` | Standalone signaling, default `0`. Only `1` enables `/ws/v1/p2p`. |
+| `DSH_SERVER_WEBRTC_ENABLED` | Main `/ws/v1/connect` WebRTC, default `1`. Set `0` to disable server-coordinated WebRTC and advertise Relay only (blocking in-band `remote.transport.upgrade.v1` also requires an updated Host plugin or Client). Leaves `/ws/v1/p2p` unchanged. |
 | `DSH_SERVER_STUN_URLS` | Comma-separated STUN URLs handed to Host/Client; empty (default) keeps host candidates only |
 | `DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS` | WebRTC fallback timeout hint advertised in `hello.ack`, in milliseconds (integer 1–2147483647). Unset or empty uses 3000 for direct-only WebRTC and 12000 otherwise. Clients apply their own timeout rules. |
 | `DSH_SERVER_TURN_URLS` | Comma-separated TURN URLs; requires `DSH_SERVER_TURN_SECRET` or `DSH_SERVER_TURN_USERNAME` + `DSH_SERVER_TURN_PASSWORD` |
@@ -101,6 +134,7 @@ Open <http://localhost:8080>. Set the same Server URL on your Host and Client, t
 | `DSH_SERVER_TURN_PASSWORD` | Static TURN password; must be set together with `DSH_SERVER_TURN_USERNAME` |
 | `DSH_SERVER_TURN_TTL_SECONDS` | TURN credential lifetime in seconds, 60–3600, default `300` (applies to short-lived credentials only) |
 | `DSH_SERVER_ATTENTION_WEBHOOK_URL` | Optional zero-plaintext blind attention webhook URL; empty (default) disables it. Allows only `https:` or loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]`, rejects embedded credentials, and never follows redirects |
+| `DSH_SERVER_DEVICE_PAIRING_ENABLED` | Device QR pairing (`dsh-pairing-v1` / `fragment-ticket-v1`), default `1`. Set `0` to disable `/api/v1/device-pairing/*` and omit `devicePairing` from `/api/v1/auth/oauth/providers` |
 
 For public access, use an HTTPS reverse proxy and set `DSH_SERVER_PUBLIC_URL` to your domain. The proxy must support WebSocket Upgrade at `/ws/v1/connect` with an idle timeout above 75 seconds.
 
@@ -119,7 +153,7 @@ The Server coordinates the same four paths as the hosted Server: `LAN -> P2P -> 
 - It forwards WebRTC `signal.offer` / `signal.answer` / `signal.ice` between the two devices of an authorized connection, and forwards the initiator's `transport.selected` (including the legacy `lan -> p2p` downgrade for older Hosts).
 - It issues short-lived STUN/TURN servers through `GET /api/v1/turn/credentials` only to the two devices of an establishing connection. TURN credentials use the coturn REST API: `username=<expiryUnixSeconds>:<deviceId>`, `credential=base64(HMAC-SHA1(secret, username))`.
 - It never sees or decrypts session traffic: WebRTC carries Noise ciphertext directly, TURN only forwards WebRTC packets, and Relay forwards ciphertext over WebSocket.
-- When WebRTC or TURN is unavailable, Clients fall back to the encrypted Relay automatically. Leaving `DSH_SERVER_STUN_URLS` / `DSH_SERVER_TURN_URLS` empty keeps the Relay-only behavior.
+- Clients fall back to encrypted Relay when WebRTC is unavailable. Empty STUN and TURN lists still allow direct LAN connections through host candidates. Set `DSH_SERVER_WEBRTC_ENABLED=0` to disable server-coordinated WebRTC on `/ws/v1/connect` and advertise `webrtcEnabled: false`. Because the Server blind-forwards Noise ciphertext, also blocking in-band WebRTC upgrades (`remote.transport.upgrade.v1`) requires either an updated Host plugin or an updated Client (auto-mode mobile clients otherwise attempt in-band upgrades against older Host plugins).
 
 Deploy coturn separately with `use-auth-secret` and `static-auth-secret` matching `DSH_SERVER_TURN_SECRET`, open the TURN ports (normally 3478/UDP and TCP plus a relay port range), and point the STUN/TURN URLs at addresses reachable from the Host and Client. The HTTPS reverse proxy is only needed for the control WebSocket and REST API; WebRTC and TURN traffic do not pass through it.
 

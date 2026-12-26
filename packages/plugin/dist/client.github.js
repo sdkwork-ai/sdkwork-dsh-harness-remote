@@ -1,3 +1,6 @@
+(() => { function createRemoteSwitch(React) { var primitives=(()=>{var __defProp=Object.defineProperty;var __getOwnPropDesc=Object.getOwnPropertyDescriptor;var __getOwnPropNames=Object.getOwnPropertyNames;var __hasOwnProp=Object.prototype.hasOwnProperty;var __export=(target,all)=>{for(var name in all)__defProp(target,name,{get:all[name],enumerable:!0})},__copyProps=(to,from,except,desc)=>{if(from&&typeof from=="object"||typeof from=="function")for(let key of __getOwnPropNames(from))!__hasOwnProp.call(to,key)&&key!==except&&__defProp(to,key,{get:()=>from[key],enumerable:!(desc=__getOwnPropDesc(from,key))||desc.enumerable});return to};var __toCommonJS=mod=>__copyProps(__defProp({},"__esModule",{value:!0}),mod);var Switch_exports={};__export(Switch_exports,{Switch:()=>Switch});function r(e){var t,f,n="";if(typeof e=="string"||typeof e=="number")n+=e;else if(typeof e=="object")if(Array.isArray(e)){var o=e.length;for(t=0;t<o;t++)e[t]&&(f=r(e[t]))&&(n&&(n+=" "),n+=f)}else for(f in e)e[f]&&(n&&(n+=" "),n+=f);return n}function clsx(){for(var e,t,f=0,n="",o=arguments.length;f<o;f++)(e=arguments[f])&&(t=r(e))&&(n&&(n+=" "),n+=t);return n}var clsx_default=clsx;var Switch_default={switch:"Switch_switch",thumb:"Switch_thumb"};function Switch({checked,onChange,label,disabled=!1,title,className,autoFocus,describedBy}){return React.createElement("button",{type:"button",role:"switch","aria-checked":checked,"aria-label":label,"aria-describedby":describedBy,title,disabled,autoFocus,className:clsx_default(Switch_default.switch,className),onClick:()=>{onChange(!checked)}},React.createElement("span",{className:Switch_default.thumb}))}return __toCommonJS(Switch_exports);})();
+
+return primitives.Switch }
 "use strict";
 (() => {
   // packages/plugin/src/client/page-globals.ts
@@ -65,10 +68,13 @@
       if ((init?.method ?? source?.method ?? "GET").toUpperCase() !== "POST") return original(input, init);
       let signal = AbortSignal.any([init?.signal ?? source?.signal ?? new AbortController().signal, AbortSignal.timeout(6e4)]), status = await control("status", {}, signal);
       if (status.mode !== "remote" || !status.connected) throw new Error("Remote Host is disconnected. Reconnect before uploading a file.");
-      if (status.backend !== void 0 && status.backend !== "harness" && status.backend !== "codex") throw new Error("Remote attachment receipts require a Harness or CodeX session.");
       let sessionId = url.searchParams.get("sessionId"), mediaType = url.searchParams.get("mediaType");
       if (!sessionId || mediaType !== null && !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(mediaType))
         throw new Error("A Session and a supported image media type, when provided, are required.");
+      if (status.backend && status.backend !== "harness") {
+        let prefix = status.backend === "antigravity" ? "acp" : status.backend;
+        if (!sessionId.startsWith(prefix + ":")) throw new Error("The selected upload backend changed.");
+      }
       let reader = (source ? new Request(source, init) : new Request(url, init)).body?.getReader(), abortRead = () => {
         reader?.cancel(signal.reason).catch(() => {
         });
@@ -90,7 +96,7 @@
       signal.throwIfAborted();
       let binary = "";
       for (let chunk of chunks) for (let i = 0; i < chunk.length; i += 32768) binary += String.fromCharCode(...chunk.subarray(i, i + 32768));
-      let result = await control("plugin.route", { route: "api/session/uploadFileBinary", targetDeviceId: status.target?.deviceId, body: {
+      let result = await control("plugin.route", { route: "api/session/uploadFileBinary", targetDeviceId: status.target?.deviceId, backend: status.backend, body: {
         endpoint: mediaType === null ? "file" : "image",
         payload: {
           sessionId,
@@ -118,6 +124,139 @@
       });
     }
     return result.value;
+  }
+  function coalesceControlReads() {
+    let inFlight = /* @__PURE__ */ new Map();
+    return (key, run) => {
+      if (key === void 0)
+        return inFlight.clear(), run().finally(() => inFlight.clear());
+      let existing = inFlight.get(key);
+      if (existing !== void 0) return existing;
+      let request = run();
+      inFlight.set(key, request);
+      let clear = () => {
+        inFlight.get(key) === request && inFlight.delete(key);
+      };
+      return request.then(clear, clear), request;
+    };
+  }
+
+  // packages/plugin/src/typert-gateway-contract.ts
+  var LOCAL_ONLY_NAMESPACES = /* @__PURE__ */ new Set(["dynamicCordisRunner"]);
+
+  // packages/plugin/src/remote-rpc-allowlist.ts
+  var RESERVED_REMOTE_RPC_NAMESPACES = /* @__PURE__ */ new Set([
+    ...Array.from(LOCAL_ONLY_NAMESPACES, (name) => name.toLowerCase()),
+    "$events",
+    "account",
+    "acp",
+    "actioncards",
+    "agent",
+    "agentbackends",
+    "agentpresets",
+    "agentteams",
+    "appcast",
+    "approval",
+    "approvals",
+    "browser",
+    "claudecodemods",
+    "codex",
+    "commandfeedback",
+    "commands",
+    "computer",
+    "computeruse",
+    "configeditor",
+    "connectoraccounts",
+    "cordis",
+    "cottranslation",
+    "credentials",
+    "cuaaccess",
+    "deepseekaccount",
+    "desktop",
+    "desktopfiles",
+    "devicehub",
+    "directorypicker",
+    "ds-harness-remote",
+    "ds-remote",
+    "dsbot",
+    "dsh-remote",
+    "dynamiccordis",
+    "exechostoption",
+    "filepicker",
+    "filereferences",
+    "files",
+    "filesystem",
+    "fileuploads",
+    "fs",
+    "gateway",
+    "goals",
+    "harness",
+    "hive",
+    "host",
+    "job",
+    "llm",
+    "loopback",
+    "mcpmanager",
+    "messagefeedback",
+    "models",
+    "native",
+    "officekit",
+    "officetopdf",
+    "permission",
+    "permissionpresets",
+    "permissions",
+    "plugin",
+    "plugininventory",
+    "pluginmanager",
+    "pluginmarket",
+    "pluginrecommendations",
+    "pluginregistryprobe",
+    "plugins",
+    "process",
+    "productanalytics",
+    "remote",
+    "remoteaccess",
+    "remotedesktop",
+    "remoteimages",
+    "remoteuploads",
+    "schedule",
+    "session",
+    "sessionautoresume",
+    "sessionfeedback",
+    "sessionreferenceresolver",
+    "sessionreferences",
+    "sessionstatus",
+    "settings",
+    "shell",
+    "skills",
+    "speech",
+    "subagent",
+    "subagents",
+    "subprocess",
+    "terminal",
+    "toolresults",
+    "transfer",
+    "userapproval",
+    "userquestions",
+    "web",
+    "webserver",
+    "workspace",
+    "workspacefiles",
+    "worktreeui"
+  ]);
+
+  // packages/plugin/src/plugin-http-policy.ts
+  var BOT_ENDPOINT = "fetch POST /api/bot", marketReads = /* @__PURE__ */ new Set(["/dsh-market/api/v1/capabilities", "/dsh-market/api/v1/updates/summary"]), forbidden = /^(?:auth|connect|login|logout|token|secret|secrets|password|keychain|credential|install|uninstall|update|upgrade|restart|rollback|restore|backup|exec|execute|upload|download|write|delete|remove|admin|control|proxy|constructor|prototype)$/i;
+  function validHttpEndpoint(key) {
+    if (key === BOT_ENDPOINT) return !0;
+    if (key.length > 256 || !/^(fetch|web) (GET|POST) (?:\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}){2,12}$/.test(key)) return !1;
+    let [kind, method, path] = key.split(" ");
+    if (kind === "fetch" ? !path.startsWith("/api/") : path.startsWith("/api/")) return !1;
+    if (path.startsWith("/dsh-market/")) return method === "GET" && marketReads.has(path);
+    let segments = path.slice(1).split("/");
+    (segments[0] === "api" || segments[0] === "plugin") && segments.shift();
+    let ns = segments[0].toLowerCase();
+    return ns !== "bot" && ns !== "git-worktree" && ns !== "api" && ns !== "dsh-market" && !RESERVED_REMOTE_RPC_NAMESPACES.has(ns) && !segments.some((part) => forbidden.test(part));
   }
 
   // packages/plugin/src/plugin-route-client.ts
@@ -159,7 +298,7 @@
     return signal?.aborted === !0 ? !0 : typeof error == "object" && error !== null && error.name === "AbortError";
   }
   function createPluginRouteFetch(original, baseUrl, options = {}) {
-    let routeUrl = new URL("api/bot", baseUrl), nextRpcId = 0, control = async (method, payload, signal) => {
+    let routeUrl = new URL("api/bot", baseUrl), root = new URL(".", baseUrl), knownRoutes = /* @__PURE__ */ new Set(), nextRpcId = 0, control = async (method, payload, signal) => {
       let rpcId = `plugin-route-${++nextRpcId}`, response;
       try {
         response = await original(new URL(`${CONTROL_RPC_PREFIX.slice(1)}/${method}`, baseUrl), {
@@ -192,11 +331,18 @@
       return envelope.result.value;
     };
     return async (input, init) => {
-      let requestUrl = new URL(input instanceof Request ? input.url : String(input), baseUrl);
-      if ((init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase() !== "POST" || requestUrl.href !== routeUrl.href) return original(input, init);
+      let requestUrl = new URL(input instanceof Request ? input.url : String(input), baseUrl), verb = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase(), bot = verb === "POST" && requestUrl.href === routeUrl.href, path = "/" + requestUrl.pathname.slice(root.pathname.length), key = `${path.startsWith("/api/") ? "fetch" : "web"} ${verb} ${path}`;
+      if (!bot && (requestUrl.protocol !== root.protocol || requestUrl.host !== root.host || requestUrl.username || requestUrl.password || !requestUrl.pathname.startsWith(root.pathname) || !validHttpEndpoint(key) || /^\/(?:assets|static|node_modules)\//.test(path) || /\.(?:js|css|html|map|svg|woff2?|png|jpg|ico)$/i.test(path))) return original(input, init);
       let lifetime = (init?.signal !== void 0 ? init.signal ?? void 0 : input instanceof Request ? input.signal : void 0) ?? AbortSignal.timeout(45e3);
       try {
         if (lifetime.throwIfAborted(), options.isLanWeb && await options.isLanWeb(lifetime)) return original(input, init);
+        let packageName;
+        if (!bot) {
+          if (packageName = await control("plugin.route.resolve", { key }, lifetime), packageName === null)
+            return knownRoutes.has(key) ? new Response(null, { status: 403 }) : original(input, init);
+          if (typeof packageName != "string" || !packageName) return new Response(null, { status: 403 });
+          knownRoutes.add(key);
+        }
         let status, probeTimeout = AbortSignal.timeout(1e4), probeSignal = AbortSignal.any([lifetime, probeTimeout]);
         try {
           status = await control("status", {}, probeSignal);
@@ -217,7 +363,9 @@
         if (status.connected !== !0) throw new PluginRouteFailure("remote-plugin/disconnected", "The Remote Host is disconnected. Reconnect to load DS Bot.");
         if (!isRecord(status.remoteFeatures) || status.remoteFeatures.pluginRoute !== !0) throw new PluginRouteFailure("remote-plugin/host-unsupported", "The selected Host does not support plugin route forwarding. Update and reload Remote on the Host, then reconnect.");
         if (status.backend !== void 0 && status.backend !== "harness") throw new PluginRouteFailure("remote-plugin/backend-unsupported", "DS Bot requires the Remote Harness catalog. Select a Harness workspace on this Host.");
-        let body = await (input instanceof Request ? new Request(input, init) : new Request(requestUrl, init)).clone().json().catch((error) => {
+        if (!bot && (requestUrl.search || requestUrl.hash || typeof status.connectedTargetDeviceId != "string"))
+          return new Response(null, { status: 400 });
+        let request = input instanceof Request ? new Request(input, init) : new Request(requestUrl, init), body = verb === "GET" ? {} : await request.clone().json().catch((error) => {
           throw new PluginRouteFailure("remote-plugin/route-request-invalid", "The plugin route body must be a JSON object.", {
             stage: "request-body",
             errorName: sanitizeErrorName(error)
@@ -225,10 +373,19 @@
         });
         if (!isRecord(body))
           throw new PluginRouteFailure("remote-plugin/route-request-invalid", "The plugin route body must be a JSON object.", { stage: "request-body" });
-        let result = await control("plugin.route", { route: "api/bot", body }, lifetime);
+        let result = await control("plugin.route", bot ? { route: "api/bot", body } : {
+          route: "plugin.http",
+          targetDeviceId: status.connectedTargetDeviceId,
+          body: { packageName, endpoint: key, ...verb === "POST" ? { payload: body } : {} }
+        }, lifetime);
         if (!isRecord(result) || !Number.isInteger(result.status) || result.status < 200 || result.status > 599)
           throw new PluginRouteFailure("remote-plugin/route-response-invalid", "The plugin route response is invalid.", { stage: "response-structure" });
         let statusCode = result.status;
+        if (!bot)
+          return new Response([204, 205, 304].includes(statusCode) ? null : JSON.stringify(result.json ?? null), {
+            status: statusCode,
+            headers: { "content-type": "application/json", "cache-control": "no-store" }
+          });
         if (statusCode === 404 && body.endpoint === "state")
           return new Response(JSON.stringify({ ok: !0, value: { bots: [], rooms: [], agents: [] } }), {
             status: 200,
@@ -247,7 +404,7 @@
           headers: { "content-type": "application/json" }
         });
       } catch (error) {
-        lifetime.throwIfAborted();
+        if (lifetime.throwIfAborted(), !bot) return new Response(null, { status: 403 });
         let failure = error instanceof PluginRouteFailure ? error : isTimeoutError(error) ? new PluginRouteFailure("remote-plugin/control-timeout", "The Remote plugin route request timed out. Reload the Remote plugin.", {
           stage: "route",
           errorName: sanitizeErrorName(error)
@@ -372,9 +529,15 @@
       }
   }
   function createStatusFeed(options) {
-    let listeners = /* @__PURE__ */ new Set(), pollIntervalMs = options.pollIntervalMs ?? 1500, openTimeoutMs = options.openTimeoutMs ?? 4e3, createSource = options.createSource ?? ((url) => new EventSource(url)), status, source, openTimer, pollTimer, publish = (next) => {
+    let listeners = /* @__PURE__ */ new Set(), pollIntervalMs = options.pollIntervalMs ?? 1500, openTimeoutMs = options.openTimeoutMs ?? 4e3, createSource = options.createSource ?? ((url) => new EventSource(url)), status, source, openTimer, pollTimer, notify = (listener, next) => {
+      try {
+        listener(next);
+      } catch {
+        console.warn("ds-harness-remote: status subscriber failed");
+      }
+    }, publish = (next) => {
       status = next;
-      for (let listener of [...listeners]) listener(next);
+      for (let listener of [...listeners]) notify(listener, next);
     }, teardown = () => {
       openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0), pollTimer !== void 0 && (clearInterval(pollTimer), pollTimer = void 0), source?.close(), source = void 0;
     }, poll = () => {
@@ -393,20 +556,20 @@
         return;
       }
       source = opened;
-      let received = !1;
-      openTimer = setTimeout(() => {
-        received || fallbackToPolling("silent");
-      }, openTimeoutMs), opened.onmessage = (event) => {
-        received = !0, openTimer !== void 0 && (clearTimeout(openTimer), openTimer = void 0);
+      let awaitSnapshot = () => {
+        openTimer === void 0 && (openTimer = setTimeout(() => fallbackToPolling("silent"), openTimeoutMs));
+      };
+      awaitSnapshot(), opened.onmessage = (event) => {
+        if (source !== opened) return;
         let next = parseStatus(event.data);
-        next !== void 0 && publish(next);
+        next !== void 0 && (clearTimeout(openTimer), openTimer = void 0, publish(next));
       }, opened.onerror = () => {
-        opened.readyState === 2 && fallbackToPolling("unavailable");
+        source === opened && (opened.readyState === 2 ? fallbackToPolling("unavailable") : awaitSnapshot());
       };
     };
     return {
       getSnapshot: () => status,
-      subscribe: (listener) => (listeners.add(listener), status !== void 0 && listener(status), listeners.size === 1 && openStream(), () => {
+      subscribe: (listener) => (listeners.add(listener), status !== void 0 && notify(listener, status), listeners.size === 1 && openStream(), () => {
         listeners.delete(listener), listeners.size === 0 && teardown();
       }),
       close: () => {
@@ -761,7 +924,13 @@
         }, "ds-harness-remote: client singleton"), ctx.effect(() => () => {
           pluginRouteFetch !== void 0 && page.fetch === pluginRouteFetch && (page.fetch = originalPluginFetch);
         }, "ds-harness-remote: plugin route fetch");
-        let controlRouteRetryAfter = 0, controlRouteBackoffIndex = 0, control = async (endpoint, payload = {}) => {
+        let controlRouteRetryAfter = 0, controlRouteBackoffIndex = 0, shareControlRead = coalesceControlReads(), sharedControlReadKey = (endpoint, payload) => {
+          if (!(endpoint !== "status" && endpoint !== "settings.get")) {
+            if (payload === void 0) return endpoint;
+            if (!(typeof payload != "object" || payload === null || Array.isArray(payload)))
+              return Object.keys(payload).length === 0 ? endpoint : void 0;
+          }
+        }, control = (endpoint, payload = {}) => shareControlRead(sharedControlReadKey(endpoint, payload), async () => {
           if (endpoint === "status" && (isHostcTunnel || Date.now() < controlRouteRetryAfter))
             return controlRouteUnavailableStatus();
           let result;
@@ -774,7 +943,7 @@
             throw new ControlRouteUnavailableError("Remote control is unavailable.");
           }
           return unwrapControlResult(result, "The Remote request failed.");
-        }, statusFeed = isHostcTunnel ? { getSnapshot: () => {
+        }), statusFeed = isHostcTunnel ? { getSnapshot: () => {
         }, subscribe: () => () => {
         }, close: () => {
         } } : createStatusFeed({
@@ -849,4 +1018,5 @@ ${accessToken}`;
   function isMissingControlRoute(reason) {
     return reason instanceof Error && reason.message.startsWith(`transport failure for ${CONTROL_RPC_PREFIX}/`) && (reason.message.endsWith(": HTTP 404") || reason.message.endsWith(": HTTP 405"));
   }
+})();
 })();

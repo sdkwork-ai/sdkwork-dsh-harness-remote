@@ -29,6 +29,7 @@ const app = createRemoteServer({
   trustedProxyIps: (process.env.DSH_SERVER_TRUSTED_PROXY_IPS ?? '').split(',').map(value => value.trim()).filter(Boolean),
   helloTimeoutMs,
   webrtcFallbackTimeoutMs: parseWebrtcFallbackTimeoutMs(process.env.DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS),
+  webrtcEnabled: process.env.DSH_SERVER_WEBRTC_ENABLED !== '0',
   heartbeatIntervalMs,
   heartbeatDisconnectMs,
   forceTerminateGraceMs,
@@ -36,6 +37,7 @@ const app = createRemoteServer({
   logLevel,
   ice: parseIceConfig(process.env),
   p2p: { enabled: process.env.DSH_SERVER_P2P_ENABLED === '1' },
+  devicePairing: { enabled: process.env.DSH_SERVER_DEVICE_PAIRING_ENABLED !== '0' },
   attentionWebhookUrl: process.env.DSH_SERVER_ATTENTION_WEBHOOK_URL,
 })
 app.server.listen(port, process.env.DSH_SERVER_HOST ?? '127.0.0.1', () => console.info(`Remote Server listening on port ${port}`))

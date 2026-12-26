@@ -14,6 +14,7 @@ import {
   MAX_PDF_PREVIEW_BYTES,
   MAX_PREVIEW_BYTES,
   PREVIEW_CHUNK_BYTES,
+  androidViewerMimeType,
   safeOpenMimeType,
   sanitizeOpenFileName,
   workspaceVideoExtension,
@@ -312,6 +313,21 @@ describe('image preview metadata', () => {
 })
 
 describe('workspace image and PDF previews', () => {
+  it('preserves every byte and padding across preview encoding buffers', async () => {
+    const stride = 192 * 1024
+    for (const length of [stride, stride + 1, stride + 2, stride + 303]) {
+      const { mocks, tools } = fakeTools()
+      const image = new Uint8Array(length)
+      const header = png(2, 2)
+      image.set(header)
+      for (let i = header.length; i < length; i++) image[i] = (i * 37) & 255
+      mocks.statFile.mockResolvedValue(stat({ bytes: length }))
+      mocks.readBytes.mockResolvedValue(chunk(image, 0, true, { bytes: length }))
+      const preview = await loadWorkspacePreview(tools, 's1', IMAGE_PATH, 'image')
+      expect(preview.data).toBe(base64(image))
+    }
+  })
+
   it('assembles bounded readBytes chunks into canonical base64 and re-checks the file status', async () => {
     const { mocks, tools } = fakeTools()
     const image = png(2, 2, 7)
@@ -903,6 +919,16 @@ describe('open/save filename sanitization and MIME allowlist', () => {
     expect(sanitized.length).toBeLessThanOrEqual(120)
     expect(sanitized.endsWith('.pdf')).toBe(true)
     expect(safeOpenMimeType(sanitized)).toBe('application/pdf')
+  })
+
+  it('resolves the Android viewer separately from save and preview types', async () => {
+    const lookup = async (ext: string) => ext === 'mp3' ? 'audio/mpeg' : null
+    expect(await androidViewerMimeType('audio.MP3', lookup)).toBe('audio/mpeg')
+    expect(await androidViewerMimeType('app.APK', lookup)).toBe('application/vnd.android.package-archive')
+    expect(await androidViewerMimeType('report.pdf', lookup)).toBe('application/pdf')
+    expect(await androidViewerMimeType('unknown.bin', lookup)).toBe('*/*')
+    expect(await androidViewerMimeType('README')).toBe('*/*')
+    expect(await androidViewerMimeType('page.html', async () => 'text/html')).toBe('application/octet-stream')
   })
 
   it('downgrades unsafe extensions like apk and html to application/octet-stream', () => {

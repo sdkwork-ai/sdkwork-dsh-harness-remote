@@ -1,6 +1,6 @@
 import type { ControlResult } from './control-result.js'
 import { CodexRemoteClient } from '@ds-harness-remote/client-core'
-import type { PluginRouteCallResult } from '@ds-harness-remote/protocol'
+import { pluginHttpCallSchema, type PluginRouteCallResult } from '@ds-harness-remote/protocol'
 import { isValidAcpBackendId } from './acp/method-policy.js'
 import type { AcpVirtualWorkspaceView } from './acp/virtual-harness.js'
 import type { HarnessMode } from './harness-target.js'
@@ -22,6 +22,7 @@ import type { ClientServerApi } from './server-api.js'
 /** Collaborates with one ClientModeRuntime; never creates a second session or connection state. */
 export interface ClientControlContext {
   readonly detailedStatus: () => Promise<Record<string, unknown>>
+  readonly activeBackend: () => unknown
   readonly devices: () => Promise<RemoteDeviceView[]>
   readonly server: ClientServerApi
   readonly activeRemote: () => ConnectedRemote | undefined
@@ -208,11 +209,20 @@ function buildHostAndRouteHandlers(context: ClientControlContext): readonly Cont
   return [
     ['plugin.route', (payload, signal) => {
       const value = record(payload)
+      if (value.route === 'plugin.http') {
+        const parsed = pluginHttpCallSchema.safeParse({ route: value.route, body: value.body })
+        if (!parsed.success) throw new ClientModeError('INVALID_MESSAGE', 'Invalid plugin HTTP request.')
+        if (typeof value.targetDeviceId !== 'string' || context.activeRemote()?.target.deviceId !== value.targetDeviceId) {
+          throw new ClientModeError('REMOTE_NOT_CONNECTED', 'The selected plugin Host changed.')
+        }
+        return context.pluginRoute(value.route, parsed.data.body, signal)
+      }
       if (typeof value.route !== 'string' || !isAllowedPluginRoute(value.route)) {
         throw new ClientModeError('INVALID_MESSAGE', 'A valid plugin route is required.')
       }
       if (value.route === 'api/session/uploadFileBinary'
-        && (typeof value.targetDeviceId !== 'string' || context.activeRemote()?.target.deviceId !== value.targetDeviceId)) {
+        && (typeof value.targetDeviceId !== 'string' || context.activeRemote()?.target.deviceId !== value.targetDeviceId
+          || (value.backend !== undefined && value.backend !== context.activeBackend()))) {
         throw new ClientModeError('REMOTE_NOT_CONNECTED', 'The selected upload Host changed. Select the file again.')
       }
       if (!isRecord(value.body)) throw new ClientModeError('INVALID_MESSAGE', 'A plugin route body object is required.')

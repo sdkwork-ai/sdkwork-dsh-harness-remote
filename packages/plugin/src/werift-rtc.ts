@@ -7,8 +7,9 @@
  * startup remains unaffected when WebRTC is unused or `forceRelay` is enabled.
  */
 
+import { randomBytes } from 'node:crypto'
 import { createSocket } from 'node:dgram'
-import { isIPv6 } from 'node:net'
+import { isIPv4, isIPv6 } from 'node:net'
 import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
 import type {
   RtcCandidateSummary,
@@ -23,7 +24,8 @@ import type {
 } from '@ds-harness-remote/webrtc'
 import { isTailscaleInterface, summarizeAddress, summarizeIceCandidate } from '@ds-harness-remote/webrtc'
 import { normalizeSdpMLineIndex } from '@ds-harness-remote/protocol'
-import { isExternalNativeRtcDisabled, loadExternalNativeRtcFactory } from './native-rtc-helper.js'
+import type { SafeLogger } from './logging.js'
+import { externalNativeRtcFailureReason, isExternalNativeRtcDisabled, loadExternalNativeRtcFactory } from './native-rtc-helper.js'
 
 interface WeriftModule {
   RTCPeerConnection: new (config?: WeriftConfig) => WeriftPeerConnection
@@ -51,6 +53,7 @@ interface WeriftCandidatePair {
 }
 
 interface WeriftPeerConnection {
+  setConfiguration(config: WeriftConfig): void
   connectionState: string
   iceConnectionState: string
   iceGatheringState: string
@@ -146,15 +149,37 @@ interface NativeDataChannel {
 export async function loadNodeRtcFactory(options: WeriftFactoryOptions = {}): Promise<RtcPeerConnectionFactory | undefined> {
   const backend = process.env.DSH_REMOTE_WEBRTC_BACKEND?.trim().toLowerCase()
   const inProcess = backend === 'native-inprocess' && !isElectronRuntime()
-  const nativeFactory = backend === 'werift' || shouldUseWeriftForLinuxLibc(process.platform, linuxGlibcVersion())
+  const useWerift = backend === 'werift' || shouldUseWeriftForLinuxLibc(process.platform, linuxGlibcVersion())
+  const nativeFactory = useWerift
     ? undefined
     : inProcess
       ? await loadNativeRtcFactory().catch(() => undefined)
       : await loadExternalNativeRtcFactory().catch(() => undefined)
+  // Resolve once for the native SDP/trickle filter and any werift fallback.
+  // Avoid adding a route probe to native hosts without Hyper-V adapters.
+  if (options.preferredHostIpv4Candidates === undefined && options.routeTargets?.length
+    && (process.platform === 'win32' || options.interfaces !== undefined)
+    && Object.keys(options.interfaces ?? networkInterfaces()).some(name => HYPERV_SWITCH.test(name))) {
+    const preferredHostIpv4Candidates = await detectRouteHostIpv4Candidates(options.routeTargets, options.routeProbeTimeoutMs)
+    options = { ...options, preferredHostIpv4Candidates }
+  }
   const factory = nativeFactory === undefined
     ? await loadWeriftFactory(options)
     : inProcess ? nativeFactory : wrapNativeRuntimeFallbackFactory(nativeFactory, options)
+  if (!useWerift && !inProcess && nativeFactory === undefined && factory !== undefined) warnNativeFallback(options.logger)
   return factory === undefined ? undefined : wrapLocalCandidateFilterFactory(factory, options)
+}
+
+const warnedFallback = new WeakSet<SafeLogger>()
+
+function warnNativeFallback(logger?: SafeLogger): void {
+  if (logger === undefined || warnedFallback.has(logger)) return
+  warnedFallback.add(logger)
+  logger.warn('native WebRTC helper unavailable; falling back to werift', {
+    reason: externalNativeRtcFailureReason(),
+    platform: process.platform,
+    arch: process.arch,
+  })
 }
 
 export function shouldUseWeriftForLinuxLibc(platform: NodeJS.Platform, glibcVersion: string | undefined): boolean {
@@ -164,9 +189,19 @@ export function shouldUseWeriftForLinuxLibc(platform: NodeJS.Platform, glibcVers
 function linuxGlibcVersion(): string | undefined {
   if (process.platform !== 'linux') return undefined
   try {
-    const report = process.report.getReport() as { header?: { glibcVersionRuntime?: unknown } }
-    const version = report.header?.glibcVersionRuntime
-    return typeof version === 'string' ? version : undefined
+    const reporter = process.report
+    // Resolving active sockets in a diagnostic report can block the control
+    // handshake for seconds. Only the libc header is needed here.
+    if (!('excludeNetwork' in reporter) || typeof reporter.excludeNetwork !== 'boolean') return undefined
+    const previous = reporter.excludeNetwork
+    try {
+      reporter.excludeNetwork = true
+      const report = reporter.getReport() as { header?: { glibcVersionRuntime?: unknown } }
+      const version = report.header?.glibcVersionRuntime
+      return typeof version === 'string' ? version : undefined
+    } finally {
+      reporter.excludeNetwork = previous
+    }
   } catch { return undefined }
 }
 
@@ -275,6 +310,7 @@ export function wrapNativeRuntimeFallbackFactory(
   const warmFallback = (): Promise<RtcPeerConnectionFactory | undefined> => {
     pending ??= loadFallbackFactory().then(factory => {
       resolved = factory
+      if (factory !== undefined) warnNativeFallback(options.logger)
       return factory
     })
     return pending
@@ -493,92 +529,322 @@ class DeferredFallbackPeerConnection implements RtcPeerConnection {
 }
 
 export interface WeriftFactoryOptions {
+  logger?: SafeLogger
   interfaces?: NodeJS.Dict<NetworkInterfaceInfo[] | undefined>
   preferredHostIpv4Candidates?: readonly string[]
   routeTargets?: readonly string[]
   routeProbeTimeoutMs?: number
+  stunProbeTimeoutMs?: number
+}
+
+type WeriftPeerConfiguration = Parameters<RtcPeerConnectionFactory['create']>[0]
+
+const DEFAULT_STUN_PROBE_TIMEOUT_MS = 500
+const STUN_BINDING_REQUEST = 0x0001
+const STUN_BINDING_SUCCESS_RESPONSE = 0x0101
+const STUN_MAGIC_COOKIE = 0x2112_a442
+
+interface ParsedStunServer {
+  host: string
+  port: number
 }
 
 /** Synchronous factory for tests and callers that already resolved werift. */
 export function buildWeriftFactory(werift: WeriftModule, options: WeriftFactoryOptions = {}): RtcPeerConnectionFactory {
   return {
     create(configuration) {
-      const interfaces = options.interfaces ?? networkInterfaces()
-      const hostIpv4Candidates = detectHostIpv4Candidates(interfaces, options.preferredHostIpv4Candidates)
-      const hostIpv6Candidates = detectHostIpv6Candidates(interfaces)
-      const allowedHostAddresses = new Set([...hostIpv4Candidates, ...hostIpv6Candidates])
-      const raw = new werift.RTCPeerConnection({
-        iceServers: orderIceServersForWerift(configuration.iceServers ?? []) as RtcIceServer[],
-        iceTransportPolicy: configuration.iceTransportPolicy,
-        iceUseIpv4: true,
-        iceUseIpv6: hostIpv6Candidates.length > 0,
-        iceUseLinkLocalAddress: false,
-        ...(allowedHostAddresses.size === 0
-          ? {}
-          : {
-              iceAdditionalHostAddresses: [...allowedHostAddresses],
-              iceFilterCandidatePair: pair => {
-                const allowed = shouldUseCandidatePair(pair, allowedHostAddresses)
-                if (!allowed) {
-                  configuration.onDiagnostic?.({
-                    type: 'candidate-pair-filtered',
-                    localCandidate: summarizeWeriftCandidate(localCandidate(pair)),
-                    reason: 'local-host-not-allowed',
-                  })
-                }
-                return allowed
-              },
-            }),
-      })
-
-      let onIceCandidate: ((event: { candidate: RtcIceCandidateInit | null }) => void) | null = null
-      let onDataChannel: ((event: { channel: RtcDataChannel }) => void) | null = null
-      raw.onicecandidate = event => {
-        if (onIceCandidate === null) return
-        const candidate = event.candidate === undefined ? null : event.candidate.toJSON()
-        if (candidate !== null && !shouldAdvertiseCandidate(candidate, allowedHostAddresses)) {
-          configuration.onDiagnostic?.({
-            type: 'local-candidate-filtered',
-            candidate: summarizeIceCandidate(candidate),
-            reason: 'local-host-not-allowed',
-          })
-          return
-        }
-        onIceCandidate({ candidate })
-      }
-      raw.ondatachannel = event => {
-        if (onDataChannel === null) return
-        onDataChannel({ channel: adaptDataChannel(event.channel) })
-      }
-
-      const pc: RtcPeerConnection = {
-        get connectionState(): string { return raw.connectionState },
-        get iceConnectionState(): string { return raw.iceConnectionState },
-        get iceGatheringState(): string { return raw.iceGatheringState },
-        get signalingState(): string { return raw.signalingState },
-        set onconnectionstatechange(value) { raw.onconnectionstatechange = value },
-        get onconnectionstatechange() { return raw.onconnectionstatechange },
-        set oniceconnectionstatechange(value) { raw.oniceconnectionstatechange = value },
-        get oniceconnectionstatechange() { return raw.oniceconnectionstatechange },
-        set onicegatheringstatechange(value) { raw.onicegatheringstatechange = value },
-        get onicegatheringstatechange() { return raw.onicegatheringstatechange },
-        set onicecandidate(value) { onIceCandidate = value },
-        get onicecandidate() { return onIceCandidate },
-        set ondatachannel(value) { onDataChannel = value },
-        get ondatachannel() { return onDataChannel },
-        createDataChannel(label, options) {
-          return adaptDataChannel(raw.createDataChannel(label, { ordered: options?.ordered ?? true }))
-        },
-        createOffer() { return raw.createOffer() },
-        createAnswer() { return raw.createAnswer() },
-        setLocalDescription(description) { return raw.setLocalDescription(description).then(() => undefined) },
-        setRemoteDescription(description) { return raw.setRemoteDescription(description) },
-        addIceCandidate(candidate) { return raw.addIceCandidate(candidate) },
-        getStats() { return raw.getStats() },
-        close() { void raw.close().catch(() => undefined) },
-      }
-      return pc
+      const servers = weriftIceServers(orderIceServersForWerift(configuration.iceServers ?? []))
+      return buildWeriftPeerConnection(werift, servers, configuration, options)
     },
+  }
+}
+
+function buildWeriftPeerConnection(
+  werift: WeriftModule,
+  orderedIceServers: readonly RtcIceServer[],
+  configuration: WeriftPeerConfiguration,
+  options: WeriftFactoryOptions,
+): RtcPeerConnection {
+  const interfaces = options.interfaces ?? networkInterfaces()
+  const hostIpv4Candidates = detectHostIpv4Candidates(interfaces, options.preferredHostIpv4Candidates)
+  const hostIpv6Candidates = detectHostIpv6Candidates(interfaces)
+  const allowedHostAddresses = new Set([...hostIpv4Candidates, ...hostIpv6Candidates])
+  const raw = new werift.RTCPeerConnection({
+    iceServers: [...orderedIceServers] as RtcIceServer[],
+    iceTransportPolicy: configuration.iceTransportPolicy,
+    iceUseIpv4: true,
+    iceUseIpv6: hostIpv6Candidates.length > 0,
+    iceUseLinkLocalAddress: false,
+    ...(allowedHostAddresses.size === 0
+      ? {}
+      : {
+          iceAdditionalHostAddresses: [...allowedHostAddresses],
+          iceFilterCandidatePair: pair => {
+            const allowed = shouldUseCandidatePair(pair, allowedHostAddresses)
+            if (!allowed) {
+              configuration.onDiagnostic?.({
+                type: 'candidate-pair-filtered',
+                localCandidate: summarizeWeriftCandidate(localCandidate(pair)),
+                reason: 'local-host-not-allowed',
+              })
+            }
+            return allowed
+          },
+        }),
+  })
+
+  const stunUrlCount = collectProbeableStunUrls(orderedIceServers).length
+  // werift accepts ICE server changes up to the first local description.
+  // Overlap the probe with SDP creation and remote description processing.
+  const probe = configuration.iceTransportPolicy !== 'relay' && stunUrlCount > 1 ? new AbortController() : undefined
+  const selection = probe && resolveWeriftStunIceServers(orderedIceServers, {
+    timeoutMs: options.stunProbeTimeoutMs,
+    logger: options.logger,
+    signal: probe.signal,
+  }).then(iceServers => {
+    if (!probe.signal.aborted) raw.setConfiguration({ iceServers })
+  }).catch(() => {
+    if (!probe.signal.aborted) options.logger?.warn('STUN selection failed; keeping configured order', { stunUrlCount })
+  })
+  let sawReflexiveCandidate = false
+  let warnedNoReflexiveCandidate = false
+  let onIceCandidate: ((event: { candidate: RtcIceCandidateInit | null }) => void) | null = null
+  let onIceGatheringStateChange: (() => void) | null = null
+  let onDataChannel: ((event: { channel: RtcDataChannel }) => void) | null = null
+  raw.onicecandidate = event => {
+    const candidate = event.candidate === undefined ? null : event.candidate.toJSON()
+    if (candidate !== null && summarizeIceCandidate(candidate).candidateType === 'srflx') {
+      sawReflexiveCandidate = true
+    }
+    if (onIceCandidate === null) return
+    if (candidate !== null && !shouldAdvertiseCandidate(candidate, allowedHostAddresses)) {
+      configuration.onDiagnostic?.({
+        type: 'local-candidate-filtered',
+        candidate: summarizeIceCandidate(candidate),
+        reason: 'local-host-not-allowed',
+      })
+      return
+    }
+    onIceCandidate({ candidate })
+  }
+  raw.onicegatheringstatechange = () => {
+    if (raw.iceGatheringState === 'complete' && stunUrlCount > 0
+      && configuration.iceTransportPolicy !== 'relay'
+      && !sawReflexiveCandidate && !warnedNoReflexiveCandidate) {
+      warnedNoReflexiveCandidate = true
+      options.logger?.warn('STUN configured but no srflx ICE candidate gathered', {
+        stunUrlCount,
+      })
+    }
+    onIceGatheringStateChange?.()
+  }
+  raw.ondatachannel = event => {
+    if (onDataChannel === null) return
+    onDataChannel({ channel: adaptDataChannel(event.channel) })
+  }
+
+  return {
+    get connectionState(): string { return raw.connectionState },
+    get iceConnectionState(): string { return raw.iceConnectionState },
+    get iceGatheringState(): string { return raw.iceGatheringState },
+    get signalingState(): string { return raw.signalingState },
+    set onconnectionstatechange(value) { raw.onconnectionstatechange = value },
+    get onconnectionstatechange() { return raw.onconnectionstatechange },
+    set oniceconnectionstatechange(value) { raw.oniceconnectionstatechange = value },
+    get oniceconnectionstatechange() { return raw.oniceconnectionstatechange },
+    set onicegatheringstatechange(value) { onIceGatheringStateChange = value },
+    get onicegatheringstatechange() { return onIceGatheringStateChange },
+    set onicecandidate(value) { onIceCandidate = value },
+    get onicecandidate() { return onIceCandidate },
+    set ondatachannel(value) { onDataChannel = value },
+    get ondatachannel() { return onDataChannel },
+    createDataChannel(label, options) {
+      return adaptDataChannel(raw.createDataChannel(label, { ordered: options?.ordered ?? true }))
+    },
+    createOffer() { return raw.createOffer() },
+    createAnswer() { return raw.createAnswer() },
+    async setLocalDescription(description) {
+      if (selection) await selection
+      if (probe?.signal.aborted) throw new Error('Peer connection closed')
+      await raw.setLocalDescription(description)
+    },
+    setRemoteDescription(description) { return raw.setRemoteDescription(description) },
+    addIceCandidate(candidate) { return raw.addIceCandidate(candidate) },
+    getStats() { return raw.getStats() },
+    close() {
+      probe?.abort()
+      void raw.close().catch(() => undefined)
+    },
+  }
+}
+
+function parseStunServerUrl(url: string): ParsedStunServer | undefined {
+  const matched = /^stun:(?:\/\/)?([^\s:/?#\[\]]+)(?::(\d+))?(?:\?(.*))?$/i.exec(url.trim())
+  if (!matched) return undefined
+  const [, host, rawPort, query] = matched
+  for (const [key, value] of new URLSearchParams(query)) {
+    if (key.toLowerCase() === 'transport' && value.toLowerCase() !== 'udp') return undefined
+  }
+  const port = rawPort === undefined ? 3478 : Number(rawPort)
+  return isValidPort(port) ? { host: host!, port } : undefined
+}
+
+function isValidPort(port: number): boolean {
+  return Number.isSafeInteger(port) && port > 0 && port <= 65_535
+}
+
+export function collectProbeableStunUrls(iceServers: readonly RtcIceServer[]): string[] {
+  const urls: string[] = []
+  const seen = new Set<string>()
+  for (const server of iceServers) {
+    const list = Array.isArray(server.urls) ? server.urls : [server.urls]
+    for (const url of list) {
+      const trimmed = url.trim()
+      const parsed = parseStunServerUrl(trimmed)
+      if (seen.has(trimmed) || parsed === undefined) continue
+      seen.add(trimmed)
+      urls.push(trimmed)
+    }
+  }
+  return urls
+}
+
+// werift gathers srflx only on IPv4 sockets and treats stuns: as plain UDP.
+// Do not downgrade secure endpoints or change TURN or IPv6 host candidates.
+function weriftIceServers(iceServers: readonly RtcIceServer[]): RtcIceServer[] {
+  const result: RtcIceServer[] = []
+  for (const server of iceServers) {
+    const source = Array.isArray(server.urls) ? server.urls : [server.urls]
+    const urls = source.filter(url => {
+      if (!/^stuns?:/i.test(url.trim())) return true
+      return parseStunServerUrl(url) !== undefined
+    })
+    if (urls.length === 0) continue
+    result.push({ ...server, urls: Array.isArray(server.urls) ? urls : urls[0]! })
+  }
+  return result
+}
+
+export async function resolveWeriftStunIceServers(
+  iceServers: readonly RtcIceServer[],
+  options: { timeoutMs?: number; logger?: SafeLogger; signal?: AbortSignal } = {},
+): Promise<RtcIceServer[]> {
+  const usableIceServers = weriftIceServers(iceServers)
+  const stunUrls = collectProbeableStunUrls(usableIceServers)
+  if (stunUrls.length <= 1) return usableIceServers
+  const { parseMessage } = await import('werift')
+  const reachable = await firstReachableStunUrl(parseMessage, stunUrls, options.timeoutMs ?? DEFAULT_STUN_PROBE_TIMEOUT_MS, options.signal)
+  if (options.signal?.aborted) return usableIceServers
+  if (reachable === undefined) {
+    options.logger?.warn('no configured STUN server responded; keeping configured order', { stunUrlCount: stunUrls.length })
+    return usableIceServers
+  }
+  return prioritizeStunUrl(usableIceServers, reachable)
+}
+
+function prioritizeStunUrl(iceServers: readonly RtcIceServer[], targetUrl: string): RtcIceServer[] {
+  const result: RtcIceServer[] = []
+  let placed = false
+  for (const server of iceServers) {
+    const source = Array.isArray(server.urls) ? server.urls : [server.urls]
+    if (!source.some(url => parseStunServerUrl(url) !== undefined)) {
+      result.push({ ...server, urls: Array.isArray(server.urls) ? [...source] : server.urls })
+      continue
+    }
+    const remaining = source.filter(url => url.trim() !== targetUrl)
+    const target = source.find(url => url.trim() === targetUrl)
+    const urls = placed ? remaining : [target ?? targetUrl, ...remaining]
+    if (!placed) placed = true
+    if (urls.length === 0) continue
+    result.push({ ...server, urls })
+  }
+  return result
+}
+
+type ParseStunMessage = typeof import('werift').parseMessage
+
+function firstReachableStunUrl(
+  parseMessage: ParseStunMessage,
+  urls: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (signal?.aborted) return Promise.resolve(undefined)
+  const candidates = urls
+    .map(url => ({ url, address: parseStunServerUrl(url) }))
+    .filter((entry): entry is { url: string; address: ParsedStunServer } => entry.address !== undefined)
+  if (candidates.length === 0) return Promise.resolve(undefined)
+  return new Promise(resolve => {
+    let pending = candidates.length
+    let settled = false
+    const cancels: Array<() => void> = []
+    let onAbort: (() => void) | undefined
+    const settle = (url: string | undefined) => {
+      if (settled) return
+      settled = true
+      if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
+      for (const cancel of cancels) cancel()
+      resolve(url)
+    }
+    onAbort = () => settle(undefined)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    for (const { url, address } of candidates) {
+      cancels.push(startStunProbe(parseMessage, address, timeoutMs, reachable => {
+        if (settled) return
+        if (reachable) settle(url)
+        else if (--pending === 0) settle(undefined)
+      }))
+    }
+  })
+}
+
+function startStunProbe(
+  parseMessage: ParseStunMessage,
+  address: ParsedStunServer,
+  timeoutMs: number,
+  onResult: (reachable: boolean) => void,
+): () => void {
+  const socket = createSocket('udp4')
+  const transactionId = randomBytes(12)
+  const request = Buffer.alloc(20)
+  request.writeUInt16BE(STUN_BINDING_REQUEST, 0)
+  request.writeUInt16BE(0, 2)
+  request.writeUInt32BE(STUN_MAGIC_COOKIE, 4)
+  transactionId.copy(request, 8)
+  let settled = false
+  const cleanup = () => {
+    clearTimeout(timer)
+    socket.removeAllListeners()
+    socket.on('error', () => undefined)
+    try { socket.close() } catch { /* already closed */ }
+  }
+  const finish = (reachable: boolean) => {
+    if (settled) return
+    settled = true
+    cleanup()
+    onResult(reachable)
+  }
+  const timer = setTimeout(() => finish(false), timeoutMs)
+  timer.unref?.()
+  socket.once('error', () => finish(false))
+  socket.on('message', message => {
+    if (message.length < 20 || message.readUInt16BE(0) !== STUN_BINDING_SUCCESS_RESPONSE) return
+    if (message.readUInt32BE(4) !== STUN_MAGIC_COOKIE || !message.subarray(8, 20).equals(transactionId)) return
+    const mapped: unknown = parseMessage(message)?.getAttributeValue('XOR-MAPPED-ADDRESS')
+    if (Array.isArray(mapped) && isIPv4(mapped[0]) && mapped[0] !== '0.0.0.0' && isValidPort(mapped[1])) finish(true)
+  })
+  try {
+    socket.connect(address.port, address.host, () => {
+      if (!settled) socket.send(request, error => { if (error) finish(false) })
+    })
+  } catch {
+    finish(false)
+  }
+  socket.unref?.()
+  return () => {
+    if (settled) return
+    settled = true
+    cleanup()
   }
 }
 
@@ -691,12 +957,12 @@ export function detectHostIpv4Candidates(
   const routePreference = new Map(preferredHostIpv4Candidates.map((ip, index) => [ip, 10_000 - index]))
   for (const [name, addresses = []] of Object.entries(interfaces)) {
     const tailscale = isTailscaleInterface(name, addresses)
-    const interfaceScore = tailscale ? 0 : physicalInterfaceScore(name)
-    if (interfaceScore === undefined) continue
     for (const address of addresses) {
       if (address.internal || !isIpv4Family(address.family)) continue
       const ip = address.address
       if (!isUsableIpv4(ip)) continue
+      const interfaceScore = tailscale ? 0 : physicalInterfaceScore(name, routePreference.has(ip))
+      if (interfaceScore === undefined) continue
       if (tailscale ? !isCgnat(ip) : isCgnat(ip)) continue
       candidates.push({
         name,
@@ -767,11 +1033,14 @@ function shouldUseLocalCandidate(candidate: WeriftCandidate, allowedHostAddresse
  */
 export function wrapLocalCandidateFilterFactory(
   factory: RtcPeerConnectionFactory,
-  options: Pick<WeriftFactoryOptions, 'interfaces'> = {},
+  options: Pick<WeriftFactoryOptions, 'interfaces' | 'preferredHostIpv4Candidates'> = {},
 ): RtcPeerConnectionFactory {
   return {
     create(configuration) {
-      const blockedHostAddresses = detectBlockedHostAddresses(options.interfaces ?? networkInterfaces())
+      const blockedHostAddresses = detectBlockedHostAddresses(
+        options.interfaces ?? networkInterfaces(),
+        options.preferredHostIpv4Candidates,
+      )
       const raw = factory.create(configuration)
       let onIceCandidate: ((event: { candidate: RtcIceCandidateInit | null }) => void) | null = null
 
@@ -860,12 +1129,12 @@ export function wrapLocalCandidateFilterFactory(
 
 export function detectBlockedHostAddresses(
   interfaces: NodeJS.Dict<NetworkInterfaceInfo[] | undefined>,
+  preferredHostIpv4Candidates: readonly string[] = [],
 ): Set<string> {
   const allowed = new Set<string>()
   const blocked = new Set<string>()
   for (const [name, addresses = []] of Object.entries(interfaces)) {
     const tailscale = isTailscaleInterface(name, addresses)
-    const physical = physicalInterfaceScore(name) !== undefined
     for (const { address, internal } of addresses) {
       if (internal) continue
       const normalized = normalizeHostAddress(address)
@@ -878,7 +1147,7 @@ export function detectBlockedHostAddresses(
         }
         continue
       }
-      if (physical) {
+      if (physicalInterfaceScore(name, preferredHostIpv4Candidates.includes(address)) !== undefined) {
         if (!isBenchmarkHostAddress(normalized)) allowed.add(normalized)
         continue
       }
@@ -1013,9 +1282,20 @@ function parseIceCandidate(candidate: RtcIceCandidateInit): WeriftCandidate | un
   }
 }
 
-function physicalInterfaceScore(name: string): number | undefined {
+const VIRTUAL_INTERFACE_PATTERN = /^(utun|tun|tap|ppp|bridge|awdl|llw|gif|stf|anpi|ap\d|vmnet|docker|br-|vboxnet|lo|flclash|mihomo|clash|meta|sing-?box|tailscale|zerotier|zt[0-9a-f]|wg\d|wintun|proton|surge)/
+const HYPERV_SWITCH = /^vEthernet \((.+)\)$/i
+const HYPERV_INTERNAL_SWITCH = /^(?:wsl|default switch|nat|internal|private)\b/i
+
+function physicalInterfaceScore(name: string, routed = false): number | undefined {
   const value = name.toLowerCase()
-  if (/^(utun|tun|tap|ppp|bridge|awdl|llw|gif|stf|anpi|ap\d|vmnet|veth|docker|br-|vboxnet|lo|flclash|mihomo|clash|meta|sing-?box|tailscale|zerotier|zt[0-9a-f]|wg\d|wintun|proton|surge)/.test(value)) {
+  if (value.startsWith('veth')) {
+    // Linux veth pairs and internal switches are never uplinks. A custom
+    // Hyper-V name alone cannot tell us which address carries the route.
+    const switchName = HYPERV_SWITCH.exec(value)?.[1]?.trim()
+    if (!switchName || HYPERV_INTERNAL_SWITCH.test(switchName)) return undefined
+    if (switchName !== 'external switch' && !routed) return undefined
+  }
+  if (VIRTUAL_INTERFACE_PATTERN.test(value)) {
     return undefined
   }
   if (/^(eth|eno|ens|enp)/.test(value)) return 500

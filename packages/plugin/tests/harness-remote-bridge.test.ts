@@ -402,6 +402,72 @@ describe('HarnessRemoteBridge', () => {
     } }))))
   })
 
+  it('keeps blocking deadline and read-only Computer Use endpoints on their declared carriers', async () => {
+    const dispatch = vi.fn(async () => ({ ok: true as const, value: true }))
+    const open = vi.fn(async () => (async function* () { yield { held: true } })())
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch, open }), vi.fn(async () => undefined))
+    const deadline = { agentId: 'a', id: 't' }
+    const cases = [
+      ['userQuestions/watchTimeout', deadline, 'stream'],
+      ['userQuestions/holdTimeout', deadline, 'call'],
+      ['cuaAccess/sessionApps', { sessionId: 'a' }, 'stream'],
+      ['cuaAccess/sessionAppIcon', { sessionId: 'a', id: 'app' }, 'call'],
+      ['cuaAccess/previewAvailable', {}, 'call'],
+      ['cuaAccess/animationsAvailable', {}, 'call'],
+      ['cuaAccess/requestPermission', {}, 'deny'],
+      ['cuaAccess/setSystemInputBlocked', { blocked: false }, 'deny'],
+      ['cuaAccess/enablePersistentPtc', {}, 'deny'],
+      ['appCast/open', {}, 'deny'],
+    ] as const
+    await runScenarios(cases.map(([endpoint, args, mode]) => ({ name: endpoint, run: async () => {
+      dispatch.mockClear()
+      open.mockClear()
+      const payload = { args }
+      const call = bridge.call({ endpoint, payload })
+      if (mode === 'call') {
+        await expect(call).resolves.toMatchObject({ ok: true })
+        expect(dispatch).toHaveBeenCalledWith(endpoint, payload, expect.any(AbortSignal))
+      } else {
+        await expect(call).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+        expect(dispatch).not.toHaveBeenCalled()
+      }
+      const stream = bridge.openStream({ streamId: endpoint, endpoint, payload })
+      if (mode === 'stream') {
+        await expect(stream).resolves.toMatchObject({ opened: true })
+        expect(open).toHaveBeenCalledWith(endpoint, payload, expect.any(AbortSignal))
+      } else {
+        await expect(stream).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+        expect(open).not.toHaveBeenCalled()
+      }
+    } })))
+    await bridge.closeAll()
+  })
+
+  it('delegates session-wide CUA grants to local owners and still forwards the timed introduction', async () => {
+    const dispatch = vi.fn(async () => ({ ok: true as const }))
+    const open = async () => (async function* () {
+      yield { type: 'ready', clientId: 'owner' }
+      for (const id of ['cua-app-access', 'cua-system-input', 'cua-first-use']) {
+        yield { type: 'waterfall', event: 'user-questions/request', eventId: id, agentId: 's',
+          request: { questions: [{ id }], timeout: { id: 'deadline' } } }
+      }
+    })()
+    const publish = vi.fn(async () => undefined)
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch, open }), publish)
+    await bridge.openStream({ streamId: 'events', endpoint: '$events', payload: { args: {} } })
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledWith('harness.remote.stream.closed', { streamId: 'events', reason: 'completed' }))
+    expect(dispatch).toHaveBeenCalledTimes(2)
+    for (const eventId of ['cua-app-access', 'cua-system-input']) {
+      expect(dispatch).toHaveBeenCalledWith('$events/result', {
+        args: { clientId: 'owner', eventId, outcome: { kind: 'next' } },
+      }, expect.any(AbortSignal))
+    }
+    expect(publish).toHaveBeenCalledTimes(3)
+    expect(publish).toHaveBeenNthCalledWith(2, 'harness.remote.frame', expect.objectContaining({
+      value: expect.objectContaining({ eventId: 'cua-first-use' }),
+    }))
+  })
+
   it('forwards the DSH 0.3 device and subagent endpoints with strict call-vs-stream separation', async () => {
     const dispatch = vi.fn(async () => ({ ok: true as const, value: { accepted: true } }))
     const open = vi.fn(async () => (async function* () { yield { recognition: 'recognized' } })())
@@ -1481,6 +1547,36 @@ describe('HarnessRemoteBridge', () => {
     const businessBridge = new HarnessRemoteBridge(withFailureCode(businessDispatch), vi.fn(async () => undefined))
     await expect(businessBridge.call({ endpoint: 'models/catalog', payload: { args: {} } })).resolves.toBe(business)
     expect(businessDispatch).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves history cuts across the removal of session/page and never retries queue mutations', async () => {
+    const payload = { args: { request: { address: { kind: 'session', sessionId: 's' }, throughSeq: 90, beforeSeq: 50, maxMessages: 10 } } }
+    const page = { ok: true as const, value: { cursor: 90, records: [], hasMore: true } }
+    const missing = { ok: false as const, error: { code: 'gateway/invocation-unavailable', message: 'missing', details: {} } }
+    const denied = { ok: false as const, error: { ...missing.error, code: 'gateway/forbidden' } }
+    await runScenarios([
+      { version: '0.3.0-rc.4', calls: ['session/page'], result: page },
+      { version: 'dsh-v0.4.0-alpha.1', calls: ['session/events'], result: page },
+      { version: '0.4.0', calls: ['session/events'], result: denied },
+      { version: undefined, calls: ['session/page', 'session/events'], result: page },
+      { version: undefined, calls: ['session/page'], result: denied },
+    ].map(({ version, calls, result }) => ({
+      name: `${version} ${calls.join(',')}`,
+      run: async () => {
+        const dispatch = vi.fn<LocalTypertGateway['dispatch']>(async endpoint =>
+          calls.length === 2 && endpoint === 'session/page' ? missing : result)
+        const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(), undefined, version)
+        await expect(bridge.call({ endpoint: 'session/page', payload })).resolves.toEqual(result)
+        expect(dispatch.mock.calls).toEqual(calls.map(endpoint => [endpoint, payload, expect.any(AbortSignal)]))
+      },
+    })))
+    const dispatch = vi.fn(async () => missing)
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(), undefined, '0.4.0-alpha.1')
+    const resume = { endpoint: 'session/resumeQueue', payload: { args: { request: { sessionId: 's' } } } }
+    await expect(bridge.call(resume)).resolves.toEqual(missing)
+    await expect(bridge.openStream({ ...resume, streamId: 'queue' })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    expect(dispatch).toHaveBeenCalledWith(resume.endpoint, resume.payload, expect.any(AbortSignal))
   })
 
   it('sends default-model initialization once to the native endpoint for the Host version', async () => {
@@ -2732,6 +2828,18 @@ describe('HarnessRemoteBridge 0.2.2 attachment reference recovery', () => {
     expect(dispatch.mock.calls.some(([method]) => method === 'session/events')).toBe(true)
   })
 
+  it('recovers an older attachment from 0.4 events using the earliest record as the exclusive boundary', async () => {
+    const dispatch = vi.fn<LocalTypertGateway['dispatch']>()
+      .mockResolvedValueOnce({ ok: true, value: { cursor: 30, records: [{ event: { seq: 12 } }], hasMore: true } })
+      .mockResolvedValueOnce({ ok: true, value: { records: [{ event: { seq: 3, data: { content: [{ type: 'image', attachment: reference }] } } }] } })
+      .mockResolvedValueOnce({ ok: true })
+    const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(), undefined, '0.4.0-alpha.1')
+    await bridge.call({ endpoint: 'session/attachment', payload: { args: { request: { sessionId: 's1', attachmentId: 'a1' } } } })
+    expect(dispatch.mock.calls.map(([endpoint]) => endpoint)).toEqual(['session/events', 'session/events', 'session/attachment'])
+    expect(dispatch.mock.calls[1]?.[1]).toMatchObject({ args: { request: { beforeSeq: 12 } } })
+    expect(dispatch.mock.calls[2]?.[1]).toMatchObject({ args: { request: { attachment: reference } } })
+  })
+
   it('keeps the id-only request unchanged when no persisted reference is found', async () => {
     const dispatch = vi.fn(async (_method: string, _payload: unknown) => ({ ok: true as const, value: { attachment: reference, data: '' } }))
     const bridge = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn(), undefined, '0.2.2')
@@ -3384,6 +3492,7 @@ describe('HarnessRemoteBridge strict Typert envelope validation', () => {
       { name: 'missing ns', payload: { args: { patch: {} } }, code: 'INVALID_MESSAGE' },
       { name: 'empty ns', payload: { args: { ns: '', patch: {} } }, code: 'INVALID_MESSAGE' },
       { name: 'direct ds-harness-remote ns', payload: { args: { ns: 'ds-harness-remote', patch: {} } }, code: 'PERMISSION_DENIED' },
+      { name: 'direct ds-remote ns', payload: { args: { ns: 'ds-remote', ops: [] } }, code: 'PERMISSION_DENIED' },
       { name: 'direct dsh-remote ns', payload: { args: { ns: 'dsh-remote', ops: [] } }, code: 'PERMISSION_DENIED' },
     ]
     await runScenarios(endpoints.flatMap(endpoint => cases.map(({ name, payload, code }) => ({
@@ -3720,6 +3829,59 @@ describe('HarnessRemoteBridge strict Typert envelope validation', () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it('allows Host-configured additional third-party unary endpoints without widening streams or reserved namespaces', async () => {
+    const dispatch = vi.fn(async (method: string) => ({ ok: true as const, value: { method } }))
+    let additional: ReadonlySet<string> = new Set(['usageMonitor/getSettings'])
+    const bridge = new HarnessRemoteBridge(
+      gateway({ dispatch }),
+      vi.fn(async () => undefined),
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      () => additional,
+      'custom-remote-profile',
+    )
+    await expect(bridge.call({ endpoint: 'usageMonitor/getSettings', payload: { args: { id: 1 } } }))
+      .resolves.toEqual({ ok: true, value: { method: 'usageMonitor/getSettings' } })
+    expect(dispatch).toHaveBeenCalledWith('usageMonitor/getSettings', { args: { id: 1 } }, expect.any(AbortSignal))
+    await expect(bridge.call({ endpoint: 'usageMonitor/other', payload: { args: {} } }))
+      .rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    await expect(bridge.openStream({ streamId: 'additional', endpoint: 'usageMonitor/getSettings', payload: { args: {} } }))
+      .rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    const transferId = '00000000-0000-4000-8000-0000000000e1'
+    const transferBytes = new TextEncoder().encode(JSON.stringify({
+      endpoint: 'usageMonitor/getSettings',
+      payload: { args: {} },
+    }))
+    bridge.openTransfer({ transferId, totalBytes: transferBytes.byteLength, totalChunks: 1 })
+    bridge.appendTransfer({ transferId, index: 0, data: Buffer.from(transferBytes).toString('base64') })
+    await expect(bridge.commitTransfer({ transferId })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    await expect(bridge.call({ endpoint: 'usageMonitor/getSettings', payload: { args: {}, peer: {} } }))
+      .rejects.toMatchObject({ code: 'INVALID_MESSAGE' })
+    // A hand-edited reserved endpoint stays rejected even if it reaches the getter.
+    additional = new Set(['settings/unknown', 'session/unknown', 'dynamicCordisRunner/getClientCode', 'account/login', 'pluginMarket/install'])
+    for (const endpoint of ['usageMonitor/getSettings', 'dynamicCordisRunner/getClientCode', 'account/login', 'pluginMarket/install']) {
+      await expect(bridge.call({ endpoint, payload: { args: {} } })).rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    }
+    for (const endpoint of ['settings/update', 'settings/replace', 'settings/mutate']) {
+      await expect(bridge.call({ endpoint, payload: { args: { ns: 'custom-remote-profile', patch: { remoteRpcAllowlist: ['other/run'] } } } }))
+        .rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    }
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    await expect(bridge.call({ endpoint: 'settings/unknown', payload: { args: { ns: 'other' } } }))
+      .rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    await expect(bridge.call({ endpoint: 'session/unknown', payload: { args: {} } }))
+      .rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
+    // Existing connections observe new Host-local entries without reconnecting.
+    additional = new Set(['usageMonitor/getSettings', 'usageMonitor/getUsage'])
+    await expect(bridge.call({ endpoint: 'usageMonitor/getUsage', payload: { args: {} } }))
+      .resolves.toEqual({ ok: true, value: { method: 'usageMonitor/getUsage' } })
+    // Without a Host-local allowlist the same third-party endpoint stays closed.
+    const closed = new HarnessRemoteBridge(gateway({ dispatch }), vi.fn())
+    await expect(closed.call({ endpoint: 'usageMonitor/getSettings', payload: { args: {} } }))
+      .rejects.toMatchObject({ code: 'METHOD_NOT_ALLOWED' })
   })
 })
 
