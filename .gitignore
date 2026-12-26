@@ -13,6 +13,7 @@ packages/plugin/dist/*
 .turbo/
 .vite/
 .local/
+.workbuddy-ai/
 # External checkouts fetched locally / by CI (renderer bundle source)
 .deps/
 artifacts/
