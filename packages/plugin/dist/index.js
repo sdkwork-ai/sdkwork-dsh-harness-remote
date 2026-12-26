@@ -60997,6 +60997,7 @@ var controlFrameTypes = [
   "transport.selected",
   "connection.lease.request",
   "agent-share.lease",
+  "agent-share.closed",
   "connection.lease.ack",
   "connection.lease.close",
   "host.attention.signal",
@@ -61135,6 +61136,7 @@ var errorCodes = [
   "FULL_RESYNC_REQUIRED",
   "INTERNAL_ERROR"
 ];
+var AGENT_SHARE_CLOSE_CAPABILITY = "agent-share.close.v1";
 var AGENT_SHARE_CAPABILITY = "agent-share-v1";
 var AGENT_SHARE_SCOPE = "dsh-agent-share/sshDevice";
 var selectedTransports = ["lan", "p2p", "turn", "relay"];
@@ -61359,6 +61361,10 @@ var MAX_CAPABILITY_ENTRIES = MAX_REMOTE_CAPABILITY_ENTRIES;
 var MAX_WORKSPACE_TYPE_ENTRIES = MAX_REMOTE_WORKSPACE_TYPE_ENTRIES;
 var MAX_PREFERRED_TRANSPORT_ENTRIES = selectedTransports.length;
 var helloPayloadSchema = external_exports.object({
+  share: external_exports.object({
+    grantId: external_exports.string().min(1),
+    hostDeviceId: external_exports.string().min(1)
+  }).strict().optional(),
   recoveryTickets: external_exports.array(external_exports.string().min(1).max(4096)).max(64).optional(),
   role: external_exports.enum(["host", "client"]),
   deviceId: external_exports.string().min(1),
@@ -61367,7 +61373,7 @@ var helloPayloadSchema = external_exports.object({
   capabilities: external_exports.array(external_exports.unknown()).max(MAX_CAPABILITY_ENTRIES).pipe(external_exports.array(external_exports.string().min(1)).refine(uniqueStrings)),
   clientVersion: external_exports.string().optional(),
   harnessVersion: external_exports.string().optional()
-});
+}).refine((hello) => !hello.share || hello.role === "client" && hello.capabilities.includes(AGENT_SHARE_CAPABILITY) && !hello.recoveryTickets?.length, "Sharing requires a dedicated agent-share client");
 var helloAckPayloadSchema = external_exports.object({
   protocol: external_exports.literal(PROTOCOL_VERSION),
   serverVersion: external_exports.string().min(1),
@@ -61404,6 +61410,7 @@ function parseRemoteWorkspaceTypes(value) {
   return types22;
 }
 var grantIdSchema = external_exports.string().min(1).max(256).refine((value) => value === value.trim());
+var agentShareClosedSchema = external_exports.object({ connectionId: external_exports.string().min(1).max(128) });
 var agentShareLeaseSchema = external_exports.object({
   connectionId: external_exports.string().min(1),
   grantId: grantIdSchema,
@@ -61516,6 +61523,7 @@ var controlFramePayloadSchemas = {
   "transport.selected": transportSelectedPayloadSchema,
   "connection.lease.request": connectionLeaseRequestSchema,
   "agent-share.lease": agentShareLeaseSchema,
+  "agent-share.closed": agentShareClosedSchema,
   "connection.lease.ack": connectionLeaseAckSchema,
   "connection.lease.close": external_exports.object({ connectionId: external_exports.string().min(1).max(128) }),
   "host.attention.signal": hostAttentionSignalPayloadSchema,
@@ -76053,10 +76061,10 @@ var AdaptiveTransport = class extends BaseTransport {
     await new Promise((resolve13, reject) => {
       this.readyResolve = resolve13;
       this.readyReject = reject;
-      const onAbort = () => this.failConnection(new Error("Adaptive connection was aborted"));
+      const onAbort = () => this.endConnection(new Error("Adaptive connection was aborted"));
       this.options.signal?.addEventListener("abort", onAbort, { once: true });
       this.removeAbort = () => this.options.signal?.removeEventListener("abort", onAbort);
-      this.handshakeTimer = setTimeout(() => this.failConnection(Object.assign(new Error("Adaptive control handshake timed out"), { code: "TRANSPORT_SETUP_FAILED" })), this.options.handshakeTimeoutMs ?? 15e3);
+      this.handshakeTimer = setTimeout(() => this.endConnection(Object.assign(new Error("Adaptive control handshake timed out"), { code: "TRANSPORT_SETUP_FAILED" })), this.options.handshakeTimeoutMs ?? 15e3);
       const socket = this.socket;
       socket.onmessage = (event2) => {
         if (this.socket === socket)
@@ -76070,7 +76078,10 @@ var AdaptiveTransport = class extends BaseTransport {
           deviceId: this.options.deviceId,
           accessToken: this.options.accessToken,
           protocols: [PROTOCOL_VERSION],
-          capabilities: this.offered
+          capabilities: this.offered,
+          ...this.options.grantId === void 0 ? {} : {
+            share: { grantId: this.options.grantId, hostDeviceId: this.options.targetDeviceId }
+          }
         });
       };
       socket.onerror = () => {
@@ -76193,7 +76204,7 @@ var AdaptiveTransport = class extends BaseTransport {
     return () => this.sequencedHandlers.delete(cb);
   }
   async close() {
-    this.failConnection(new Error("Adaptive transport closed"));
+    this.endConnection();
   }
   getStats() {
     const webrtcConnected = this.dataMode === "webrtc" && this.rtc?.getStats().connected === true;
@@ -76292,7 +76303,7 @@ var AdaptiveTransport = class extends BaseTransport {
         this.clearHandshake();
         void this.negotiate(lifetime2.signal).catch((error62) => {
           if (this.lifetime === lifetime2)
-            this.failConnection(error62 instanceof Error ? error62 : new Error("Adaptive transport negotiation failed"));
+            this.endConnection(error62 instanceof Error ? error62 : new Error("Adaptive transport negotiation failed"));
         });
         return;
       }
@@ -76307,7 +76318,7 @@ var AdaptiveTransport = class extends BaseTransport {
         const message = typeof payload.message === "string" ? payload.message : "Server rejected the connection";
         const failure5 = Object.assign(new Error(message), { code: payload.code, retryable: payload.retryable });
         const code = errorCodeSchema.safeParse(payload.code);
-        this.failConnection(failure5, {
+        this.endConnection(failure5, {
           reason: payload.retryable === true ? "control-error" : "invalid-control-frame",
           ...code.success ? { errorCode: code.data } : {}
         });
@@ -76354,7 +76365,7 @@ var AdaptiveTransport = class extends BaseTransport {
       if (!("code" in failure5))
         Object.assign(failure5, { code: "INVALID_MESSAGE" });
       const code = errorCodeSchema.safeParse(failure5.code);
-      this.failConnection(failure5, { reason: "invalid-control-frame", ...code.success ? { errorCode: code.data } : {} });
+      this.endConnection(failure5, { reason: "invalid-control-frame", ...code.success ? { errorCode: code.data } : {} });
     }
   }
   handleRelay(payload) {
@@ -76406,7 +76417,7 @@ var AdaptiveTransport = class extends BaseTransport {
           const reject = this.readyReject;
           this.readyReject = void 0;
           this.probeResult = "miss";
-          this.failConnection(new Error("LAN probe missed"), void 0, true);
+          this.endConnection(new Error("LAN probe missed"), void 0, true);
           void this.dial(false).then(resolve13, reject);
           return;
         }
@@ -76516,7 +76527,7 @@ var AdaptiveTransport = class extends BaseTransport {
     rtc.onClose(() => {
       if (this.rtc === rtc && this.dataMode === "webrtc") {
         const transport = this.selected;
-        this.failConnection(new Error("Active WebRTC channel closed"), {
+        this.endConnection(new Error("Active WebRTC channel closed"), {
           reason: "webrtc-closed",
           ...transport === "lan" || transport === "p2p" || transport === "turn" ? { transport } : {}
         });
@@ -76558,7 +76569,7 @@ var AdaptiveTransport = class extends BaseTransport {
         throw new Error("Control heartbeat timed out");
       }
       this.sendControl("connection.lease.request", payload);
-    }, () => this.failConnection(Object.assign(new Error("Control authorization lease expired"), { code: "TRANSPORT_CLOSED", retryable: true })));
+    }, () => this.endConnection(Object.assign(new Error("Control authorization lease expired"), { code: "TRANSPORT_CLOSED", retryable: true })));
     this.lease.start();
   }
   /**
@@ -76588,12 +76599,12 @@ var AdaptiveTransport = class extends BaseTransport {
   }
   controlLost(error62, diagnostic) {
     if (diagnostic.closeCode === 1013 && diagnostic.closeReason === "rediscover gateway") {
-      this.failConnection(Object.assign(error62, { rediscoverGateway: true }), { ...diagnostic, rediscoverGateway: true });
+      this.endConnection(Object.assign(error62, { rediscoverGateway: true }), { ...diagnostic, rediscoverGateway: true });
       return;
     }
     const dataPlaneAlive = this.dataMode === "webrtc" ? this.rtc?.getStats().connected === true : this.dataReady && this.dataSocket?.readyState === WebSocket.OPEN || this.isUpgradedLegActive?.() === true;
     if (error62.retryable === false || !this.lease?.canDetach() || !dataPlaneAlive) {
-      this.failConnection(error62, diagnostic);
+      this.endConnection(error62, diagnostic);
       return;
     }
     const socket = this.socket;
@@ -76652,7 +76663,7 @@ var AdaptiveTransport = class extends BaseTransport {
       if (this.lifetime !== lifetime2)
         return;
       if (typeof error62 === "object" && error62 && ("retryable" in error62 && error62.retryable === false || "code" in error62 && ["AUTH_INVALID", "DEVICE_REVOKED", "MEMBERSHIP_REQUIRED", "PEER_IDENTITY_MISMATCH", "DEVICE_NOT_FOUND", "TOKEN_REUSED"].includes(String(error62.code)))) {
-        this.failConnection(error62 instanceof Error ? error62 : new Error("Control recovery authorization failed"));
+        this.endConnection(error62 instanceof Error ? error62 : new Error("Control recovery authorization failed"));
       } else
         this.controlLost(new Error("Control recovery unavailable"), { reason: "control-error" });
     }
@@ -76770,7 +76781,7 @@ var AdaptiveTransport = class extends BaseTransport {
           void this.handleDataSocketFrame(socket, data2.type, data2.payload).catch((error62) => {
             if (this.dataSocket === socket) {
               if (this.isRelayPrimaryDataPlane()) {
-                this.failConnection(error62 instanceof Error ? error62 : new Error("Invalid Relay data frame"));
+                this.endConnection(error62 instanceof Error ? error62 : new Error("Invalid Relay data frame"));
               } else {
                 this.retireDataSocket(socket);
               }
@@ -76781,7 +76792,7 @@ var AdaptiveTransport = class extends BaseTransport {
           reject(error62 instanceof Error ? error62 : new Error("Invalid Relay data frame"));
           if (this.dataSocket === socket) {
             if (this.isRelayPrimaryDataPlane()) {
-              this.failConnection(error62 instanceof Error ? error62 : new Error("Invalid Relay data frame"));
+              this.endConnection(error62 instanceof Error ? error62 : new Error("Invalid Relay data frame"));
             } else {
               this.retireDataSocket(socket);
             }
@@ -76802,7 +76813,7 @@ var AdaptiveTransport = class extends BaseTransport {
           this.dataSocket = void 0;
           reject(new Error("Relay data socket closed before attach"));
         } else if (this.isRelayPrimaryDataPlane()) {
-          this.failConnection(new Error("Relay data socket closed"));
+          this.endConnection(new Error("Relay data socket closed"));
         } else {
           this.retireDataSocket(socket);
         }
@@ -76834,7 +76845,7 @@ var AdaptiveTransport = class extends BaseTransport {
       return;
     if (type === "relay.detach") {
       if (this.isRelayPrimaryDataPlane())
-        this.failConnection(new Error("Relay peer detached"));
+        this.endConnection(new Error("Relay peer detached"));
       else
         this.retireDataSocket(socket);
       return;
@@ -76880,7 +76891,8 @@ var AdaptiveTransport = class extends BaseTransport {
     this.readyResolve = void 0;
     this.readyReject = void 0;
   }
-  failConnection(error62, diagnostic, redialing = false) {
+  endConnection(failure5, diagnostic, redialing = false) {
+    const error62 = failure5 ?? new Error("Adaptive transport closed");
     if (this.lease && this.connectionId && this.socket?.readyState === WebSocket.OPEN) {
       try {
         this.sendControl("connection.lease.close", { connectionId: this.connectionId });
@@ -76922,9 +76934,19 @@ var AdaptiveTransport = class extends BaseTransport {
     this.connectedAt = void 0;
     lifetime2?.abort();
     reject?.(error62);
-    void rtc?.close();
+    const shareSocket = this.options.grantId !== void 0 && socket?.readyState === WebSocket.OPEN;
+    if (shareSocket && !failure5 && established && rtc && this.dataMode === "webrtc") {
+      const fallback = setTimeout(() => {
+        void rtc.close();
+      }, 1e3);
+      rtc.onClose(() => clearTimeout(fallback));
+    } else
+      void rtc?.close();
     this.retireDataSocket(dataSocket);
-    socket?.close();
+    if (shareSocket) {
+      socket.close(failure5 ? 4e3 : 1e3);
+    } else
+      socket?.close();
     if (established && diagnostic !== void 0) {
       try {
         this.options.onDisconnect?.(diagnostic);
@@ -78655,6 +78677,9 @@ var AgentAcpClient = class {
   supportsArchive(backend) {
     return backend === "opencode" && this.capabilities.includes("agent.acp.opencode.archive.v1");
   }
+  supportsSessionListPagination() {
+    return this.capabilities.includes(ACP_SESSION_TOOLS_CAPABILITY);
+  }
   supportsHistoryPagination() {
     return this.capabilities.includes(ACP_HISTORY_PAGE_CAPABILITY);
   }
@@ -78897,10 +78922,11 @@ var AgentAcpClient = class {
     const sessionId = readString(result, "sessionId");
     if (sessionId === void 0)
       throw new RemoteGatewayError("INVALID_RESPONSE", "ACP session/new did not return sessionId.");
+    const current = backend === "opencode" ? readString(result, "currentModeId") : mode2;
     return {
       sessionId,
       cwd: cwd2,
-      ...mode2 === void 0 ? {} : { mode: mode2 }
+      ...current === "agent" || current === "plan" || current === "ask" || current === "build" ? { mode: current } : {}
     };
   }
   async prompt(sessionId, text, signal, images = [], backend) {
@@ -81984,6 +82010,13 @@ ${item.newText}` }];
 }
 
 // packages/plugin/src/acp/history-events.ts
+function acpOutputKey(update) {
+  const kind = update.sessionUpdate;
+  const tool = kind === "tool_call" || kind === "tool_call_update";
+  if (!tool && kind !== "agent_message_chunk" && kind !== "agent_message" && kind !== "agent_thought_chunk" && kind !== "agent_thought") return void 0;
+  const id7 = sanitizeAcpMessageId(tool ? update.toolCallId ?? update.callId : update.messageId);
+  return id7 && (tool ? "tool:" : "message:") + id7;
+}
 var ACP_HISTORY_SOFT_MAX_BYTES = 8 * 1024 * 1024;
 var ACP_HISTORY_HARD_MAX_BYTES = 16 * 1024 * 1024;
 var ACP_HISTORY_MULTIMODAL_HARD_MAX_BYTES = 48 * 1024 * 1024;
@@ -82003,11 +82036,12 @@ function acpHistoryLimitsForBackend(backend) {
 }
 var MESSAGE_ENVELOPE_OVERHEAD_BYTES = 192;
 var AcpHistoryAccumulator = class {
-  constructor(sessionId, provider, limits = {}, beforeSeq) {
+  constructor(sessionId, provider, limits = {}, beforeSeq, lookupOutcome) {
     this.sessionId = sessionId;
     this.provider = provider;
     this.limits = limits;
     this.beforeSeq = beforeSeq;
+    this.lookupOutcome = lookupOutcome;
   }
   completedTurns = [];
   tools = /* @__PURE__ */ new Map();
@@ -82023,6 +82057,7 @@ var AcpHistoryAccumulator = class {
   truncated = false;
   overflowed = false;
   reachedPageEnd = false;
+  outcome;
   /**
    * Consume one inbound ACP message during `session/load` replay.
    * Returns `false` if a hard single-turn safety limit was exceeded.
@@ -82037,13 +82072,17 @@ var AcpHistoryAccumulator = class {
     const update = params.update;
     if (!update) return true;
     const kind = update.sessionUpdate;
+    if (this.lookupOutcome) {
+      const key = acpOutputKey(update);
+      if (key) this.outcome = this.lookupOutcome(key) ?? this.outcome;
+    }
     const thought = kind === "agent_thought_chunk" || kind === "agent_thought";
     if (kind === "user_message_chunk" || kind === "agent_message_chunk" || kind === "agent_message" || thought) {
       const role2 = kind === "user_message_chunk" ? "user" : "assistant";
       const raw = update.content ?? update.text;
-      const messageId = role2 === "assistant" ? sanitizeAcpMessageId(update.messageId) : void 0;
+      const messageId = role2 === "assistant" || this.provider === "opencode" ? sanitizeAcpMessageId(update.messageId) : void 0;
       const blocks = typeof raw === "string" ? [{ type: "text", text: raw }] : acpContentBlocks(raw);
-      if (role2 === "assistant" && messageId && this.pending?.messageId && messageId !== this.pending.messageId) {
+      if (role2 === "assistant" && messageId && this.pending?.role === "assistant" && this.pending.messageId && messageId !== this.pending.messageId) {
         this.flushMessage();
         this.advanceStep = true;
       }
@@ -82141,7 +82180,7 @@ var AcpHistoryAccumulator = class {
         if (role2 !== "user" || typeof content.mimeType !== "string") return true;
       }
     }
-    if (role2 === "user" && this.pending?.role !== "user") {
+    if (role2 === "user" && (this.pending?.role !== "user" || messageId && this.pending.messageId && messageId !== this.pending.messageId)) {
       this.startNewTurn(true);
     } else if (!this.turn) {
       this.startNewTurn(false);
@@ -82156,7 +82195,7 @@ var AcpHistoryAccumulator = class {
       this.advanceStep = false;
     }
     this.pending ??= { role: role2, content: [], bytes: MESSAGE_ENVELOPE_OVERHEAD_BYTES };
-    if (role2 === "assistant" && messageId !== void 0) {
+    if (messageId !== void 0) {
       this.pending.messageId = messageId;
     }
     if (text === void 0) {
@@ -82260,7 +82299,9 @@ var AcpHistoryAccumulator = class {
     this.flushTools();
     if (this.turn) {
       this.pushEvent("step/end", { turn: this.turn, step: this.step });
-      this.pushEvent("turn/end", { turn: this.turn, reason: { kind: "completed" } });
+      const kind = this.provider === "opencode" ? this.outcome : "completed";
+      if (kind) this.pushEvent("turn/end", { turn: this.turn, reason: { kind } });
+      this.outcome = void 0;
     }
     this.tools.clear();
     this.toolPendingBytes = 0;
@@ -121306,6 +121347,8 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
   nativeApi;
   archivedSessions = /* @__PURE__ */ new Set();
   archivingSessions = /* @__PURE__ */ new Set();
+  activeOutputs = /* @__PURE__ */ new Map();
+  outcomes = /* @__PURE__ */ new Map();
   sessionCommands = /* @__PURE__ */ new Map();
   get pending() {
     return this.rpc.pending;
@@ -121349,6 +121392,14 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
   isReady() {
     return this.ready;
   }
+  supportsNativeArchive() {
+    return this.ready && this.nativeApi !== void 0;
+  }
+  // An isolated history reader never loads the live process. The gateway
+  // awaits (and coalesces) session/load before accepting a cold prompt.
+  isSessionLoaded(sessionId) {
+    return this.models.has(sessionId);
+  }
   async isSessionArchived(sessionId, cwd2) {
     if (!this.nativeApi) return this.archivedSessions.has(sessionId);
     const archived = await this.nativeApi.isArchived(sessionId, cwd2);
@@ -121358,11 +121409,13 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
   }
   async archiveSession(sessionId, cwd2) {
     if (!this.ready || !this.nativeApi) throw new OpencodeAcpError("OPENCODE_ARCHIVE_UNAVAILABLE", "The Host OpenCode native API is unavailable.");
-    if (this.busy.has(sessionId) || this.loads.has(sessionId) || this.archivingSessions.has(sessionId)) throw new OpencodeAcpError("PROMPT_IN_PROGRESS", "Stop the OpenCode reply before archiving.");
+    if (this.busy.has(sessionId) || this.archivingSessions.has(sessionId)) throw new OpencodeAcpError("PROMPT_IN_PROGRESS", "Stop the OpenCode reply before archiving.");
     this.archivingSessions.add(sessionId);
     try {
       await this.nativeApi.archive(sessionId, cwd2);
       this.archivedSessions.add(sessionId);
+      this.models.delete(sessionId);
+      this.sessionCommands.delete(sessionId);
     } finally {
       this.archivingSessions.delete(sessionId);
     }
@@ -121438,7 +121491,13 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
       void currentStop?.().catch(() => void 0);
     };
     this.historyStop = () => currentStop?.() ?? Promise.resolve();
-    const accumulator = new AcpHistoryAccumulator(sessionId, "opencode", acpHistoryLimitsForBackend("opencode"));
+    const accumulator = new AcpHistoryAccumulator(
+      sessionId,
+      "opencode",
+      acpHistoryLimitsForBackend("opencode"),
+      void 0,
+      (key) => this.outcomes.get(JSON.stringify([sessionId, key]))
+    );
     let rawBytes = 0;
     let rawCount = 0;
     let overflow = false;
@@ -121582,10 +121641,25 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
     if (method === "session/prompt" && id7) {
       if (this.busy.has(id7)) throw new OpencodeAcpError("PROMPT_IN_PROGRESS", "The OpenCode session is busy.");
       this.busy.add(id7);
+      this.activeOutputs.set(id7, "");
+      let outcome;
       try {
-        return await this.request(method, params, budget);
+        const result2 = await this.request(method, params, budget);
+        const reason = isRecord24(result2) ? result2.stopReason : void 0;
+        if (reason === "cancelled" || reason === "aborted" || reason === "interrupted") outcome = "aborted";
+        else if (reason === "end_turn") outcome = "completed";
+        return result2;
+      } catch (error62) {
+        if (error62 instanceof OpencodeAcpError && error62.code === "OPENCODE_UPSTREAM_ERROR") outcome = "failed";
+        throw error62;
       } finally {
+        const key = this.activeOutputs.get(id7);
+        this.activeOutputs.delete(id7);
         this.busy.delete(id7);
+        if (key && outcome) {
+          this.outcomes.set(JSON.stringify([id7, key]), outcome);
+          if (this.outcomes.size > 2048) this.outcomes.delete(this.outcomes.keys().next().value);
+        }
       }
     }
     if (method === "session/cancel") {
@@ -121673,9 +121747,14 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
     if (!this.ready || !id7 || sessionId && returnedId && returnedId !== sessionId) {
       throw new OpencodeAcpError("ACP_INVALID_SESSION", "OpenCode returned an invalid session.");
     }
+    if (sessionId && this.archivedSessions.has(sessionId)) return result;
     const models = new AcpSessionModelState("opencode");
     models.update(result);
     this.models.set(id7, models);
+    if (method === "session/new" && isRecord24(result)) {
+      const { currentModeId } = models.modesCatalog();
+      if (currentModeId) return { ...result, currentModeId };
+    }
     return result;
   }
   publish(message) {
@@ -121862,6 +121941,11 @@ var OpencodeAcpClient = class _OpencodeAcpClient {
       return;
     }
     if (inbound.kind === "notification" && inbound.method === "session/update" && isRecord24(params) && typeof params.sessionId === "string") {
+      if (this.archivedSessions.has(params.sessionId) && !this.busy.has(params.sessionId)) return;
+      if (this.activeOutputs.has(params.sessionId) && isRecord24(params.update)) {
+        const key = acpOutputKey(params.update);
+        if (key) this.activeOutputs.set(params.sessionId, key);
+      }
       this.models.get(params.sessionId)?.update(params.update);
       if (isRecord24(params.update) && params.update.sessionUpdate === "available_commands_update") {
         this.sessionCommands.set(params.sessionId, parseAvailableCommands(params.update));
@@ -123352,6 +123436,9 @@ var AcpRemoteGateway = class {
   backendDiagnostics = /* @__PURE__ */ new Map();
   backendErrors = /* @__PURE__ */ new Map();
   sessionTitles = /* @__PURE__ */ new Map();
+  // Only sessions created here can be known empty. A timestamp title alone
+  // is never proof that an existing OpenCode conversation has no history.
+  emptyOpencodeSessions = /* @__PURE__ */ new Set();
   sessionTitleOverrides = /* @__PURE__ */ new Set();
   promptFallbackTitles = /* @__PURE__ */ new Set();
   pendingCatalogRefresh = /* @__PURE__ */ new Map();
@@ -123443,6 +123530,9 @@ var AcpRemoteGateway = class {
   }
   isAvailable() {
     return this.config.enabled && this.available && this.availableBackends().length > 0;
+  }
+  supportsOpencodeArchive() {
+    return this.availableBackends().includes("opencode") && this.backendInstances.get("opencode")?.client.supportsNativeArchive?.() === true;
   }
   availableBackends() {
     const list2 = [];
@@ -123907,13 +123997,13 @@ var AcpRemoteGateway = class {
           ...call2.params.offset === void 0 ? {} : { hasMore: sessions.length > offset2 + limit },
           items: sessions.slice(offset2, offset2 + limit).map((item) => ({
             conversationId: item.sessionId,
-            title: titles.get(item.sessionId) ?? item.title ?? "Untitled Session",
+            title: titles.get(item.sessionId) ?? (backend === "opencode" && this.emptyOpencodeSessions.has(item.sessionId) && !normalizeSessionTitle(item.title, backend) ? "" : item.title ?? "Untitled Session"),
             ...titles.has(item.sessionId) ? { titleOverridden: true } : {},
             createdAt: Date.parse(item.updatedAt ?? "") || 0,
             updatedAt: Date.parse(item.updatedAt ?? "") || 0,
             cwd: item.cwd
           })),
-          ...pinnedSessionIds.length > 0 ? { pinnedSessionIds } : {}
+          ...backend === "opencode" || pinnedSessionIds.length > 0 ? { pinnedSessionIds } : {}
         };
       }
       return { items: [], ...call2.params.offset === void 0 ? {} : { hasMore: false } };
@@ -123963,6 +124053,7 @@ var AcpRemoteGateway = class {
             replayBefore
           );
           fullEvents = read.events;
+          if (backend === "opencode" && fullEvents.length) this.emptyOpencodeSessions.delete(conversationId);
           if (!this.backendHistoryChains.has(backend)) client.prewarmHistory?.();
           if (this.isHistoryEpochValid(conversationId, read.readEpoch)) {
             cachedMeta = read.metadata;
@@ -124052,6 +124143,12 @@ var AcpRemoteGateway = class {
           throw new RpcError("ACP_SESSION_COLLISION", "The ACP backend returned an existing session identifier.");
         }
         this.sessionOwners.set(sessionId2, connectionId);
+        if (requestedBackend === "opencode") {
+          this.emptyOpencodeSessions.add(sessionId2);
+          if (this.emptyOpencodeSessions.size > MAX_SESSION_TITLE_ENTRIES) {
+            this.emptyOpencodeSessions.delete(this.emptyOpencodeSessions.values().next().value);
+          }
+        }
         this.sessionBackends.set(sessionId2, requestedBackend);
         this.sessionCwds.set(sessionId2, { backend: requestedBackend, cwd: cwd2 });
         if (isRecord28(result)) this.rememberSessionTitle(sessionId2, result.title, { backend: requestedBackend });
@@ -124306,14 +124403,16 @@ var AcpRemoteGateway = class {
       const preparationBackend = this.sessionBackends.get(sessionId);
       const supportsRetention = task.client.sessionLoadToken !== void 0;
       if (preparationBackend && (scoped || this.requiresPrePromptLoad(preparationBackend) || task.client.isSessionLoaded?.(sessionId) === false || supportsRetention && this.sessionPermissions.has(sessionId))) {
-        const preparation = { cancelled: false, turnId: task.turnId };
+        const waiter = preparationBackend === "opencode" ? new AbortController() : void 0;
+        const preparation = { cancelled: false, turnId: task.turnId, waiter };
         this.preparingPrompts.set(sessionId, preparation);
         try {
-          const cwd2 = await this.catalogSessionCwd(preparationBackend, sessionId);
+          const cwd2 = await raceCatalogWithAbort(this.catalogSessionCwd(preparationBackend, sessionId), waiter?.signal);
           if (preparation.cancelled) return { accepted: false, stopReason: "cancelled" };
           assertCurrent();
           diagnosticScope.authorized = true;
-          await task.client.call("session/load", { sessionId, cwd: cwd2, mcpServers: hostMcpServers }, ACP_HISTORY_LOAD_TIMEOUT_MS);
+          const load = task.client.call("session/load", { sessionId, cwd: cwd2, mcpServers: hostMcpServers }, ACP_HISTORY_LOAD_TIMEOUT_MS);
+          await raceCatalogWithAbort(load, waiter?.signal);
           assertCurrent();
           const preset = this.sessionPermissions.get(sessionId);
           const token = task.client.sessionLoadToken?.(sessionId);
@@ -124367,6 +124466,7 @@ var AcpRemoteGateway = class {
         }
         assertCurrent();
         this.turnCatchUp.set(sessionId, []);
+        if (backend === "opencode") this.emptyOpencodeSessions.delete(sessionId);
         this.attention?.onSessionRunning(this.attentionSessionInfo(backend, sessionId));
         started = true;
         void this.runPromptInBackground(sessionId, upstreamPromptParams, task);
@@ -124385,6 +124485,7 @@ var AcpRemoteGateway = class {
       const preparation = this.preparingPrompts.get(sessionId);
       if (preparation) {
         preparation.cancelled = true;
+        preparation.waiter?.abort();
         this.preparingPrompts.delete(sessionId);
         this.promptsInProgress.delete(sessionId);
         if (cancelBackend !== void 0) {
@@ -124916,6 +125017,7 @@ var AcpRemoteGateway = class {
       this.turnCatchUp.delete(id7);
       this.sessionTitles.delete(id7);
       this.sessionTitleOverrides.delete(id7);
+      this.emptyOpencodeSessions.delete(id7);
       this.promptFallbackTitles.delete(id7);
     }
     const removedApprovals = [];
@@ -124979,6 +125081,7 @@ var AcpRemoteGateway = class {
     this.sessionCwds.clear();
     this.sessionTitles.clear();
     this.sessionTitleOverrides.clear();
+    this.emptyOpencodeSessions.clear();
     this.promptFallbackTitles.clear();
     this.pendingCatalogRefresh.clear();
     this.pagedHistoryCache.clear();
@@ -125617,6 +125720,7 @@ var AcpRemoteGateway = class {
     if (options.fromPrompt === true && this.sessionTitles.has(sessionId)) return;
     this.sessionTitles.delete(sessionId);
     this.sessionTitles.set(sessionId, normalized);
+    this.emptyOpencodeSessions.delete(sessionId);
     if (options.override === true) {
       this.sessionTitleOverrides.add(sessionId);
       this.promptFallbackTitles.delete(sessionId);
@@ -130622,7 +130726,7 @@ var HostServerConnection = class {
     this.failedCredentialRevision = { captured: true, revision: credentialGeneration(credentials) };
     if (this.stopped) return;
     const offeredCapabilities = this.rtcFactoryProvider === void 0 || this.config.forceRelay ? [RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, "transport.relay", "transport.relay.attach", ...this.hostCapabilities()] : [FAST_LAN_CAPABILITY, ICE_PREFETCH_CAPABILITY, WEBRTC_RESUME_CAPABILITY, RELAY_RESUME_CAPABILITY, ATTENTION_SIGNAL_CAPABILITY, "transport.lan", "transport.p2p", "transport.turn", "transport.relay", "transport.relay.attach", ...this.hostCapabilities()];
-    offeredCapabilities.push(AGENT_SHARE_CAPABILITY);
+    offeredCapabilities.push(AGENT_SHARE_CAPABILITY, AGENT_SHARE_CLOSE_CAPABILITY);
     const recoveryTickets = [...this.tunnels.values()].flatMap((tunnel) => tunnel.lease?.recoveryTicket() ?? []).slice(0, 64);
     const attempt = ++this.attempt;
     this.logger.debug("server control connect started", {
@@ -131026,6 +131130,13 @@ var HostServerConnection = class {
       this.sendControl("pong", { nonce });
       return;
     }
+    if (frame.type === "agent-share.closed") {
+      const { connectionId } = agentShareClosedSchema.parse(frame.payload);
+      if (this.negotiatedCapabilities.includes(AGENT_SHARE_CLOSE_CAPABILITY) && this.tunnels.get(connectionId)?.share) {
+        await this.dropTunnel(connectionId);
+      }
+      return;
+    }
     if (frame.type === "agent-share.lease") {
       const lease = agentShareLeaseSchema.parse(frame.payload);
       this.tunnels.get(lease.connectionId)?.share?.renew(lease.grantId, lease.leaseExpiresAt, frame.timestamp);
@@ -131267,6 +131378,7 @@ var HostServerConnection = class {
       if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
       this.notifyTunnelClosed(tunnel);
       this.tunnels.delete(tunnel.connectionId);
+      clearTimeout(tunnel.shareCloseTimer);
       tunnel.share?.stop();
       tunnel.lease?.stop();
       try {
@@ -131519,9 +131631,7 @@ var HostServerConnection = class {
     });
     tunnel.rtc = rtc;
     rtc.onMessage((data2) => tunnel.channel?.receive(void 0, data2));
-    rtc.onClose(() => {
-      void this.handleRtcFailed(tunnel, rtc, new RtcConnectError("RTC_CLOSED", "WebRTC data channel closed."));
-    });
+    rtc.onClose(() => this.handleRtcClosed(tunnel, rtc));
     rtc.onError((error62) => {
       void this.handleRtcFailed(tunnel, rtc, error62);
     });
@@ -131707,6 +131817,15 @@ var HostServerConnection = class {
       });
       void this.dropTunnel(tunnel.connectionId, "SECURE_CHANNEL_FAILED");
     });
+  }
+  handleRtcClosed(tunnel, rtc) {
+    if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.rtc !== rtc) return;
+    const failed = () => {
+      void this.handleRtcFailed(tunnel, rtc, new RtcConnectError("RTC_CLOSED", "WebRTC data channel closed."));
+    };
+    if (tunnel.share && this.negotiatedCapabilities.includes(AGENT_SHARE_CLOSE_CAPABILITY)) {
+      tunnel.shareCloseTimer ??= setTimeout(failed, 1e3);
+    } else failed();
   }
   async handleRtcFailed(tunnel, rtc, error62) {
     if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.rtc !== rtc) return;
@@ -131972,6 +132091,7 @@ var HostServerConnection = class {
     this.tunnels.clear();
     await Promise.all(tunnels.map(async (tunnel) => {
       tunnel.iceRequest?.controller.abort();
+      clearTimeout(tunnel.shareCloseTimer);
       tunnel.share?.stop();
       tunnel.lease?.stop();
       tunnel.abortDataSocketOpen?.();
@@ -131991,6 +132111,7 @@ var HostServerConnection = class {
     if (tunnel === void 0) return;
     this.notifyTunnelClosed(tunnel);
     this.tunnels.delete(connectionId);
+    clearTimeout(tunnel.shareCloseTimer);
     tunnel.iceRequest?.controller.abort();
     tunnel.share?.stop();
     tunnel.lease?.stop();
@@ -138627,7 +138748,7 @@ var HostPluginRuntime = class {
     if (this.codex.isAvailable()) capabilities.push("codex.appserver.v1", "codex.appserver.transfer.v1", "codex.project.manage.v1");
     if (this.acp.enabledBackends().length > 0) {
       capabilities.push("agent.acp.v1", "agent.acp.transfer.v1", "agent.acp.workspace-files.v1", "agent.acp.history.page.v1", ACP_SESSION_TOOLS_CAPABILITY);
-      if (this.acp.enabledBackends().includes("opencode")) capabilities.push("agent.acp.opencode.archive.v1");
+      if (this.acp.supportsOpencodeArchive()) capabilities.push("agent.acp.opencode.archive.v1");
       if (this.terminalEnabled) capabilities.push("agent.acp.terminal.v1");
       if (this.acp.enabledBackends().includes("antigravity")) capabilities.push("agent.acp.antigravity.models.v1", "agent.acp.antigravity.model-load.v1", ACP_FORK_MESSAGE_CAPABILITY);
       for (const backend of this.acp.enabledBackends()) {

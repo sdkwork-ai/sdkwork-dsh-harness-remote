@@ -257,6 +257,7 @@ export const controlFrameTypes = [
   'transport.selected',
   'connection.lease.request',
   'agent-share.lease',
+  'agent-share.closed',
   'connection.lease.ack',
   'connection.lease.close',
   'host.attention.signal',
@@ -533,6 +534,7 @@ export interface HelloAckPayload {
   webrtcFallbackTimeoutMs?: number
 }
 
+export const AGENT_SHARE_CLOSE_CAPABILITY = 'agent-share.close.v1'
 export const AGENT_SHARE_CAPABILITY = 'agent-share-v1'
 export const AGENT_SHARE_SCOPE = 'dsh-agent-share/sshDevice'
 
@@ -1390,6 +1392,10 @@ const MAX_WORKSPACE_TYPE_ENTRIES = MAX_REMOTE_WORKSPACE_TYPE_ENTRIES
 const MAX_PREFERRED_TRANSPORT_ENTRIES = selectedTransports.length
 
 export const helloPayloadSchema = z.object({
+  share: z.object({
+    grantId: z.string().min(1),
+    hostDeviceId: z.string().min(1),
+  }).strict().optional(),
   recoveryTickets: z.array(z.string().min(1).max(4096)).max(64).optional(),
   role: z.enum(['host', 'client']),
   deviceId: z.string().min(1),
@@ -1402,7 +1408,9 @@ export const helloPayloadSchema = z.object({
   ),
   clientVersion: z.string().optional(),
   harnessVersion: z.string().optional(),
-})
+}).refine(hello => !hello.share || (hello.role === 'client'
+  && hello.capabilities.includes(AGENT_SHARE_CAPABILITY) && !hello.recoveryTickets?.length),
+'Sharing requires a dedicated agent-share client')
 
 export const helloAckPayloadSchema = z.object({
   protocol: z.literal(PROTOCOL_VERSION),
@@ -1448,6 +1456,7 @@ export function parseRemoteWorkspaceTypes(value: unknown): RemoteWorkspaceTypeDe
 }
 
 const grantIdSchema = z.string().min(1).max(256).refine(value => value === value.trim())
+export const agentShareClosedSchema = z.object({ connectionId: z.string().min(1).max(128) })
 export const agentShareLeaseSchema = z.object({
   connectionId: z.string().min(1),
   grantId: grantIdSchema,
@@ -1581,6 +1590,7 @@ const controlFramePayloadSchemas: Record<ControlFrameType, z.ZodType> = {
   'transport.selected': transportSelectedPayloadSchema,
   'connection.lease.request': connectionLeaseRequestSchema,
   'agent-share.lease': agentShareLeaseSchema,
+  'agent-share.closed': agentShareClosedSchema,
   'connection.lease.ack': connectionLeaseAckSchema,
   'connection.lease.close': z.object({ connectionId: z.string().min(1).max(128) }),
   'host.attention.signal': hostAttentionSignalPayloadSchema,

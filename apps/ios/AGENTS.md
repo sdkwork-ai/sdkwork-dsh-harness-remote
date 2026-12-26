@@ -38,11 +38,22 @@ Rules (the linked specs remain authoritative):
   compatibility alias and no selection from a recorded `SDKWORK_OEM` value). Release, package,
   and public-token generation MUST pass the domain explicitly; the catalog default is never a
   release input.
-- Before building, packaging, creating an image/installer, or deploying, materialize/verify the
-  selected domain's build context:
+- For a client architecture build, materialize/verify the selected domain's build context:
   `node ../../../sdkwork-specs/tools/oem-build-context.mjs --root . --oem-domain <domain>`
   (add `--check` in a read-only gate). This writes the canonical carriers and the
   domain-named OEM env set `etc/oem/<key>/config/<domain>/<domain>.<surfaceId>.<profileId>.<env|json>`.
+- For a server/container release, do not switch OEMs by rewriting tracked topology carriers. Use
+  `oem-release-env.mjs --root . --oem-domain <domain>` to render binding-owned runtime env into
+  isolated package inputs and run the binding gate with `--release-context`. The canonical
+  container image is OEM-neutral; the domain-isolated install bundle carries and verifies the OEM
+  identity.
+- OEM-hosting container modules expose one idempotent release command:
+  `bin/docker-release.sh --environment <env> --oem-domain <domain> [--version <v>] --yes`.
+  The explicit domain selects one binding for preflight, image/package identity, backup, deploy,
+  and health verification. Repeated execution for the same healthy identity reuses verified
+  artifacts and is a no-op; mismatched source/OEM under an existing tag fails closed.
+- OEM container pre-change backups contain Docker installer packages only, with no database dump
+  or runtime volume archive, and retain the newest five verified packages.
 - The OEM env file is the build input. It carries the selected binding's API base URL, application
   entry base URL, and public application token. Build, package, and deploy MUST use the file for
   the same domain; never build from the canonical default-brand env and rewrite its base URL or
