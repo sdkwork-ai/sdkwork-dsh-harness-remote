@@ -148,8 +148,9 @@ Web token 不进入二维码、手机回调 URL 或日志，并且只能由发�
 插件仅在列表接口返回 404 时回退查询旧的知乎/GitHub状态接口；网络故障、服务端错误和
 无效列表必须显示错误与重试入口，不能假装可用。
 
-插件 Remote 登录页在进入授权页面和 Server 切换时重新获取列表，按语言偏好优先选择
-已启用的知乎或 GitHub，其余条目保留服务端顺序，未启用的偏好不会阻挡其他提供商。
+插件 Remote 登录页在进入授权页面和 Server 切换时重新获取列表，仅展示可用方式。
+中文依次为知乎、QQ、GitHub、Google、DSH Go、DS Bot、账号密码，其他语言前四项依次为 Google、GitHub、知乎、QQ。
+默认选中首个可用的 OAuth 扫码方式，新增提供商按服务端顺序排在账号密码之前。
 命令行使用 `ds-harness-remote login list` 查看可用条目，
 随后通过 `login <id>` 登录。未指定 ID 时优先选择可用的知乎，否则选择首个扫码提供商。
 
@@ -490,7 +491,7 @@ descriptor 和首次 `hello` 中作为 `harnessVersion` 上报。读取都失败
 
 Server 会发送 `ping`，插件必须及时返回相同 nonce 的 `pong`。同一 deviceId 建立新 WebSocket 时，旧连接会以 `4003 CONNECTION_REPLACED` 关闭，因此插件内部也应保证只有一个连接管理器。
 
-当前 Host 使用 `[0, reconnect.maxDelayMs]` 的 full jitter 重连；默认上限 30 秒，控制恢复循环另见[恢复契约](design/control-recovery.md)。认证失败时先刷新设备 access token；设备被撤销时停止重连。
+当前 Host 从 `reconnect.initialDelayMs` 开始指数扩大重试窗口，每次在窗口的 50%–100% 内随机等待，窗口不超过 `reconnect.maxDelayMs`；默认首次 2–4 秒、上限 30 秒，连续在线 5 秒才重置计数，控制恢复循环另见[恢复契约](design/control-recovery.md)。认证失败时先刷新设备 access token；设备被撤销时停止重连。
 
 ## 8. 账号授权与连接事件
 

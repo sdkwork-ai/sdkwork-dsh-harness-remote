@@ -547,6 +547,8 @@ export interface ConnectRequestPayload {
 export interface ConnectIncomingPayload {
   fastLan?: true
   memberUploadExpiresAt?: number
+  /** Optional Server-configured TURN/Relay file-transfer limit in bytes. */
+  maxUploadBytes?: number
   relayRecoveryTicket?: string
   recoveryTicket?: string
   connectionId: string
@@ -673,6 +675,8 @@ export const controlCapabilities = [
  */
 export const WORKSPACE_DOWNLOAD_CAPABILITY = 'workspace.download.binary.v1' as const
 export const WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY = 'workspace.download.office.v1' as const
+export const WORKSPACE_DOWNLOAD_WINDOW_CAPABILITY = 'workspace.download.window.4.v1' as const
+export const WORKSPACE_DOWNLOAD_WINDOW = 4
 export const WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY = 'workspace.download.chunk.1m.v1' as const
 export const AGENT_BACKENDS_CAPABILITY = 'agent.backends.v1' as const
 export const DSH_GO_AGENTS_CAPABILITY = 'dsh.go.agents.v1' as const
@@ -686,6 +690,7 @@ export const workspaceDownloadFileSchema = z.object({
 
 export const workspaceDownloadOpenSchema = workspaceDownloadFileSchema.extend({
   chunkBytes: z.literal(WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES).optional(),
+  window: z.literal(WORKSPACE_DOWNLOAD_WINDOW).optional(),
   office: z.enum(['officeKit', 'officeToPdf']).optional(),
 })
 
@@ -700,6 +705,7 @@ export const workspaceDownloadDescriptorSchema = z.object({
   transferId: z.string().uuid(),
   totalBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   chunkBytes: z.literal(WORKSPACE_DOWNLOAD_LARGE_CHUNK_BYTES).optional(),
+  window: z.literal(WORKSPACE_DOWNLOAD_WINDOW).optional(),
   office: workspaceOfficeMetadataSchema.strict().optional(),
 }).strict()
 
@@ -738,10 +744,12 @@ export const harnessCapabilityValues = [
   WORKSPACE_DOWNLOAD_CAPABILITY,
   WORKSPACE_OFFICE_DOWNLOAD_CAPABILITY,
   WORKSPACE_DOWNLOAD_LARGE_CHUNK_CAPABILITY,
+  WORKSPACE_DOWNLOAD_WINDOW_CAPABILITY,
   'workspace.read.binary.v1',
   'codex.appserver.v1',
   'codex.appserver.transfer.v1',
   'codex.project.manage.v1',
+  'codex.commands.v1',
   'plugin.route.v1',
   'plugin.stream.v1',
   AGENT_BACKENDS_CAPABILITY,
@@ -845,13 +853,40 @@ export interface DevicePresenceResponse {
 }
 
 export const MEMBER_RELAY_UPLOAD_CAPABILITY = 'workspace.upload.relay.100m.v1'
-export function workspaceUploadMaxBytes(mode: string | undefined, member = false): number {
-  if (mode === 'LAN' || mode === 'P2P') return 1024 ** 3
+export const MAX_WORKSPACE_UPLOAD_BYTES = 1024 ** 3
+export const WORKSPACE_UPLOAD_RELAY_MAX_CAPABILITY_PREFIX = 'workspace.upload.relay.max.'
+/** Capability advertised by the Host when the Server provides a TURN/Relay file-transfer limit. */
+export function workspaceUploadRelayMaxCapability(bytes: number): string | undefined {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return undefined
+  return `${WORKSPACE_UPLOAD_RELAY_MAX_CAPABILITY_PREFIX}${Math.min(bytes, MAX_WORKSPACE_UPLOAD_BYTES)}.v1`
+}
+/** Smallest valid Server-provided TURN/Relay limit from the Host capability set. */
+export function parseWorkspaceUploadRelayMaxBytes(capabilities: readonly string[]): number | undefined {
+  let limit: number | undefined
+  for (const capability of capabilities) {
+    const match = /^workspace\.upload\.relay\.max\.(\d+)\.v1$/u.exec(capability)
+    if (!match) continue
+    const bytes = Number(match[1])
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) continue
+    const clamped = Math.min(bytes, MAX_WORKSPACE_UPLOAD_BYTES)
+    limit = limit === undefined ? clamped : Math.min(limit, clamped)
+  }
+  return limit
+}
+export function workspaceUploadMaxBytes(mode: string | undefined, member = false, maxUploadBytes?: number): number {
+  if (mode === 'LAN' || mode === 'P2P') return MAX_WORKSPACE_UPLOAD_BYTES
+  if (maxUploadBytes !== undefined && Number.isSafeInteger(maxUploadBytes) && maxUploadBytes > 0) {
+    return Math.min(maxUploadBytes, MAX_WORKSPACE_UPLOAD_BYTES)
+  }
   return (member && (mode === 'TURN' || mode === 'Relay') ? 100 : 20) * 1024 ** 2
 }
 
+export { formatWorkspaceUploadBytes } from './format.js'
+
 export interface TransportStats {
   memberRelayUpload?: boolean
+  /** Server-provided TURN/Relay file-transfer limit, already clamped to 1 GiB. */
+  maxUploadBytes?: number
   mode: 'LAN' | 'P2P' | 'TURN' | 'Relay' | 'Disconnected'
   connected: boolean
   rttMs?: number
@@ -1474,6 +1509,7 @@ export const connectRequestPayloadSchema = z.object({
 export const connectIncomingPayloadSchema = z.object({
   fastLan: z.literal(true).optional(),
   memberUploadExpiresAt: z.number().int().positive().optional(),
+  maxUploadBytes: z.number().int().positive().max(MAX_WORKSPACE_UPLOAD_BYTES).optional(),
   relayRecoveryTicket: z.string().min(1).max(4096).optional(),
   recoveryTicket: z.string().min(1).max(4096).optional(),
   connectionId: z.string().min(1),

@@ -265,7 +265,8 @@ describe('sdkwork-agents device authority mocked API chain', () => {
         authorizationMethod: 'iam_session', ...issued, accessTokenExpiresAt: Date.now() - 1 })
       api.resetCachedCredentials()
       const refreshed = await api.authenticate(identity)
-      expect(refreshed.accessToken).toBe(issued.accessToken)
+      expect(refreshed.accessToken).toBe('renewed-access-token')
+      expect(refreshed.refreshToken).toBe('renewed-refresh-token')
       expect(String(fetchMock.mock.calls[1]![0])).toBe('https://api.birdcoder.com/app/v3/api/ai/devices/refresh')
       expect(String(fetchMock.mock.calls[2]![0])).toBe('https://api.birdcoder.com/app/v3/api/ai/devices/register')
     } finally {

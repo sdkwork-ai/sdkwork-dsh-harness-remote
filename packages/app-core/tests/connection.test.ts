@@ -2,7 +2,9 @@ vi.mock('expo', () => ({ requireOptionalNativeModule: () => undefined }))
 import { runScenarios, scenarioName } from '../../../scripts/test-scenarios.mjs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RemoteClientError } from '@ds-harness-remote/client-core'
-import { connectionLogEntries } from '../src/services/connection-log'
+import { probeNetwork, resumeProbeTimeoutMs } from '../src/lib/network-route'
+import { checkCarrierHealth } from '../src/services/connection-recovery'
+import { connectionLogEntries, subscribeConnectionLog } from '../src/services/connection-log'
 import type { AdaptiveTransportOptions } from '@ds-harness-remote/webrtc'
 
 class FakeCore {
@@ -623,12 +625,39 @@ afterEach(async () => {
     } finally { warn.mockRestore() }
   })
 
+  it('bounds foreground reads by access network and carrier even with continuous one-way traffic', async () => {
+    const cases: [string, string, number[]][] = [
+      ['wifi', 'LAN', [2000, 2000, 2000]],
+      ['ethernet', 'P2P', [3000, 3000, 3000]],
+      ['wifi', 'P2P', [3000, 3000, 3000]],
+      ['cellular', 'P2P', [5000, 5000, 2000]],
+      ['vpn', 'LAN', [5000, 5000, 2000]],
+      ['unknown', 'P2P', [5000, 5000, 2000]],
+      ['wifi', 'TURN', [6000, 6000]],
+      ['cellular', 'Relay', [6000, 6000]],
+    ]
+    await runScenarios(cases.map(([network, mode, budgets]) => ({
+      name: network + ' ' + mode, run: async () => {
+        const connection = new AndroidRemoteConnection()
+        await connection.connect('https://server.example.com', identity, host, 'synthetic', () => undefined)
+        const rpc = vi.spyOn(testState.cores[0]!, 'rpc').mockImplementation(async () => {
+          testState.received++
+          throw new RemoteClientError('RPC_TIMEOUT', 'timeout')
+        })
+        const timeout = resumeProbeTimeoutMs(probeNetwork(network), mode)
+        expect(await checkCarrierHealth(connection, () => true, false, timeout)).toEqual({ healthy: false, attempt: 2 })
+        expect(rpc.mock.calls.map(call => call[3]?.timeoutMs)).toEqual(budgets)
+        expect(rpc.mock.calls.every(call => call[0] === 'harness.transport.describe')).toBe(true)
+        await connection.close()
+      },
+    })), prepareScenario1)
+  })
+
   it('allows only one extra bounded round trip on authenticated progress during a confirmation timeout', async () => {
     await runScenarios(['silent', 'one-way', 'recovered', 'rejected'].map(outcome => ({ name: outcome, run: async () => {
       vi.useFakeTimers()
       const connection = new AndroidRemoteConnection()
       const closed = vi.fn()
-      const start = connectionLogEntries().length
       await connection.connect('https://server.example.com', identity, host, 'synthetic', () => undefined, { onClose: closed })
       const rpc = vi.spyOn(testState.cores[0]!, 'rpc').mockImplementation(async () => {
         if (outcome !== 'silent') testState.received++
@@ -636,12 +665,14 @@ afterEach(async () => {
         if (outcome === 'rejected') throw new Error('METHOD_NOT_FOUND')
         throw new RemoteClientError('RPC_TIMEOUT', 'private data')
       })
-      await vi.advanceTimersByTimeAsync(30_000)
+      const lines: string[] = []
+      const unsubscribe = subscribeConnectionLog(line => lines.push(line))
+      try { await vi.advanceTimersByTimeAsync(30_000) } finally { unsubscribe() }
       const extended = outcome === 'one-way' || outcome === 'recovered'
       expect(rpc).toHaveBeenCalledTimes(extended ? 3 : 2)
       if (extended) expect(rpc.mock.calls[2]![3]).toEqual({ timeoutMs: 3_000 })
       expect(closed).toHaveBeenCalledTimes(outcome === 'recovered' ? 0 : 1)
-      const log = connectionLogEntries().slice(start).join()
+      const log = lines.join()
       expect(log.includes('authenticated-progress')).toBe(extended)
       expect(log).not.toContain('private data')
       await connection.close()
@@ -791,6 +822,86 @@ afterEach(async () => {
         await connection.close()
       },
     })), prepareScenario1)
+  })
+
+  it('repairs a live assistant gap from a fresh snapshot without replaying input or retiring the carrier', async () => {
+    vi.useFakeTimers()
+    testState.capabilities = ['harness.remote.v3']
+    const connection = new AndroidRemoteConnection()
+    const closed = vi.fn()
+    const restore = vi.fn<(matches: (id: string) => boolean) => void>()
+    const received = vi.fn()
+    await connection.connect('https://server.example.com', identity, host, 'synthetic', received, {
+      onClose: closed, onFollowInterrupted: restore,
+    })
+    const core = testState.cores[0]!
+    const follow = async (id: string, texts: string[]) => {
+      const reading = connection.requireProxy().sessionHistory(id)
+      await vi.advanceTimersByTimeAsync(0)
+      const opening = core.rpcCalls.filter(call => call.method === 'harness.remote.stream.open').at(-1)!
+      expect(opening.params).toMatchObject({ endpoint: 'session/follow', payload: { args: { request: { assistantStream: true } } } })
+      const { streamId } = opening.params as { streamId: string }
+      const emit = (value: unknown) => core.emit({ event: 'harness.remote.frame', data: { streamId, hasValue: true, value } })
+      emit({ type: 'snapshot', cursor: 4, records: [], assistantStream: {
+        revision: texts.length + 1, activeAttempt: {
+          attemptId: 'a', startedAfterSeq: 4, turn: 1, step: 1, nextIndex: texts.length,
+          stream: [{ type: 'text-chunks', time0: 10, index: 0, texts, dt: texts.slice(1).map(() => 1) }],
+        },
+      } })
+      const page = await reading
+      const chunk = (index: number, attemptId = 'a') => emit({ type: 'assistant-stream', frame: {
+        type: 'chunk', attemptId, revision: index + 2, index, time: 10 + index, chunk: { type: 'text-delta', text: String(index) },
+      } })
+      return { chunk, page, emit }
+    }
+    const first = await follow('s1', ['0'])
+    first.chunk(0)
+    first.chunk(2, 'stale')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).not.toHaveBeenCalled()
+    first.chunk(2)
+    first.chunk(3)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).toHaveBeenCalledOnce()
+    const matches = restore.mock.calls[0]![0]
+    expect(matches('s1')).toBe(true)
+    expect(matches('other')).toBe(false)
+    const repaired = await follow('s1', ['0', '1', '2', '3'])
+    expect(matches('s1')).toBe(false)
+    expect(repaired.page.events.map(({ event }) => event.data.chunk)).toEqual(
+      ['0', '1', '2', '3'].map(text => ({ type: 'text-delta', index: 0, text })))
+    repaired.chunk(4)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(received).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({
+      event: expect.objectContaining({ data: expect.objectContaining({ chunk: { type: 'text-delta', text: '4' } }) }),
+    }) }))
+    repaired.chunk(6)
+    repaired.chunk(5)
+    repaired.chunk(6)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).toHaveBeenCalledOnce()
+    repaired.chunk(8)
+    repaired.emit({ type: 'event', event: {
+      type: 'assistant/message', seq: 5, time: 20, data: { turn: 1, step: 1, message: { id: 'final', content: [] } },
+    } })
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).toHaveBeenCalledOnce()
+    const pending = await follow('s1', ['0'])
+    pending.chunk(2)
+    await vi.advanceTimersByTimeAsync(0)
+    const switched = await follow('s2', ['0'])
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).toHaveBeenCalledOnce()
+    switched.chunk(2)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).toHaveBeenCalledTimes(2)
+    const limited = await follow('s2', ['0'])
+    limited.chunk(2)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(restore).toHaveBeenCalledTimes(2)
+    expect(closed).not.toHaveBeenCalled()
+    expect(core.rpcCalls.some(call => call.method === 'harness.remote.call')).toBe(false)
+    await connection.close()
   })
 
   it('restores a failed follow only for the original selection and never retries a prompt', async () => {

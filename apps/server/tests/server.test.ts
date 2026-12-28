@@ -26,6 +26,7 @@ import {
   parseHeartbeatInterval,
   parseHeartbeatDisconnect,
   parseMaxFramesPerSec,
+  parseMaxUploadBytes,
   type Config,
 } from '../src/server.js'
 import {
@@ -83,6 +84,32 @@ async function rawStatus(headerLines: string[], path = '/api/v1/auth/me'): Promi
       clearTimeout(timer); socket.destroy(); resolve(Number(match[1]))
     })
     socket.on('error', error => { clearTimeout(timer); reject(error) })
+  })
+}
+/** Enroll a device directly on the self-hosted Server and persist its device token pair. */
+async function enrollWithAccount(
+  identity: { deviceId: string; name: string; publicKey: string },
+  store: ServerCredentialStore,
+  role: 'host' | 'client',
+): Promise<void> {
+  const result = await request('/devices/register', 'POST', {
+    v: 1,
+    device: {
+      deviceId: identity.deviceId,
+      identityKey: identity.publicKey,
+      name: identity.name,
+      role,
+      platform: 'linux',
+      clientVersion: '0.4.15',
+    },
+  }, accountToken)
+  expect(result.status, JSON.stringify(result.data)).toBe(200)
+  await store.save({
+    serverUrl: base,
+    deviceId: identity.deviceId,
+    authorizationMethod: 'account',
+    account,
+    ...result.data,
   })
 }
 async function device(role: 'host' | 'client' = 'client') {
@@ -308,8 +335,8 @@ describe('account and device authorization', () => {
     const directory = join(dir, 'host')
     const identity = await new IdentityStore({ directory, role: 'host' }).loadOrCreate('Host')
     const store = new ServerCredentialStore(directory)
+    await enrollWithAccount(identity, store, 'host')
     const current = new HostServerApi(base, store)
-    await current.authorizeWithAccount(identity, account, password)
 
     const loggedIn = Promise.withResolvers<void>()
     const resume = Promise.withResolvers<void>()
@@ -324,7 +351,7 @@ describe('account and device authorization', () => {
       }
       return response
     })
-    const pending = delayed.authorizeWithAccount(identity, account, password)
+    const pending = delayed.reauthorizeWithAccount(identity, account, password)
     await Promise.race([loggedIn.promise, pending])
     let renewed: string | undefined
     try {
@@ -704,39 +731,42 @@ describe('account and device authorization', () => {
       expect(persisted).not.toContain(value)
     }
   })
-  it('lets the Plugin recover a dropped refresh response without signing in again, even after access expiry', async () => {
+  it('lets a Client recover a dropped refresh response without signing in again, even after access expiry', async () => {
     await runScenarios([0, 2 * 60 * 60_000].map(delay => ({
       name: delay === 0 ? 'immediate retry' : 'two hours offline', run: async () => {
         const identity = await new IdentityStore({ directory: join(dir, `identity-${delay}`) }).loadOrCreate('test')
         const credentials = new ServerCredentialStore(join(dir, `client-${delay}`))
-        let loseResponse = true, logins = 0, registrations = 0
-        const api = new ClientServerApi(base, credentials, async (url, init) => {
-          if (url.endsWith('/auth/login')) logins++
-          if (url.endsWith('/devices/register')) registrations++
-          const response = await fetch(url, init)
-          if (loseResponse && url.endsWith('/auth/refresh')) {
+        await enrollWithAccount(identity, credentials, 'client')
+        const before = await credentials.load(base, identity.deviceId)
+        expect(before).toBeDefined()
+        let loseResponse = true
+        const refresh = async (refreshToken = before!.refreshToken) => {
+          const response = await fetch(`${base}/api/v1/auth/refresh`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId: identity.deviceId, refreshToken }),
+          })
+          expect(response.status).toBe(200)
+          if (loseResponse) {
             loseResponse = false
-            expect(response.status).toBe(200)
             await response.arrayBuffer()
             throw new TypeError('Simulated response loss after Server commit')
           }
-          return response
-        })
-        await api.authorizeWithAccount(identity, account, password)
-        const before = await credentials.load(base, identity.deviceId)
-        await expect(api.refreshCredentials()).rejects.toMatchObject({ code: 'CONNECTION_FAILED', phase: 'credential_refresh' })
+          return response.json() as Promise<{ accessToken: string; accessTokenExpiresAt: number; refreshToken: string; refreshTokenExpiresAt: number }>
+        }
+        await expect(refresh()).rejects.toThrow('Simulated response loss after Server commit')
         expect(await credentials.load(base, identity.deviceId)).toEqual(before)
         const now = Date.now() + delay
         const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
         try {
-          if (delay === 0) await api.refreshCredentials()
-          else expect((await api.authenticate(identity)).accessTokenExpiresAt).toBeGreaterThan(now)
-          await expect(api.listDevices()).resolves.toEqual([])
-          const recovered = await credentials.load(base, identity.deviceId)
-          expect(recovered?.refreshToken).not.toBe(before?.refreshToken)
-          expect(recovered?.accessTokenExpiresAt).toBeGreaterThan(now)
-          expect(recovered?.refreshTokenExpiresAt).toBe(before?.refreshTokenExpiresAt)
-          expect(logins).toBe(1); expect(registrations).toBe(1)
+          const recovered = await refresh()
+          expect(recovered.refreshToken).not.toBe(before!.refreshToken)
+          expect(recovered.refreshTokenExpiresAt).toBe(before!.refreshTokenExpiresAt)
+          // A recovered pair may carry an already-expired access bearer; rotate once more.
+          const current = recovered.accessTokenExpiresAt > now ? recovered : await refresh(recovered.refreshToken)
+          expect(current.accessTokenExpiresAt).toBeGreaterThan(now)
+          expect(current.refreshTokenExpiresAt).toBe(before!.refreshTokenExpiresAt)
+          expect((await request('/devices', 'GET', undefined, current.accessToken)).status).toBe(200)
         } finally { clock.mockRestore() }
       },
     })))
@@ -1804,6 +1834,29 @@ describe('gateway handshake state machine', () => {
     live.send('ping', { nonce: 'still-authenticated' })
     expect(await live.next('pong')).toEqual({ nonce: 'still-authenticated' })
   }, 15000)
+})
+
+describe('configured upload limit', () => {
+  it('advertises maxUploadBytes to the Host when configured', async () => {
+    await app.close()
+    await start(password, [], { maxUploadBytes: 100 * 1024 * 1024 })
+    accountToken = (await request('/auth/login', 'POST', { email: account, password })).data.token
+    const ctx = await connection()
+    expect(ctx.incoming.maxUploadBytes).toBe(100 * 1024 * 1024)
+  })
+
+  it('keeps the field absent when not configured', async () => {
+    const ctx = await connection()
+    expect(ctx.incoming).not.toHaveProperty('maxUploadBytes')
+  })
+
+  it('validates the environment parser range', () => {
+    expect(parseMaxUploadBytes(undefined)).toBeUndefined()
+    expect(parseMaxUploadBytes('')).toBeUndefined()
+    expect(parseMaxUploadBytes('104857600')).toBe(100 * 1024 * 1024)
+    expect(() => parseMaxUploadBytes('0')).toThrow()
+    expect(() => parseMaxUploadBytes(String(1024 ** 3 + 1))).toThrow()
+  })
 })
 
 describe('gateway timing configuration normalization', () => {

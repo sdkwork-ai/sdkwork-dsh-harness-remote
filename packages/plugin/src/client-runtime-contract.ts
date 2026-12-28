@@ -26,6 +26,7 @@ export interface ConnectedRemote {
 export interface RemoteHostFeatures {
   dshWebService?: boolean
   memberRelayUpload?: boolean
+  maxUploadBytes?: number
   workspaceUpload?: boolean
   binaryUpload?: boolean
   binaryWorkspaceDownload?: boolean
@@ -36,6 +37,9 @@ export interface RemoteHostFeatures {
   remoteGateway: boolean
   sessionFormat?: 3
   codex: boolean
+  codexProjectManagement?: boolean
+  codexCommands?: boolean
+  workspaceGit?: boolean
   cursor: boolean
   antigravity: boolean
   pi?: boolean
@@ -172,7 +176,7 @@ export interface HostAuthorizationControl {
   setLoopbackPorts?(ports: readonly number[]): void
   pluginHttpOwner?(endpoint: string): string | undefined
   remoteRpcPlugins?(): import('./remote-rpc-plugins.js').RemoteRpcPlugin[]
-  setRemoteRpcAllowlist?(endpoints: readonly string[], grants?: ResolvedConfig['remoteRpcPluginGrants'], dsBotEnabled?: boolean): void
+  setRemoteRpcAllowlist?(endpoints: readonly string[], grants?: ResolvedConfig['remoteRpcPluginGrants'], dsBotEnabled?: boolean, agentShareEnabled?: boolean): void
   pairingControl?(action: 'start' | 'status' | 'confirm' | 'cancel', input: { sessionId?: string; verificationCode?: string }): Promise<import('./pairing-contract.js').HostPairingView | undefined>
   hostStatus(): {
     deviceId?: string

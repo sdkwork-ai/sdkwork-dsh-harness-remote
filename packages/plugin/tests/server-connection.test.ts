@@ -132,7 +132,7 @@ describe('HostServerConnection', () => {
       authenticate: async () => ({ accessToken: 'token' }),
     }
     const server = new HostServerConnection(
-      { ...config(), reconnect: { enabled: true, initialDelayMs: 1, maxDelayMs: 30_000, jitter: 0 } },
+      { ...config(), reconnect: { enabled: true, initialDelayMs: 4_000, maxDelayMs: 30_000, jitter: 0 } },
       { schemaVersion: 1, deviceId: 'host', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
       {} as IdentityStore, api as unknown as HostServerApi,
       { close: async () => {} } as unknown as ConnectionController, logger(),
@@ -146,7 +146,7 @@ describe('HostServerConnection', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(server.isOnline()).toBe(true)
       sockets[0]!.close(1006)
-      await vi.advanceTimersByTimeAsync(14_999)
+      await vi.advanceTimersByTimeAsync(2_999)
       expect(sockets).toHaveLength(1)
       await vi.advanceTimersByTimeAsync(1)
       expect(sockets).toHaveLength(2)
@@ -155,7 +155,7 @@ describe('HostServerConnection', () => {
       await vi.advanceTimersByTimeAsync(1)
       expect(api.forgetHostGateway).toHaveBeenCalledOnce()
       expect(sockets[1]!.readyState).toBe(3)
-      await vi.advanceTimersByTimeAsync(14_999)
+      await vi.advanceTimersByTimeAsync(5_999)
       expect(api.discoverHostGateway).toHaveBeenCalledTimes(2)
       await vi.advanceTimersByTimeAsync(1)
       expect(sockets).toHaveLength(3)
@@ -204,8 +204,8 @@ describe('HostServerConnection', () => {
   })
 
   it('rediscovers before reconnecting and follows a changed assignment with the same identity', async () => {
-    const primary = 'https://test-dsh.r2049.cn'
-    const discover = vi.fn().mockResolvedValueOnce({ origin: 'https://test-pro.r2049.cn', source: 'cache' }).mockResolvedValueOnce(undefined)
+    const primary = 'https://api-test.birdcoder.com'
+    const discover = vi.fn().mockResolvedValueOnce({ origin: 'https://api-test-pro.birdcoder.com', source: 'cache' }).mockResolvedValueOnce(undefined)
     const forgetHostGateway = vi.fn(async () => {})
     const api = { baseUrl: primary, forgetHostGateway, discoverHostGateway: discover, authenticate: async () => ({ accessToken: 'token' }) }
     const sockets: FakeWebSocket[] = []
@@ -607,12 +607,13 @@ describe('HostServerConnection', () => {
       remotePublicKey: hostKeys.publicKey,
       prologue: createNoisePrologue('connection-1', 'host-1', 'client-1'),
     })
-    socket.receive(createControlFrame('secure.handshake', {
+    const firstHandshake = createControlFrame('secure.handshake', {
       connectionId: 'connection-1',
       targetDeviceId: 'host-1',
       step: 1,
       data: toBase64Url(clientNoise.writeHandshake()),
-    }))
+    })
+    socket.receive(firstHandshake)
     await flush()
     const handshakeReply = JSON.parse(socket.sent[2]!)
     expect(handshakeReply).toMatchObject({ type: 'secure.handshake', payload: { step: 2, targetDeviceId: 'client-1' } })
@@ -677,13 +678,34 @@ describe('HostServerConnection', () => {
       counter: 1,
       ciphertext: toBase64Url(clientNoise.encrypt(encodeMessage(request))),
     }))
+    socket.receive(firstHandshake)
+    socket.receive(createControlFrame('ping', { nonce: 'after-disconnect' }))
     await flush()
+    expect(JSON.parse(socket.sent.at(-1)!)).toMatchObject({ type: 'pong', payload: { nonce: 'after-disconnect' } })
+    expect(connections.accept).toHaveBeenCalledTimes(1)
     expect(socket.readyState).toBe(1)
 
     await server.stop()
   })
 
-  it('attaches assigned Relay data sockets and keeps ciphertext off control', async () => {
+  it('still rejects a wrong target or handshake step even when the tunnel has disappeared', async () => {
+    const server = new HostServerConnection(
+      config(), { schemaVersion: 1, deviceId: 'host-1', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
+      {} as IdentityStore, {} as HostServerApi, {} as ConnectionController, logger(),
+    )
+    const internals = server as unknown as { handleHandshake(payload: unknown): Promise<void> }
+    await runScenarios([
+      { name: 'wrong target', targetDeviceId: 'host-2', step: 1 },
+      { name: 'wrong step', targetDeviceId: 'host-1', step: 2 },
+    ].map(({ name, targetDeviceId, step }) => ({
+      name, run: async () => {
+        await expect(internals.handleHandshake({ connectionId: 'gone', targetDeviceId, step, data: '' }))
+          .rejects.toMatchObject({ code: 'SECURE_CHANNEL_FAILED' })
+      },
+    })))
+  })
+
+  async function openAssignedRelay(handshakeFirst: boolean) {
     const hostKeys = generateKeyPair(new Uint8Array(32).fill(71))
     const clientKeys = generateKeyPair(new Uint8Array(32).fill(72))
     const identity: HostIdentity = {
@@ -742,7 +764,7 @@ describe('HostServerConnection', () => {
     await flush()
     control.open()
     control.receive(createControlFrame('hello.ack', { ...helloAck('control-relay'), capabilities: ['transport.relay', 'transport.relay.attach'] }))
-    control.receive(createControlFrame('connect.incoming', {
+    const incoming = {
       connectionId: 'connection-relay',
       clientDeviceId: peer.deviceId,
       clientIdentityKey: peer.publicKey,
@@ -752,7 +774,8 @@ describe('HostServerConnection', () => {
       relayTicket: 'dshrt.host-ticket',
       relayNodeId: 'relay-1',
       relayEpoch: 4,
-    }))
+    }
+    control.receive(createControlFrame('connect.incoming', incoming))
     await flush()
     expect(JSON.parse(control.sent[1]!)).toMatchObject({ type: 'connect.accepted', payload: { connectionId: 'connection-relay' } })
     control.receive(createControlFrame('transport.selected', {
@@ -773,9 +796,6 @@ describe('HostServerConnection', () => {
         ticket: 'dshrt.host-ticket',
       },
     })
-    data.receive({ v: 1, id: 'ready', type: 'relay.ready', timestamp: Date.now(), payload: { connectionId: 'connection-relay', epoch: 4 } })
-    await flush()
-
     const clientNoise = new NoiseIkSession({
       role: 'initiator',
       localPrivateKey: clientKeys.privateKey,
@@ -783,16 +803,33 @@ describe('HostServerConnection', () => {
       remotePublicKey: hostKeys.publicKey,
       prologue: createNoisePrologue('connection-relay', identity.deviceId, peer.deviceId),
     })
-    control.receive(createControlFrame('secure.handshake', {
+    const handshake = createControlFrame('secure.handshake', {
       connectionId: 'connection-relay',
       targetDeviceId: identity.deviceId,
       step: 1,
       data: toBase64Url(clientNoise.writeHandshake()),
-    }))
+    })
+    if (handshakeFirst) control.receive(handshake)
+    // The data socket may take seconds to attach. Control heartbeats must
+    // continue, and authentication must wait for both prerequisites.
+    control.receive(createControlFrame('ping', { nonce: 'while-attaching' }))
     await flush()
+    expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ type: 'pong', payload: { nonce: 'while-attaching' } })
+    expect(accepted).toBeUndefined()
+    data.receive({ v: 1, id: 'ready', type: 'relay.ready', timestamp: Date.now(), payload: { connectionId: 'connection-relay', epoch: 4 } })
+    await flush()
+    if (!handshakeFirst) {
+      control.receive(handshake)
+      await flush()
+    }
     const handshakeReply = JSON.parse(control.sent.find(frame => JSON.parse(frame).type === 'secure.handshake')!)
     clientNoise.readHandshake(fromBase64UrlForTest(handshakeReply.payload.data))
     expect(accepted).toBeDefined()
+    return { server, connections, accepted: accepted!, identity, peer, clientKeys, hostKeys, incoming, sockets, control, data, clientNoise }
+  }
+
+  it('attaches assigned Relay data sockets and keeps ciphertext off control', async () => {
+    const { server, accepted, identity, peer, control, data, clientNoise } = await openAssignedRelay(false)
     const request = createRpcRequest('harness.api.call', { method: 'host.describe', rpcId: 'relay-1', payload: {} })
     data.receive({
       v: 1,
@@ -807,10 +844,79 @@ describe('HostServerConnection', () => {
       },
     })
     await flush()
-    await accepted!.send(request)
+    await accepted.send(request)
     const outgoing = JSON.parse(data.sent[1]!)
     expect(outgoing).toMatchObject({ type: 'relay', payload: { connectionId: 'connection-relay', targetDeviceId: peer.deviceId, counter: 0 } })
     expect(control.sent.filter(frame => JSON.parse(frame).type === 'relay')).toHaveLength(0)
+    await server.stop()
+  })
+
+  it('keeps the active Relay channel when a second attach is cancelled before relay.ready', async () => {
+    const { server, connections, incoming, identity, control, sockets, accepted, data } = await openAssignedRelay(true)
+    // Delayed duplicates of the original connect must not replace its
+    // live data plane. A new connection ID can proceed independently.
+    control.receive(createControlFrame('connect.incoming', incoming))
+    await flush()
+    expect(control.sent.filter(frame => JSON.parse(frame).type === 'connect.accepted')).toHaveLength(1)
+
+    const cancelledId = 'connection-cancelled'
+    control.receive(createControlFrame('connect.incoming', { ...incoming, connectionId: cancelledId }))
+    control.receive(createControlFrame('transport.selected', { connectionId: cancelledId, targetDeviceId: identity.deviceId, transport: 'relay' }))
+    await flush()
+    const cancelled = sockets[2]!
+    cancelled.open()
+    control.receive(createControlFrame('error', {
+      code: 'CONNECTION_FAILED', message: 'remote disconnected', retryable: true, connectionId: cancelledId,
+    }))
+    await flush()
+    expect(cancelled.readyState).toBe(3)
+    expect(control.sent.filter(frame => JSON.parse(frame).type === 'error')).toHaveLength(0)
+    expect(connections.accept).toHaveBeenCalledTimes(1)
+
+    await accepted.send(createRpcRequest('harness.transport.describe', {}))
+    expect(data.sent).toHaveLength(2)
+    await server.stop()
+  })
+
+  it('does not send a late handshake reply when a second Relay channel closes during registration', async () => {
+    const { server, connections, incoming, identity, control, sockets, accepted, data, clientKeys, hostKeys, peer } = await openAssignedRelay(true)
+    // A second connection for the same client can disappear while its
+    // registration is queued. Its delayed callback must never publish step 2.
+    const connectionId = 'connection-interrupted'
+    let finishAccept!: () => void
+    const stalled = new Promise<void>(resolve => { finishAccept = resolve })
+    vi.mocked(connections.accept).mockImplementationOnce(() => stalled)
+    vi.mocked(connections.closeConnection).mockResolvedValueOnce(false)
+    const secondNoise = new NoiseIkSession({
+      role: 'initiator',
+      localPrivateKey: clientKeys.privateKey,
+      localPublicKey: clientKeys.publicKey,
+      remotePublicKey: hostKeys.publicKey,
+      prologue: createNoisePrologue(connectionId, identity.deviceId, peer.deviceId),
+    })
+    control.receive(createControlFrame('connect.incoming', { ...incoming, connectionId }))
+    control.receive(createControlFrame('transport.selected', { connectionId, targetDeviceId: identity.deviceId, transport: 'relay' }))
+    control.receive(createControlFrame('secure.handshake', {
+      connectionId, targetDeviceId: identity.deviceId, step: 1, data: toBase64Url(secondNoise.writeHandshake()),
+    }))
+    await flush()
+    const interrupted = sockets[2]!
+    interrupted.open()
+    interrupted.receive({ v: 1, id: 'ready', type: 'relay.ready', timestamp: Date.now(), payload: { connectionId, epoch: 4 } })
+    await flush()
+    expect(connections.accept).toHaveBeenCalledTimes(2)
+    const interruptedChannel = vi.mocked(connections.accept).mock.calls[1]![0]
+    interrupted.close()
+    await flush()
+    finishAccept()
+    await flush()
+    expect(() => interruptedChannel.onMessage(() => {})).toThrow(/closed/i)
+    expect(control.sent.filter(frame => JSON.parse(frame).type === 'secure.handshake')).toHaveLength(1)
+    expect(connections.closeConnection).toHaveBeenCalledTimes(1)
+    expect(connections.closeConnection).toHaveBeenCalledWith(connectionId, 'CONNECTION_FAILED')
+    expect(control.readyState).toBe(1)
+    await accepted.send(createRpcRequest('harness.transport.describe', {}))
+    expect(data.sent).toHaveLength(2)
     await server.stop()
   })
 
@@ -879,41 +985,53 @@ describe('HostServerConnection', () => {
     await server.stop()
   })
 
-  it('waits for a newer credential revision before resuming after AUTH_INVALID', async () => {
-    const keys = generateKeyPair(new Uint8Array(32).fill(13))
-    let revision = 'rev-1'
-    const api = {
-      baseUrl: 'https://dsh.r2049.cn',
-      forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
-      authenticate: vi.fn()
-        .mockRejectedValueOnce(new ServerApiError('AUTH_INVALID', 'stale token', false, 401))
-        .mockResolvedValue({ accessToken: 'renewed-access-token' }),
-      hasUsableStoredAuthorization: vi.fn(async () => true),
-      storedAuthorizationRevision: vi.fn(async () => revision),
-      resetCachedCredentials: vi.fn(),
-    } as unknown as HostServerApi
-    const server = new HostServerConnection(
-      { ...config(), reconnect: { ...config().reconnect, enabled: true } },
-      { schemaVersion: 1, deviceId: 'host-2', name: 'Host', fingerprint: 'HOST', ...keys },
-      { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      api,
-      { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
-      logger(),
-      () => new FakeWebSocket(),
-      undefined, undefined, undefined, undefined, 5,
-    )
+  it('waits for a newer credential revision before resuming rejected authorization', async () => {
+    const failures = [
+      { code: 'AUTH_INVALID', message: 'stale token' },
+      { code: 'TOKEN_EXPIRED', message: 'expired token' },
+    ] as const
+    await runScenarios(failures.map(({ code, message }) => ({
+      name: code,
+      async run() {
+        const keys = generateKeyPair(new Uint8Array(32).fill(13))
+        let revision = 'rev-1'
+        const api = {
+          baseUrl: 'https://dsh.r2049.cn',
+          forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
+          authenticate: vi.fn()
+            .mockRejectedValueOnce(new ServerApiError(code, message, false, 401))
+            .mockResolvedValue({ accessToken: 'renewed-access-token' }),
+          hasUsableStoredAuthorization: vi.fn(async () => true),
+          storedAuthorizationRevision: vi.fn(async () => revision),
+          resetCachedCredentials: vi.fn(),
+        } as unknown as HostServerApi
+        const server = new HostServerConnection(
+          { ...config(), reconnect: { ...config().reconnect, enabled: true } },
+          { schemaVersion: 1, deviceId: 'host-2', name: 'Host', fingerprint: 'HOST', ...keys },
+          { trustedPeer: vi.fn() } as unknown as IdentityStore,
+          api,
+          { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
+          logger(),
+          () => new FakeWebSocket(),
+          undefined, undefined, undefined, undefined, 5,
+        )
 
-    server.start()
-    await flush()
-    expect(api.authenticate).toHaveBeenCalledTimes(1)
-    expect(server.lastError()).toBe('AUTH_INVALID')
-    await new Promise(resolve => setTimeout(resolve, 25))
-    expect(api.authenticate).toHaveBeenCalledTimes(1)
+        try {
+          server.start()
+          await flush()
+          expect(api.authenticate).toHaveBeenCalledTimes(1)
+          expect(server.lastError()).toBe(code)
+          await new Promise(resolve => setTimeout(resolve, 25))
+          expect(api.authenticate).toHaveBeenCalledTimes(1)
 
-    revision = 'rev-2'
-    await vi.waitFor(() => expect(api.authenticate).toHaveBeenCalledTimes(2))
-    expect(api.resetCachedCredentials).toHaveBeenCalledTimes(1)
-    await server.stop()
+          revision = 'rev-2'
+          await vi.waitFor(() => expect(api.authenticate).toHaveBeenCalledTimes(2))
+          expect(api.resetCachedCredentials).toHaveBeenCalledTimes(1)
+        } finally {
+          await server.stop()
+        }
+      },
+    })))
   })
 
   it('captures the failed credential revision before external renewal can advance it', async () => {
@@ -982,43 +1100,6 @@ describe('HostServerConnection', () => {
       await server.stop()
       await rm(directory, { recursive: true, force: true })
     }
-  })
-
-  it('resumes after TOKEN_EXPIRED once credentials are renewed', async () => {
-    const keys = generateKeyPair(new Uint8Array(32).fill(13))
-    let revision = 'rev-1'
-    const api = {
-      baseUrl: 'https://dsh.r2049.cn',
-      forgetHostGateway: async () => {}, discoverHostGateway: async () => undefined,
-      authenticate: vi.fn()
-        .mockRejectedValueOnce(new ServerApiError('TOKEN_EXPIRED', 'expired token', false, 401))
-        .mockResolvedValue({ accessToken: 'renewed-access-token' }),
-      hasUsableStoredAuthorization: vi.fn(async () => true),
-      storedAuthorizationRevision: vi.fn(async () => revision),
-      resetCachedCredentials: vi.fn(),
-    } as unknown as HostServerApi
-    const server = new HostServerConnection(
-      { ...config(), reconnect: { ...config().reconnect, enabled: true } },
-      { schemaVersion: 1, deviceId: 'host-2', name: 'Host', fingerprint: 'HOST', ...keys },
-      { trustedPeer: vi.fn() } as unknown as IdentityStore,
-      api,
-      { close: vi.fn(async () => undefined) } as unknown as ConnectionController,
-      logger(),
-      () => new FakeWebSocket(),
-      undefined, undefined, undefined, undefined, 5,
-    )
-
-    server.start()
-    await flush()
-    expect(api.authenticate).toHaveBeenCalledTimes(1)
-    expect(server.lastError()).toBe('TOKEN_EXPIRED')
-    await new Promise(resolve => setTimeout(resolve, 25))
-    expect(api.authenticate).toHaveBeenCalledTimes(1)
-
-    revision = 'rev-2'
-    await vi.waitFor(() => expect(api.authenticate).toHaveBeenCalledTimes(2))
-    expect(api.resetCachedCredentials).toHaveBeenCalledTimes(1)
-    await server.stop()
   })
 
   it('does not wait for credential renewal when reconnect is disabled', async () => {
@@ -1410,6 +1491,50 @@ describe('HostServerConnection', () => {
     )
   })
 
+  it('detaches a closed channel before RTC cleanup can race a replacement with the same ID', async () => {
+    const connections = {
+      closeConnection: vi.fn(async () => true),
+      close: vi.fn(async () => undefined),
+    }
+    const server = new HostServerConnection(
+      config(), { schemaVersion: 1, deviceId: 'host-1', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
+      {} as IdentityStore, {} as HostServerApi, connections as unknown as ConnectionController, logger(),
+    )
+    const internals = server as unknown as {
+      tunnels: Map<string, unknown>
+      dropTunnel(id: string): Promise<void>
+    }
+    const connectionId = 'connection-reused'
+    let completeClose!: () => void
+    const closing = new Promise<void>(resolve => { completeClose = resolve })
+    const rtc = { close: () => closing }
+    internals.tunnels.set(connectionId, { connectionId, rtc, channel: {} })
+    const dropping = internals.dropTunnel(connectionId)
+    expect(connections.closeConnection).toHaveBeenCalledOnce()
+    const dataSocket = { close: vi.fn() }
+    const draining = { close: vi.fn(async () => undefined) }
+    const replacement = {
+      connectionId,
+      channel: { close: vi.fn(async () => undefined) },
+      rtc: { close: vi.fn(async () => { throw new Error('RTC already gone') }) },
+      drainingRtcs: new Set([draining]),
+      dataSocket,
+    }
+    internals.tunnels.set(connectionId, replacement)
+    completeClose()
+    await dropping
+    expect(connections.closeConnection).toHaveBeenCalledOnce()
+    expect(replacement.channel.close).not.toHaveBeenCalled()
+    expect(internals.tunnels.get(connectionId)).toBe(replacement)
+    await server.stop()
+    expect(replacement.channel.close).toHaveBeenCalledOnce()
+    expect(replacement.rtc.close).toHaveBeenCalledOnce()
+    expect(draining.close).toHaveBeenCalledOnce()
+    expect(replacement.drainingRtcs.size).toBe(0)
+    expect(dataSocket.close).toHaveBeenCalledOnce()
+    expect(connections.close).toHaveBeenCalledOnce()
+  })
+
   it('notifies the Server and closes the RTC when an authenticated channel is closed directly', async () => {
     const hostKeys = generateKeyPair()
     const clientKeys = generateKeyPair()
@@ -1717,20 +1842,19 @@ describe('HostServerConnection', () => {
     } })))
   })
 
-  it('backs off the first reconnect after every close into the maxDelayMs window', async () => {
+  it('backs off the first reconnect after every close into the initial jitter window', async () => {
     await runScenarios([
       { name: '4001/server shutdown', code: 4001, reason: 'server shutdown' },
       { name: '4009/server shutdown', code: 4009, reason: 'server shutdown' },
       { name: '4009/heartbeat timeout', code: 4009, reason: 'heartbeat timeout' },
       { name: '1006/network drop', code: 1006, reason: '' },
     ].map(row => ({ name: row.name, run: async () => {
+      vi.useFakeTimers()
       try {
         const sockets: FakeWebSocket[] = []
         const cfg = config()
         const server = new HostServerConnection(
-          // Host reconnect config here is initial 100ms / max 400ms; every
-          // close now draws from the full [0, maxDelayMs] window, so the same
-          // 0.9 draw waits 360ms regardless of the close reason.
+          // First retry uses the configured initial window for every retryable close.
           { ...cfg, forceRelay: false, reconnect: { ...cfg.reconnect, enabled: true, initialDelayMs: 100, maxDelayMs: 400, jitter: 0 } },
           { schemaVersion: 1, deviceId: 'host-shutdown', name: 'Host', fingerprint: 'HOST', ...generateKeyPair() },
           { trustedPeer: vi.fn() } as unknown as IdentityStore,
@@ -1742,20 +1866,23 @@ describe('HostServerConnection', () => {
         random.mockReturnValue(0.9)
         try {
           server.start()
-          await flush()
-          sockets[0]!.open()
-          sockets[0]!.receive(createControlFrame('hello.ack', helloAck('control-shutdown')))
-          await vi.waitFor(() => expect(server.isOnline()).toBe(true))
-          sockets[0]!.close(row.code, row.reason)
-          // The close handler runs on a later turn; wait for the backoff draw,
-          // then assert no socket was created ahead of its timer.
-          await vi.waitFor(() => expect(random).toHaveBeenCalled())
-          expect(sockets).toHaveLength(1)
-          await new Promise(resolve => setTimeout(resolve, 200))
-          // 0.9 x 400ms = 360ms: still waiting at 200ms, connected by ~400ms.
-          expect(sockets).toHaveLength(1)
-          await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 2_000 })
-          expect(server.isOnline()).toBe(false)
+          await vi.advanceTimersByTimeAsync(0)
+          for (let round = 0; round < 3; round++) {
+            sockets[round]!.open()
+            sockets[round]!.receive(createControlFrame('hello.ack', helloAck('control-shutdown')))
+            await vi.advanceTimersByTimeAsync(0)
+            expect(server.isOnline()).toBe(true)
+            // A short flap keeps the growing window; a stable connection resets it.
+            if (round === 2) await vi.advanceTimersByTimeAsync(5_000)
+            sockets[round]!.close(row.code, row.reason)
+            await vi.advanceTimersByTimeAsync(0)
+            const delay = round === 1 ? 190 : 95
+            await vi.advanceTimersByTimeAsync(delay - 1)
+            expect(sockets).toHaveLength(round + 1)
+            await vi.advanceTimersByTimeAsync(1)
+            expect(sockets).toHaveLength(round + 2)
+            expect(server.isOnline()).toBe(false)
+          }
         } finally { await server.stop() }
       } finally {
         vi.useRealTimers()
@@ -1795,7 +1922,7 @@ describe('HostServerConnection', () => {
       internals.tunnels.set('connection-rtc', { connectionId: 'connection-rtc', transport: 'p2p', rtc, channel, lease })
       sockets[0]!.close(1012, 'Server restart')
       // Exercise the maximum jitter delay without racing a wall-clock timeout.
-      await vi.advanceTimersByTimeAsync(cfg.reconnect.maxDelayMs - 1)
+      await vi.advanceTimersByTimeAsync(cfg.reconnect.initialDelayMs - 1)
       expect(sockets).toHaveLength(1)
       await vi.advanceTimersByTimeAsync(1)
       expect(sockets).toHaveLength(2)
@@ -2138,37 +2265,50 @@ describe('pinned peer identity rotation', () => {
       () => ['harness.api.v1'],
       '0.1.0-rc.8',
     )
-    server.start()
-    await flush()
-    socket.open()
-    await flush()
-    socket.receive(createControlFrame('hello.ack', {
-      protocol: 1,
-      serverVersion: '0.1.0',
-      connectionSessionId: 'control-1',
-      heartbeatIntervalMs: 25_000,
-      maxControlFrameBytes: 65_536,
-      maxRelayFrameBytes: 1_048_576,
-      capabilities: ['transport.relay'],
-    }))
-    await flush()
-    socket.receive(createControlFrame('connect.incoming', {
-      connectionId: 'connection-rotation',
-      clientDeviceId: 'client-1',
-      clientIdentityKey: NEW_KEY,
-      authorization: 'account',
-      preferredTransports: ['relay'],
-    }))
-    await flush()
-    const types = socket.sent.map(frame => (JSON.parse(frame) as { type?: string }).type)
-    return { trustPeer, types }
+    try {
+      server.start()
+      await flush()
+      socket.open()
+      await flush()
+      socket.receive(createControlFrame('hello.ack', {
+        protocol: 1,
+        serverVersion: '0.1.0',
+        connectionSessionId: 'control-1',
+        heartbeatIntervalMs: 25_000,
+        maxControlFrameBytes: 65_536,
+        maxRelayFrameBytes: 1_048_576,
+        capabilities: ['transport.relay'],
+      }))
+      await flush()
+      socket.receive(createControlFrame('connect.incoming', {
+        connectionId: 'connection-rotation',
+        clientDeviceId: 'client-1',
+        clientIdentityKey: NEW_KEY,
+        authorization: 'account',
+        preferredTransports: ['relay'],
+      }))
+      await flush()
+      const types = socket.sent.map(frame => (JSON.parse(frame) as { type?: string }).type)
+      return { trustPeer, types }
+    } finally {
+      await server.stop()
+    }
   }
 
-  it('rejects a stale pinned peer key by default', async () => {
-    const { trustPeer, types } = await rotationHarness({ rotate: false })
-    expect(types).toContain('connect.rejected')
-    expect(types).not.toContain('connect.accepted')
-    expect(trustPeer).not.toHaveBeenCalled()
+  it('rejects stale pins without opt-in or with a different membership', async () => {
+    const cases = [
+      { name: 'rotation disabled', rotate: false },
+      { name: 'cross-membership', rotate: true, descriptorMembershipId: 'membership-OTHER' },
+    ]
+    await runScenarios(cases.map(({ name, ...options }) => ({
+      name,
+      async run() {
+        const { trustPeer, types } = await rotationHarness(options)
+        expect(types).toContain('connect.rejected')
+        expect(types).not.toContain('connect.accepted')
+        expect(trustPeer).not.toHaveBeenCalled()
+      },
+    })))
   })
 
   it('rotates the stale pin for the same membership when opted in', async () => {
@@ -2180,13 +2320,6 @@ describe('pinned peer identity rotation', () => {
       publicKey: NEW_KEY,
       membershipId: 'membership-1',
     }))
-  })
-
-  it('still rejects cross-membership rotation attempts', async () => {
-    const { trustPeer, types } = await rotationHarness({ rotate: true, descriptorMembershipId: 'membership-OTHER' })
-    expect(types).toContain('connect.rejected')
-    expect(types).not.toContain('connect.accepted')
-    expect(trustPeer).not.toHaveBeenCalled()
   })
 })
 
@@ -4471,6 +4604,7 @@ describe('HostServerConnection close and failure observability', () => {
           connectionSessionId: obsSessionDigest,
           uptimeMs: 42_000,
           retainOnClose: true,
+          tunnels: 0,
         },
       },
       {
@@ -4485,6 +4619,7 @@ describe('HostServerConnection close and failure observability', () => {
           connectionSessionId: obsSessionDigest,
           uptimeMs: 42_000,
           retainOnClose: true,
+          tunnels: 0,
         },
       },
       {
@@ -4500,6 +4635,7 @@ describe('HostServerConnection close and failure observability', () => {
           connectionSessionId: obsSessionDigest,
           uptimeMs: 42_000,
           retainOnClose: true,
+          tunnels: 0,
         },
       },
       {
@@ -4514,6 +4650,7 @@ describe('HostServerConnection close and failure observability', () => {
           connectionSessionId: obsSessionDigest,
           uptimeMs: 42_000,
           retainOnClose: true,
+          tunnels: 0,
           reroute: true,
         },
       },
@@ -4529,6 +4666,7 @@ describe('HostServerConnection close and failure observability', () => {
           connectionSessionId: obsSessionDigest,
           uptimeMs: 42_000,
           retainOnClose: true,
+          tunnels: 0,
         },
       },
       {

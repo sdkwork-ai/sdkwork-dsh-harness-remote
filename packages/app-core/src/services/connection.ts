@@ -106,6 +106,7 @@ export class AndroidRemoteConnection {
   private compactHistorySupported = false
   private filterHistoryToolsSupported = false
   private memberRelayUpload = false
+  private maxUploadBytes?: number
   private binaryUploads = false
   private lanWeb = false
   private lanWebIpv6 = false
@@ -418,6 +419,7 @@ export class AndroidRemoteConnection {
       this.compactHistorySupported = features.capabilities.includes('remote.history.compact.v1')
       this.filterHistoryToolsSupported = features.capabilities.includes('remote.history.filter-tools.v1')
       this.memberRelayUpload = features.capabilities.includes(MEMBER_RELAY_UPLOAD_CAPABILITY)
+      this.maxUploadBytes = features.maxUploadBytes
       this.binaryUploads = features.capabilities.includes('workspace.upload.v1') && features.capabilities.includes('workspace.upload.binary.v1')
       const sender = this.binaryUploads && features.capabilities.includes(LAN_UPLOAD_CAPABILITY) ? nativeWebSocketSender() : undefined
       const carrier = this.transport
@@ -445,6 +447,21 @@ export class AndroidRemoteConnection {
         )
         const retries = new Map<string, number[]>()
         const timers = new Set<ReturnType<typeof setTimeout>>()
+        // Let an imminent settlement win. A presentation gap alone must never
+        // retire a healthy carrier or consume the transport recovery budget.
+        let repairs: number[] = []
+        alpha.onAssistantGap = (sessionId, matches) => {
+          const timer = setTimeout(() => {
+            timers.delete(timer)
+            if (this.core !== core || !matches(sessionId) || !options.onFollowInterrupted) return
+            const now = Date.now()
+            repairs = repairs.filter(time => now - time < 60_000)
+            if (repairs.length >= 2) return
+            repairs.push(now)
+            options.onFollowInterrupted(matches)
+          }, 100)
+          timers.add(timer)
+        }
         const retire = (retryable: boolean) => {
           if (this.core !== core) return
           void this.close().catch(() => undefined)
@@ -710,7 +727,7 @@ export class AndroidRemoteConnection {
   requireSessionTools(sessionId?: string): SessionTools {
     for (const backend of this.acpBackends) {
       if (sessionId?.startsWith(`${backend}:`) && this.cursor !== undefined) {
-        return new AcpSessionTools(this.cursor, backend, () => workspaceUploadMaxBytes(this.getStats()?.mode, this.memberRelayUpload))
+        return new AcpSessionTools(this.cursor, backend, () => workspaceUploadMaxBytes(this.getStats()?.mode, this.memberRelayUpload, this.maxUploadBytes))
       }
     }
     if (this.sessionTools === undefined) throw Object.assign(new Error('Native session tools require a compatible Host.'), { code: 'FEATURE_NOT_SUPPORTED' })
@@ -799,32 +816,38 @@ export class AndroidRemoteConnection {
 
   getStats() {
     const stats = this.core?.getStats()
-    return stats && this.memberRelayUpload ? { ...stats, memberRelayUpload: true } : stats
+    if (!stats) return stats
+    return {
+      ...stats,
+      ...(this.memberRelayUpload ? { memberRelayUpload: true } : {}),
+      ...(this.maxUploadBytes === undefined ? {} : { maxUploadBytes: this.maxUploadBytes }),
+    }
   }
 
   /** A locally open socket can be half-open after the OS suspends networking. */
-  checkHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS, options?: { confirm?: boolean; fresh?: boolean }): Promise<boolean> {
+  checkHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS, options?: { confirm?: boolean; fresh?: boolean; progressTimeoutMs?: number }): Promise<boolean> {
     const core = this.core
     if (core === undefined || !core.getStats().connected) return Promise.resolve(false)
+    const progressTimeoutMs = options?.confirm ? Math.min(timeoutMs, 3_000, options.progressTimeoutMs ?? 3_000) : 0
     const flight = this.healthFlight
     if (flight?.core === core && !options?.fresh) {
       // A second deadline on the same stalled periodic RPC is not an
       // independent confirmation. Accept success from either read-only RPC.
       if (options?.confirm) {
         const pending = this.raceHealthDeadline(flight.result, timeoutMs)
-        const fresh = this.probeHealth(core, timeoutMs, true)
+        const fresh = this.probeHealth(core, timeoutMs, progressTimeoutMs)
         return Promise.race([pending, fresh]).then(ok => ok || Promise.all([pending, fresh]).then(([a, b]) => a || b))
       }
       // A caller with a tighter budget must not inherit the longer budget of an
       // in-flight probe: a resume that races the periodic probe still has to
-      // give up after its own 2s. Only share the result when the probe will
+      // respect its own deadline. Only share the result when the probe will
       // settle within the caller's budget; otherwise settle the caller at its
       // own deadline without disturbing the shared flight for the core.
       return flight.deadline - Date.now() <= timeoutMs
         ? flight.result
         : this.raceHealthDeadline(flight.result, timeoutMs)
     }
-    const result = this.probeHealth(core, timeoutMs, options?.confirm)
+    const result = this.probeHealth(core, timeoutMs, progressTimeoutMs)
     this.healthFlight = { core, result, deadline: Date.now() + timeoutMs }
     void result.finally(() => {
       if (this.healthFlight?.result === result) this.healthFlight = undefined
@@ -842,7 +865,7 @@ export class AndroidRemoteConnection {
     })
   }
 
-  private async probeHealth(core: RemoteClientCore, timeoutMs: number, confirm = false): Promise<boolean> {
+  private async probeHealth(core: RemoteClientCore, timeoutMs: number, progressTimeoutMs = 0): Promise<boolean> {
     const startedAt = Date.now()
     const before = this.secureChannel?.authenticatedReceiveCount
     try {
@@ -859,12 +882,11 @@ export class AndroidRemoteConnection {
       })
       // One-way traffic buys one bounded read-only check, never a successful
       // verdict, a lease renewal or an unlimited extension of a silent uplink.
-      if (confirm && error instanceof RemoteClientError && error.code === 'RPC_TIMEOUT'
+      if (progressTimeoutMs > 0 && error instanceof RemoteClientError && error.code === 'RPC_TIMEOUT'
         && this.core === core && core.getStats().connected && before !== undefined
         && (this.secureChannel?.authenticatedReceiveCount ?? 0n) > before) {
-        const budget = Math.min(timeoutMs, 3_000)
-        connectionLog('carrier-check', { phase: 'recheck', reason: 'authenticated-progress', timeoutMs: budget })
-        const success = await this.probeHealth(core, budget)
+        connectionLog('carrier-check', { phase: 'recheck', reason: 'authenticated-progress', timeoutMs: progressTimeoutMs })
+        const success = await this.probeHealth(core, progressTimeoutMs)
         if (this.core === core) {
           connectionLog('carrier-check', { reason: 'authenticated-progress', outcome: success ? 'kept' : 'failed' })
         }
@@ -969,6 +991,7 @@ export class AndroidRemoteConnection {
     this.sameLinkIpv6PairProbe = false
     this.lanWebIpv6 = false
     this.memberRelayUpload = false
+    this.maxUploadBytes = undefined
     this.binaryUploads = false
     this.relayUpgrade = undefined
     const upgrader = this.upgrader

@@ -11,7 +11,7 @@ import { cursorNativeId } from '../services/cursor'
 import { connectionLog } from '../services/connection-log'
 import { AndroidRemoteRuntime } from '../services/remote-runtime'
 import { saveRecentWorkspaces } from '../services/storage'
-import type { ModelSelection, MuxStreamFrame, RemoteSession, SessionModels, WorkspaceShortcut, WorkspaceView } from '../types'
+import type { ChatItem, HistoryEntry, ModelSelection, MuxStreamFrame, RemoteSession, SessionModels, WorkspaceShortcut, WorkspaceView } from '../types'
 import { acpClientForBackend, acpUnavailableMessage, hasAcpBackendFor } from './acp-backend-helpers'
 import { reconcileAcpStream } from './acp-reconcile'
 import type { StoreAccess } from './store-state'
@@ -83,6 +83,8 @@ export class SessionRuntime {
   activeCodexStream: CodexStream | undefined
   activeCodexTimeline: CodexTimelineState | undefined
   activeCursorStream: AcpStream | undefined
+  codexReconcileGeneration = 0
+  acpReconcileGeneration = 0
   acpFrameRevision = 0
   /** Last terminal (`prompt_completed` / `prompt_failed`) frame ordinal per session. */
   readonly acpTerminalRevisions = new Map<string, number>()
@@ -127,6 +129,22 @@ export class SessionRuntime {
   readonly offlineOnlySessionIds = new Set<string>()
   historyCompactMode?: boolean
   readonly browsePages = new Map<string, {oldestLoadedSeq?: number; historyHasMore: boolean}>()
+  private readonly olderAcpPages = new Map<string, ChatItem[]>()
+  private olderAcpScope?: string
+  get acpOlderHistory(): Map<string, ChatItem[]> {
+    const scope = browseMemory.browseScope(this.store.get())
+    if (scope !== this.olderAcpScope) {
+      this.olderAcpPages.clear()
+      this.olderAcpScope = scope
+    }
+    return this.olderAcpPages
+  }
+  pendingFollow?: {
+    sessionId: string
+    current: () => boolean
+    hasLifecycle: boolean
+    deltas: HistoryEntry[]
+  }
   sessionReadAbort: AbortController | undefined
   sessionReadRetry = false
   sessionLoadGeneration = 0
@@ -143,7 +161,7 @@ export class SessionRuntime {
   constructor(private readonly store: StoreAccess, private readonly subscribe?: (listener: () => void) => () => void) {}
 
   /** Wait for the current operation without spending another read or replacing a new session. */
-  scheduleSessionRestore(session: RemoteSession, attempt: number, delayMs: number): void {
+  scheduleSessionRestore(session: RemoteSession, attempt: number, delayMs: number, matches?: (id: string) => boolean): void {
     const generation = this.connectionGeneration
     const load = this.sessionLoadGeneration
     const host = this.store.get().selectedDevice?.deviceId
@@ -160,7 +178,8 @@ export class SessionRuntime {
       const selected = state.selectedSession
       if (signal?.aborted || generation !== this.connectionGeneration || load !== this.sessionLoadGeneration
         || state.reauthRequired || state.connection.phase !== 'connected' || !host || state.selectedDevice?.deviceId !== host
-        || selected?.sessionId !== session.sessionId || selected.backend !== session.backend) return cancel()
+        || selected?.sessionId !== session.sessionId || selected.backend !== session.backend
+        || matches?.(session.sessionId) === false) return cancel()
       if (state.busyAction) {
         if (!unsubscribe) {
           connectionLog('session-restore', { generation, phase: 'paused', reason: 'busy', attempt })

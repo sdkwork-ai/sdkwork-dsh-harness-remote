@@ -13,6 +13,7 @@
  */
 import { installRemoteUploadCarrier, type UploadService } from './remote-upload-client.js'
 import { ControlRouteUnavailableError, classifyIamForwardFailure, coalesceControlReads, unwrapControlResult } from './client/control-result.js'
+import { followCodexLocale, type CommandLocaleSource } from './client/codex-command-locale.js'
 import type { ControlResult, RemoteStatus, SessionsClientServiceLike } from './client/types.js'
 import { CONTROL_RPC_PREFIX, STATUS_STREAM_PATH } from './control-route.js'
 import { createPluginRouteCatalogGuard, createPluginRouteFetch } from './plugin-route-client.js'
@@ -59,9 +60,10 @@ const isHostcTunnel = (() => {
 })()
 const originalPluginFetch = window.fetch
 const lanOrigin = window.location?.protocol === 'http:' && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(window.location.hostname)
-const desktopWindow = window as Window & { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown }
+const desktopWindow = window as Window & { __TAURI_INTERNALS__?: unknown; __TAURI__?: unknown; dshDesktop?: unknown }
 const isDesktopShell = desktopWindow.__TAURI_INTERNALS__ !== undefined
   || desktopWindow.__TAURI__ !== undefined
+  || desktopWindow.dshDesktop !== undefined
   || (typeof document !== 'undefined'
     && typeof document.documentElement?.hasAttribute === 'function'
     && document.documentElement.hasAttribute('data-windows-titlebar'))
@@ -97,6 +99,7 @@ window.__ModuleLoader__.load({
     function apply(ctx: {
       connection: { rpc: { call(channel: string, endpoint: string, payload: unknown): Promise<ControlResult> }; reconnect?(): void }
       sessions: SessionsClientServiceLike
+      get<T = unknown>(name: string): T | undefined
       effect(effect: () => (() => void), label: string): void
       inject(services: string[], callback: (ctx: {
         effect(effect: () => (() => void), label: string): void
@@ -154,6 +157,11 @@ window.__ModuleLoader__.load({
             })
           },
         })
+      const hostLocale = ctx.get<CommandLocaleSource>('locale')
+      if (!isHostcTunnel && hostLocale) {
+        ctx.effect(() => followCodexLocale(hostLocale, statusFeed, locale => control('codex.commands.locale', { locale })),
+          'ds-harness-remote: Codex command language')
+      }
       ctx.inject(['fileUpload'], uploadContext => {
         const service = uploadContext.get<UploadService>('fileUpload')
         if (service === undefined || isHostcTunnel || typeof originalPluginFetch !== 'function') return

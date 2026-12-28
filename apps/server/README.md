@@ -26,7 +26,7 @@ The single-process Server encrypts short-lived pairing records with a key derive
 
 ## Refresh response recovery
 
-If a refresh succeeds but its response is lost, retrying the previous refresh token returns the same successor pair, including after a Server restart. Recovery remains available until that successor is rotated again, revoked, or expired; it does not extend either token's lifetime. An expired recovered access token can be replaced by rotating the recovered refresh token. Older tokens are rejected without revoking current credentials.
+If a refresh succeeds but its response is lost, retrying the previous refresh token returns the same successor pair, including after a Server restart. Recovery requires an unexpired predecessor and ends when the successor rotates, is revoked, or expires; it does not extend either token's lifetime. An expired recovered access token can be replaced by rotating the recovered refresh token. Older tokens are rejected without revoking current credentials.
 
 Existing device state remains compatible. Tokens already consumed before this Server upgrade have no recovery metadata and cannot be recovered. Revoked or expired credentials still require sign-in. Updating the Plugin alone does not add this Server behavior. Recovery metadata contains no plaintext bearer tokens; see [the refresh protocol](../../docs/protocol.md#82-refresh).
 
@@ -133,8 +133,11 @@ Open <http://localhost:8080>. Set the same Server URL on your Host and Client, t
 | `DSH_SERVER_TURN_USERNAME` | Static TURN username for deployments that cannot use a shared secret; mutually exclusive with `DSH_SERVER_TURN_SECRET` |
 | `DSH_SERVER_TURN_PASSWORD` | Static TURN password; must be set together with `DSH_SERVER_TURN_USERNAME` |
 | `DSH_SERVER_TURN_TTL_SECONDS` | TURN credential lifetime in seconds, 60–3600, default `300` (applies to short-lived credentials only) |
+| `DSH_SERVER_MAX_UPLOAD_BYTES` | Optional TURN/Relay file-transfer limit in bytes, 1–1073741824. Empty keeps the plugin defaults (20 MiB, or 100 MiB for members). LAN/P2P remains capped at 1 GiB by the plugin. |
 | `DSH_SERVER_ATTENTION_WEBHOOK_URL` | Optional zero-plaintext blind attention webhook URL; empty (default) disables it. Allows only `https:` or loopback `http://127.0.0.1` / `http://localhost` / `http://[::1]`, rejects embedded credentials, and never follows redirects |
 | `DSH_SERVER_DEVICE_PAIRING_ENABLED` | Device QR pairing (`dsh-pairing-v1` / `fragment-ticket-v1`), default `1`. Set `0` to disable `/api/v1/device-pairing/*` and omit `devicePairing` from `/api/v1/auth/oauth/providers` |
+| `DSH_SERVER_REFRESH_SLIDING_ENABLED` | Default `0` keeps the initial 30-day deadline. Set to `1` to renew for 30 days on each successful device token rotation. An expired token cannot renew. A stolen token in regular use can stay valid until revocation or the configured limit. |
+| `DSH_SERVER_REFRESH_MAX_LIFETIME_DAYS` | Optional with sliding enabled. Set an integer from 30 to 36500 (e.g. `365`) to cap renewed deadlines from initial device authorization. Empty means no cap. Changes apply on rotation and do not rewrite existing deadlines. |
 
 For public access, use an HTTPS reverse proxy and set `DSH_SERVER_PUBLIC_URL` to your domain. The proxy must support WebSocket Upgrade at `/ws/v1/connect` with an idle timeout above 75 seconds.
 
@@ -152,6 +155,7 @@ The Server coordinates the same four paths as the hosted Server: `LAN -> P2P -> 
 
 - It forwards WebRTC `signal.offer` / `signal.answer` / `signal.ice` between the two devices of an authorized connection, and forwards the initiator's `transport.selected` (including the legacy `lan -> p2p` downgrade for older Hosts).
 - It issues short-lived STUN/TURN servers through `GET /api/v1/turn/credentials` only to the two devices of an establishing connection. TURN credentials use the coturn REST API: `username=<expiryUnixSeconds>:<deviceId>`, `credential=base64(HMAC-SHA1(secret, username))`.
+- `DSH_SERVER_MAX_UPLOAD_BYTES` optionally overrides the TURN/Relay file-transfer limit. The Server includes it in `connect.incoming`; the Host advertises the effective value to the Client and both enforce it. Leaving it empty preserves the existing 20 MiB / 100 MiB member tiers. LAN/P2P remains 1 GiB because that traffic does not pass through the Server.
 - It never sees or decrypts session traffic: WebRTC carries Noise ciphertext directly, TURN only forwards WebRTC packets, and Relay forwards ciphertext over WebSocket.
 - Clients fall back to encrypted Relay when WebRTC is unavailable. Empty STUN and TURN lists still allow direct LAN connections through host candidates. Set `DSH_SERVER_WEBRTC_ENABLED=0` to disable server-coordinated WebRTC on `/ws/v1/connect` and advertise `webrtcEnabled: false`. Because the Server blind-forwards Noise ciphertext, also blocking in-band WebRTC upgrades (`remote.transport.upgrade.v1`) requires either an updated Host plugin or an updated Client (auto-mode mobile clients otherwise attempt in-band upgrades against older Host plugins).
 

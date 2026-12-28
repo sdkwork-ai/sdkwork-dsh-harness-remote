@@ -35,6 +35,7 @@ import {
   normalizeHelloTimeoutMs,
   normalizeMaxFramesPerSec,
   parseAttentionWebhookUrl,
+  parseMaxUploadBytes,
 } from './config.js'
 
 export interface DevicePairingConfig {
@@ -53,6 +54,7 @@ export interface Config {
   trustedProxyIps?: readonly string[]
   helloTimeoutMs?: number
   webrtcFallbackTimeoutMs?: number
+  maxUploadBytes?: number
   webrtcEnabled?: boolean
   heartbeatIntervalMs?: number
   heartbeatDisconnectMs?: number
@@ -61,6 +63,7 @@ export interface Config {
   logLevel?: LogLevel
   ice?: IceConfig
   p2p?: { enabled: boolean; history?: P2pHistory }
+  refreshPolicy?: import('./config.js').RefreshPolicy
   devicePairing?: boolean | DevicePairingConfig
   attentionWebhookUrl?: string
   attentionWebhookOptions?: Omit<AttentionWebhookOptions, 'logger'>
@@ -100,6 +103,7 @@ export {
   normalizeForceTerminateGraceMs,
   normalizeMaxFramesPerSec,
   parseAttentionWebhookUrl,
+  parseMaxUploadBytes,
   HELLO_TIMEOUT_MS_RANGE,
   HEARTBEAT_INTERVAL_MS_RANGE,
   HEARTBEAT_DISCONNECT_MS_MAX,
@@ -199,7 +203,7 @@ export function createRemoteServer(config: Config) {
     ? { enabled: config.devicePairing }
     : (config.devicePairing ?? {})
   const pairingEnabled = pairingCfg.enabled !== false
-  const store = new Store(config.dataFile, config.account.trim(), config.password, pairingEnabled)
+  const store = new Store(config.dataFile, config.account.trim(), config.password, pairingEnabled, config.refreshPolicy)
   const assets = readAssets()
   const sessions = new Map<string, number>()
   const limits = new Map<string, { count: number; until: number }>()
@@ -265,6 +269,7 @@ export function createRemoteServer(config: Config) {
     p2p,
     ...timing,
     webrtcFallbackTimeoutMs: config.webrtcFallbackTimeoutMs,
+    maxUploadBytes: config.maxUploadBytes,
     webrtcEnabled: config.webrtcEnabled,
     maxFramesPerSec: normalizeMaxFramesPerSec(config.maxFramesPerSec),
     logLevel: config.logLevel,

@@ -19,6 +19,11 @@ return primitives.Switch }
   var CONTROL_RPC_PREFIX = "/ds-harness-remote", STATUS_STREAM_ENDPOINT = "status.events";
   var STATUS_STREAM_PATH = `${CONTROL_RPC_PREFIX}/${STATUS_STREAM_ENDPOINT}`;
 
+  // packages/protocol/dist/format.js
+  function formatWorkspaceUploadBytes(bytes) {
+    return !Number.isFinite(bytes) || bytes <= 0 ? "0 B" : bytes >= 1024 ** 3 ? `${(bytes / 1073741824).toFixed(2).replace(/\.?0+$/, "")} GiB` : bytes >= 1024 ** 2 ? `${(bytes / 1048576).toFixed(2).replace(/\.?0+$/, "")} MiB` : bytes >= 1024 ? `${(bytes / 1024).toFixed(1).replace(/\.?0+$/, "")} KiB` : `${Math.floor(bytes)} B`;
+  }
+
   // packages/plugin/src/remote-upload-client.ts
   var REMOTE_UPLOAD_MAX_BYTES = 192 * 1024 * 1024;
   function installRemoteUploadCarrier(service, feed, original, baseUrl, t) {
@@ -54,7 +59,7 @@ return primitives.Switch }
       if (envelope.type !== "server-response" || envelope.rpcId !== rpcId || envelope.result?.ok !== !0) {
         let details = envelope.result?.error?.details, bytes = details?.uploadLimitBytes;
         if (t && envelope.rpcId === rpcId && typeof bytes == "number" && Number.isSafeInteger(bytes) && bytes > 0) {
-          let size = bytes === 1073741824 ? "1 GiB" : `${bytes / 1048576} MiB`;
+          let size = formatWorkspaceUploadBytes(bytes);
           throw new Error(t(details?.relay ? "relayUploadTooLarge" : "uploadTooLarge", { size }));
         }
         throw new Error(envelope.result?.error?.message ?? "Remote upload requires an updated Host plugin.");
@@ -125,6 +130,15 @@ return primitives.Switch }
     }
     return result.value;
   }
+  function isNonRetryableControlError(reason) {
+    if (typeof reason != "object" || reason === null || !("details" in reason)) return !1;
+    let details = reason.details;
+    return typeof details == "object" && details !== null && details.retryable === !1;
+  }
+  function classifyIamForwardFailure(reason) {
+    let code = reason instanceof Error && "code" in reason && typeof reason.code == "string" ? reason.code : reason instanceof ControlRouteUnavailableError ? "CONTROL_ROUTE_UNAVAILABLE" : "UNKNOWN", retryable = !isNonRetryableControlError(reason);
+    return { code, retryable, replaySnapshot: retryable };
+  }
   function coalesceControlReads() {
     let inFlight = /* @__PURE__ */ new Map();
     return (key, run) => {
@@ -138,6 +152,28 @@ return primitives.Switch }
         inFlight.get(key) === request && inFlight.delete(key);
       };
       return request.then(clear, clear), request;
+    };
+  }
+
+  // packages/plugin/src/client/codex-command-locale.ts
+  function followCodexLocale(locale, status, send) {
+    let applied, sending = !1, disposed = !1, current = () => status.getSnapshot()?.backend === "codex" ? locale.getLocale().active : void 0, sync = () => {
+      if (disposed || sending) return;
+      let language = current();
+      if (!language) {
+        applied = void 0;
+        return;
+      }
+      language !== applied && (sending = !0, send(language).then(() => {
+        applied = language;
+      }, () => {
+        applied = void 0;
+      }).finally(() => {
+        sending = !1, !disposed && current() !== language && sync();
+      }));
+    }, offStatus = status.subscribe(sync), offLocale = locale.subscribe?.(sync);
+    return sync(), () => {
+      disposed = !0, offLocale?.(), offStatus();
     };
   }
 
@@ -856,7 +892,7 @@ return primitives.Switch }
       protocol = location2.protocol, hostname = location2.hostname, origin = location2.origin, search = location2.search;
     else
       return;
-    if (!(protocol !== "http:" || typeof hostname != "string" || !IP_HOST.test(hostname)) && !(typeof search == "string" && new URLSearchParams(search).get("dshDesktop") === "1") && !(typeof origin != "string" || origin.length === 0))
+    if (!(protocol !== "http:" || typeof hostname != "string" || !IP_HOST.test(hostname)) && !((hostname.startsWith("127.") || hostname === "[::1]") && !globalThis.performance?.getEntriesByType?.("navigation")[0]?.serverTiming?.some((metric) => metric.name === "dsh-lan")) && !(typeof search == "string" && new URLSearchParams(search).get("dshDesktop") === "1") && !(typeof origin != "string" || origin.length === 0))
       try {
         return new URL("/__remote/lan-status", origin);
       } catch {
@@ -895,7 +931,7 @@ return primitives.Switch }
     } catch {
       return !1;
     }
-  })(), originalPluginFetch = page.fetch, lanOrigin = page.location?.protocol === "http:" && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(page.location.hostname), desktopWindow = page, isDesktopShell = desktopWindow.__TAURI_INTERNALS__ !== void 0 || desktopWindow.__TAURI__ !== void 0 || typeof pageDocument < "u" && typeof pageDocument.documentElement?.hasAttribute == "function" && pageDocument.documentElement.hasAttribute("data-windows-titlebar"), readyPluginSessions, pluginSessions = new Promise((resolve) => {
+  })(), originalPluginFetch = page.fetch, lanOrigin = page.location?.protocol === "http:" && /^(?:[\d.]+|\[[0-9a-f:]+\])$/i.test(page.location.hostname), desktopWindow = page, isDesktopShell = desktopWindow.__TAURI_INTERNALS__ !== void 0 || desktopWindow.__TAURI__ !== void 0 || desktopWindow.dshDesktop !== void 0 || typeof pageDocument < "u" && typeof pageDocument.documentElement?.hasAttribute == "function" && pageDocument.documentElement.hasAttribute("data-windows-titlebar"), readyPluginSessions, pluginSessions = new Promise((resolve) => {
     readyPluginSessions = resolve;
   }), pluginRouteFetch = !isHostcTunnel && typeof originalPluginFetch == "function" && typeof pageDocument < "u" ? createPluginRouteFetch(originalPluginFetch.bind(page), pageDocument.baseURI, {
     beforeResponse: createPluginRouteCatalogGuard(() => pluginSessions),
@@ -954,8 +990,11 @@ return primitives.Switch }
               reason
             });
           }
-        });
-        ctx.inject(["fileUpload"], (uploadContext) => {
+        }), hostLocale = ctx.get("locale");
+        !isHostcTunnel && hostLocale && ctx.effect(
+          () => followCodexLocale(hostLocale, statusFeed, (locale) => control("codex.commands.locale", { locale })),
+          "ds-harness-remote: Codex command language"
+        ), ctx.inject(["fileUpload"], (uploadContext) => {
           let service = uploadContext.get("fileUpload");
           service === void 0 || isHostcTunnel || typeof originalPluginFetch != "function" || uploadContext.effect(
             () => installRemoteUploadCarrier(service, statusFeed, originalPluginFetch.bind(page), pageDocument.baseURI),
@@ -993,13 +1032,12 @@ ${accessToken}`;
                   hasAccess: accessToken.length > 0
                 }), await control("account.tokens.set", tokens ?? { clear: !0 }), log.info("IAM session forwarded", { authenticated: tokens !== void 0 });
               } catch (reason) {
-                lastKey = "\0";
-                let code = reason instanceof Error && "code" in reason && typeof reason.code == "string" ? reason.code : reason instanceof ControlRouteUnavailableError ? "CONTROL_ROUTE_UNAVAILABLE" : "UNKNOWN";
-                log.warn("IAM session forward failed; retrying", {
-                  code,
+                let policy = classifyIamForwardFailure(reason);
+                policy.replaySnapshot ? (lastKey = "\0", log.warn("IAM session forward failed; retrying", {
+                  code: policy.code,
                   retryable: !0,
                   retryInMs: tokenSyncIntervalMs
-                });
+                })) : log.warn("IAM session forward rejected", { code: policy.code, retryable: !1 });
               } finally {
                 pushing = !1;
               }
