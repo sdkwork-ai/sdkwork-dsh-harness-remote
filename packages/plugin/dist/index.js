@@ -96747,12 +96747,13 @@ var STORAGE_CONFLICT_MESSAGE = "Remote storage ownership could not be verified; 
 var STORAGE_CONFLICT_FOREIGN_MESSAGE = "Remote storage ownership could not be verified; nothing was moved. Legacy directory contains no Remote identity records and may belong to another plugin. Skip legacy migration in Remote settings, or inspect it manually.";
 var STORAGE_CONFLICT_TUNNEL_PLUGIN_MESSAGE = "Remote storage ownership could not be verified; nothing was moved. Legacy directory contains no Remote identity records and matches another Remote/tunnel plugin layout. Skip legacy migration in Remote settings to start with fresh ds-harness-remote storage.";
 var MAX_REPORTED_CONFLICT_ENTRIES = 8;
-var STORAGE_CONFLICT_ENTRY_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)(?:\.bak(?:-[0-9]+)?|\.old|\.orig|~|\.swp)$/;
+var STORAGE_CONFLICT_ENTRY_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|iam-session-scope\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)(?:\.bak(?:-[0-9]+)?|\.old|\.orig|~|\.swp)$/;
 var LEGACY_IDENTITY_RECORD_NAMES = /* @__PURE__ */ new Set([
   "device.json",
   "device.key",
   "trusted-peers.json",
   "server-credentials.json",
+  "iam-session-scope.json",
   "authorization-generation.json",
   "server-credentials.json.refresh-lock",
   "host-pairing.json",
@@ -97288,6 +97289,14 @@ async function assertOwnedRemoteStorage(root2, options = {}) {
         throw rejected("STORAGE_CONFLICT");
       }
     }
+    if (names.has("iam-session-scope.json")) {
+      await assertPrivateMode(join6(directory, "iam-session-scope.json"));
+      external_exports.object({
+        serverUrl: external_exports.string(),
+        deviceId: external_exports.string().min(1),
+        scope: external_exports.string().min(1).max(1024)
+      }).strict().parse(JSON.parse(await readFile4(join6(directory, "iam-session-scope.json"), "utf8")));
+    }
     if (names.has("pairing-host-only.json")) {
       await assertPrivateMode(join6(directory, "pairing-host-only.json"));
       external_exports.object({ hostOnly: external_exports.literal(true) }).strict().parse(JSON.parse(await readFile4(join6(directory, "pairing-host-only.json"), "utf8")));
@@ -97385,7 +97394,7 @@ async function isUnownedStorageRoot(root2) {
 }
 async function isRepairableLegacyClientDirectory(directory, names) {
   for (const name2 of names) {
-    if (name2 === "server-credentials.json" || name2 === "host-pairing.json" || name2 === "pairing-host-only.json" || name2.startsWith("server-credentials.json.") || name2.startsWith("host-pairing.json.") || name2.startsWith("pairing-host-only.json.")) {
+    if (name2 === "server-credentials.json" || name2 === "iam-session-scope.json" || name2 === "host-pairing.json" || name2 === "pairing-host-only.json" || name2.startsWith("server-credentials.json.") || name2.startsWith("iam-session-scope.json.") || name2.startsWith("host-pairing.json.") || name2.startsWith("pairing-host-only.json.")) {
       return false;
     }
   }
@@ -97754,7 +97763,7 @@ async function isExitedLockArtifact(path) {
 function isPeerTempArtifact(name2) {
   return /^trusted-peers\.json\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(name2);
 }
-var OWNED_TEMP_ARTIFACT_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+var OWNED_TEMP_ARTIFACT_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|iam-session-scope\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
 function isOwnedTempArtifact(name2) {
   return OWNED_TEMP_ARTIFACT_PATTERN.test(name2);
 }
