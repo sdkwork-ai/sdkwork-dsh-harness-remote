@@ -203,6 +203,7 @@ return primitives.Switch }
     "computeruse",
     "configeditor",
     "connectoraccounts",
+    "connectors",
     "cordis",
     "cottranslation",
     "credentials",
@@ -1011,43 +1012,72 @@ return primitives.Switch }
             "The Remote log request failed."
           )
         });
-        ctx.effect(() => diagnostics.start(), "ds-harness-remote: console diagnostics"), ctx.effect(() => statusFeed.subscribe((status) => diagnostics.observeStatus(status)), "ds-harness-remote: console status diagnostics"), ctx.inject(["sdkworkTokenManager"], (tokenCtx) => {
+        ctx.effect(() => diagnostics.start(), "ds-harness-remote: console diagnostics"), ctx.effect(() => statusFeed.subscribe((status) => diagnostics.observeStatus(status)), "ds-harness-remote: console status diagnostics");
+        let syncTokens;
+        ctx.inject(["sdkworkTokenManager"], (tokenCtx) => {
           let manager = tokenCtx.get("sdkworkTokenManager");
           if (manager === void 0) {
             log.warn("sdkworkTokenManager unavailable; device registration waits");
             return;
           }
           log.info("sdkworkTokenManager available");
-          let lastKey = "\0", pushing = !1, sync = async () => {
-            if (pushing) return;
-            let authToken = manager.getAuthToken?.()?.trim() ?? "", accessToken = manager.getAccessToken?.()?.trim() ?? "", key = `${authToken}
-${accessToken}`;
-            if (key !== lastKey) {
-              lastKey = key, pushing = !0;
-              try {
-                let tokens = authToken.length > 0 && accessToken.length > 0 ? { authToken, accessToken } : void 0;
-                log.info("IAM session forwarding", {
-                  authenticated: tokens !== void 0,
-                  hasAuth: authToken.length > 0,
-                  hasAccess: accessToken.length > 0
-                }), await control("account.tokens.set", tokens ?? { clear: !0 }), log.info("IAM session forwarded", { authenticated: tokens !== void 0 });
-              } catch (reason) {
-                let policy = classifyIamForwardFailure(reason);
-                policy.replaySnapshot ? (lastKey = "\0", log.warn("IAM session forward failed; retrying", {
-                  code: policy.code,
-                  retryable: !0,
-                  retryInMs: tokenSyncIntervalMs
-                })) : log.warn("IAM session forward rejected", { code: policy.code, retryable: !1 });
-              } finally {
-                pushing = !1;
-              }
+          let lastKey = "\0", pushing = !1, pendingSync = !1, readScope = () => {
+            try {
+              let profile = ctx.get("iam")?.profileSnapshot?.();
+              if (profile === void 0) return "";
+              let tenant = typeof profile.tenantId == "string" ? profile.tenantId.trim() : "", organization = typeof profile.organizationId == "string" ? profile.organizationId.trim() : "", account = typeof profile.accountId == "string" ? profile.accountId.trim() : "";
+              return tenant.length === 0 && organization.length === 0 && account.length === 0 ? "" : `${tenant}|${organization.length > 0 ? organization : "0"}|${account}`;
+            } catch {
+              return "";
             }
-          };
-          sync();
-          let timer = setInterval(() => {
+          }, sync = async () => {
+            if (pushing) {
+              pendingSync = !0;
+              return;
+            }
+            pushing = !0;
+            try {
+              do {
+                pendingSync = !1;
+                let authToken = manager.getAuthToken?.()?.trim() ?? "", accessToken = manager.getAccessToken?.()?.trim() ?? "", scope = authToken.length > 0 && accessToken.length > 0 ? readScope() : "", key = `${authToken}
+${accessToken}
+${scope}`;
+                if (key !== lastKey) {
+                  lastKey = key;
+                  try {
+                    let tokens = authToken.length > 0 && accessToken.length > 0 ? { authToken, accessToken, ...scope.length > 0 ? { scope } : {} } : void 0;
+                    log.info("IAM session forwarding", {
+                      authenticated: tokens !== void 0,
+                      hasAuth: authToken.length > 0,
+                      hasAccess: accessToken.length > 0,
+                      hasScope: scope.length > 0
+                    }), await control("account.tokens.set", tokens ?? { clear: !0 }), log.info("IAM session forwarded", { authenticated: tokens !== void 0 });
+                  } catch (reason) {
+                    let policy = classifyIamForwardFailure(reason);
+                    policy.replaySnapshot ? (lastKey = "\0", log.warn("IAM session forward failed; retrying", {
+                      code: policy.code,
+                      retryable: !0,
+                      retryInMs: tokenSyncIntervalMs
+                    })) : log.warn("IAM session forward rejected", { code: policy.code, retryable: !1 });
+                  }
+                }
+              } while (pendingSync);
+            } finally {
+              pushing = !1;
+            }
+          }, requestSync = () => {
             sync();
-          }, tokenSyncIntervalMs);
-          tokenCtx.effect(() => () => clearInterval(timer), "ds-harness-remote: SDKWork IAM session sync");
+          };
+          syncTokens = requestSync, sync();
+          let timer = setInterval(requestSync, tokenSyncIntervalMs);
+          tokenCtx.effect(() => () => {
+            syncTokens === requestSync && (syncTokens = void 0), clearInterval(timer);
+          }, "ds-harness-remote: SDKWork IAM session sync");
+        }), ctx.inject(["iam"], (iamCtx) => {
+          let iam = iamCtx.get("iam"), onAuthToken = iam?.onAuthToken?.bind(iam);
+          onAuthToken !== void 0 && iamCtx.effect(() => onAuthToken(() => {
+            syncTokens?.();
+          }), "ds-harness-remote: IAM session events");
         });
       }
       return module.exports.apply = apply, module.exports.inject = inject, module.exports;

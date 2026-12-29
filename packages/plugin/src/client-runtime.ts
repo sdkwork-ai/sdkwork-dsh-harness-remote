@@ -602,6 +602,13 @@ export class ClientModeRuntime {
     this.started = true
     if (this.host?.hostStatus().pairingHostOnly) { this.gatewaySwitch.install(); return }
     const identity = await this.ensureIdentity()
+    try {
+      // Learn the stored authorization method (IAM app-api vs legacy) before
+      // any directory/detail call chooses its authority surface.
+      await this.server.loadStoredPolicy?.()
+    } catch (error) {
+      this.logger.warn('client stored authorization policy unavailable', { code: safeErrorCode(error) })
+    }
     this.gatewaySwitch.install()
     this.logger.info('client remote-mode identity ready', {
       deviceId: shortId(identity.deviceId),
@@ -636,7 +643,7 @@ export class ClientModeRuntime {
    */
   async adoptSdkworkTokens(tokens: IamSessionTokens | undefined): Promise<void> {
     this.server.setIamSession?.(tokens)
-    if (tokens === undefined || this.closed || !this.started) {
+    if (tokens === undefined || this.closed) {
       this.logger.debug('IAM session not adopted by client runtime', {
         role: 'client',
         authenticated: tokens !== undefined,
@@ -645,7 +652,21 @@ export class ClientModeRuntime {
       })
       return
     }
-    if (await this.server.hasStoredAuthorization()) {
+    if (!this.started) {
+      this.logger.debug('IAM session not adopted by client runtime', {
+        role: 'client',
+        authenticated: true,
+        started: this.started,
+        closed: this.closed,
+      })
+      // Do not acknowledge a hand-off the runtime could not register yet:
+      // the browser only replays a failed snapshot.
+      throw new ClientModeError('RUNTIME_NOT_READY', 'The Remote Client runtime is still starting.', true)
+    }
+    const registrationRequired = this.server.iamRegistrationRequired !== undefined
+      ? await this.server.iamRegistrationRequired(tokens)
+      : !(await this.server.hasStoredAuthorization())
+    if (!registrationRequired) {
       this.logger.debug('client device registration skipped: already authorized', {
         role: 'client',
         deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),

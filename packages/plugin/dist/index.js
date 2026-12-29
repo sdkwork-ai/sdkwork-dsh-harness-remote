@@ -70359,6 +70359,33 @@ var ServerCredentialStore = class {
   get gatewayCachePath() {
     return join(dirname(this.generationPath), "host-gateway.json");
   }
+  // Kept outside the strict v1 credential record so older plugins can still
+  // read it after a downgrade. It names the SDKWork IAM scope (tenant,
+  // organization, user) that issued the current device credentials.
+  get iamScopePath() {
+    return join(dirname(this.path), "iam-session-scope.json");
+  }
+  async loadIamScope(serverUrl, deviceId) {
+    const raw = await readPrivateJson(this.iamScopePath).catch(() => void 0);
+    if (raw === void 0) return void 0;
+    try {
+      const parsed = external_exports.object({
+        serverUrl: external_exports.string(),
+        deviceId: external_exports.string(),
+        scope: external_exports.string().min(1).max(1024)
+      }).strict().parse(raw);
+      return parsed.serverUrl === serverUrl && parsed.deviceId === deviceId ? parsed.scope : void 0;
+    } catch {
+      return void 0;
+    }
+  }
+  async saveIamScope(serverUrl, deviceId, scope3) {
+    if (scope3 === void 0 || scope3.length === 0) {
+      await rm(this.iamScopePath, { force: true });
+      return;
+    }
+    await atomicWritePrivate(this.iamScopePath, JSON.stringify({ serverUrl, deviceId, scope: scope3 }));
+  }
   async cachedGateway(serverUrl, deviceId) {
     const cache = external_exports.object({
       serverUrl: external_exports.string(),
@@ -70421,6 +70448,7 @@ var ServerCredentialStore = class {
   async save(credentials, keepPairing = false) {
     const record15 = credentialSchema.parse({ schemaVersion: 1, ...credentials });
     if (!keepPairing) await rm(join(dirname(this.path), "host-pairing.json"), { force: true });
+    if (record15.authorizationMethod !== "iam_session") await rm(this.iamScopePath, { force: true });
     const revision = await this.advanceGeneration();
     revisions.set(record15, revision);
     await atomicWritePrivate(this.path, `${JSON.stringify(record15, null, 2)}
@@ -70468,6 +70496,7 @@ var ServerCredentialStore = class {
     await this.forgetGateway();
     await this.advanceGeneration(revision);
     await rm(this.path, { force: true });
+    await rm(this.iamScopePath, { force: true });
   }
   async clearPairingArtifacts() {
     const directory = dirname(this.path);
@@ -71864,6 +71893,7 @@ var RESERVED_REMOTE_RPC_NAMESPACES = /* @__PURE__ */ new Set([
   "computeruse",
   "configeditor",
   "connectoraccounts",
+  "connectors",
   "cordis",
   "cottranslation",
   "credentials",
@@ -72755,10 +72785,31 @@ var HostServerApi = class {
    * user session does not revoke the machine, it only stops new registrations.
    */
   setIamSession(tokens) {
-    this.iamSession = tokens === void 0 ? void 0 : { authToken: tokens.authToken.trim(), accessToken: tokens.accessToken.trim() };
+    if (tokens === void 0) {
+      this.iamSession = void 0;
+      return;
+    }
+    const scope3 = tokens.scope?.trim();
+    this.iamSession = {
+      authToken: tokens.authToken.trim(),
+      accessToken: tokens.accessToken.trim(),
+      ...scope3 !== void 0 && scope3.length > 0 && scope3.length <= 1024 && !/[\r\n\0]/u.test(scope3) ? { scope: scope3 } : {}
+    };
   }
   hasIamSession() {
     return this.iamSession !== void 0 && this.iamSession.authToken.length > 0 && this.iamSession.accessToken.length > 0;
+  }
+  /**
+   * Whether this device's credentials came from the SDKWork app-api authority.
+   *
+   * The stored authorization method decides the authority so a legacy
+   * self-hosted credential never gets routed to the app-api surface just
+   * because the embedding page also holds an IAM session. Before a stored
+   * method is known, an in-memory IAM session selects the app-api surface.
+   */
+  usesIamAuthority() {
+    const method = this.currentAuthorization()?.method;
+    return method === void 0 ? this.hasIamSession() : method === "iam_session";
   }
   resetCachedCredentials() {
     this.credentialsEpoch += 1;
@@ -72841,6 +72892,31 @@ var HostServerApi = class {
     const identity3 = this.requireIdentity();
     return await this.store.load(this.baseUrl, identity3.deviceId) !== void 0;
   }
+  /**
+   * Whether a fresh IAM snapshot must register again instead of keeping the
+   * stored device credentials.
+   *
+   * Legacy authorization methods always keep their own credentials. An
+   * IAM-issued device keeps its pair while it is usable and belongs to the
+   * same login scope; an expired pair or a changed scope re-registers (and the
+   * caller's recovery callback rotates the local identity on a principal
+   * conflict caused by a different account/org).
+   */
+  async iamRegistrationRequired(tokens) {
+    const identity3 = this.requireIdentity();
+    let stored;
+    try {
+      stored = await this.store.load(this.baseUrl, identity3.deviceId);
+    } catch {
+      return true;
+    }
+    if (stored === void 0) return true;
+    if (stored.authorizationMethod !== "iam_session") return false;
+    if (stored.refreshTokenExpiresAt <= Date.now()) return true;
+    const scope3 = tokens.scope?.trim();
+    if (scope3 === void 0 || scope3.length === 0) return false;
+    return await this.store.loadIamScope(this.baseUrl, identity3.deviceId) !== scope3;
+  }
   async hasUsableStoredAuthorization() {
     const stored = await this.store.load(this.baseUrl, this.requireIdentity().deviceId);
     return stored !== void 0 && stored.refreshTokenExpiresAt > Date.now();
@@ -72884,7 +72960,7 @@ var HostServerApi = class {
       return;
     }
     try {
-      if (this.hasIamSession()) {
+      if (this.usesIamAuthority()) {
         await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(identity3.deviceId)}`, { method: "DELETE" });
       } else {
         await this.request("/api/v1/devices/self", { method: "DELETE" });
@@ -72923,7 +72999,7 @@ var HostServerApi = class {
     try {
       await this.register(identity3, epoch, generation);
     } catch (error62) {
-      if (!(error62 instanceof ServerApiError) || error62.code !== "DEVICE_REVOKED" || recoverIdentity === void 0) throw error62;
+      if (!(error62 instanceof ServerApiError) || error62.code !== "DEVICE_REVOKED" && error62.code !== "PEER_IDENTITY_MISMATCH" || recoverIdentity === void 0) throw error62;
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation);
       await this.register(replacement.identity, replacement.epoch, replacement.generation);
     }
@@ -73101,7 +73177,7 @@ var HostServerApi = class {
     try {
       await this.registerWithAuthorization(identity3, authorization, epoch, generation);
     } catch (error62) {
-      if (!(error62 instanceof ServerApiError) || error62.code !== "DEVICE_REVOKED" || recoverIdentity === void 0) throw error62;
+      if (!(error62 instanceof ServerApiError) || error62.code !== "DEVICE_REVOKED" && error62.code !== "PEER_IDENTITY_MISMATCH" || recoverIdentity === void 0) throw error62;
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation);
       await this.registerWithAuthorization(replacement.identity, authorization, replacement.epoch, replacement.generation);
     }
@@ -73265,7 +73341,7 @@ var HostServerApi = class {
             if (latest.accessTokenExpiresAt > Date.now() + 3e4) return latest;
             if (allowRecoveredRotation) return this.rotateCredentials(identity3, latest, epoch, false);
           }
-          if (this.hasIamSession()) {
+          if (this.usesIamAuthority() && this.hasIamSession()) {
             try {
               return await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
             } catch (renewalError) {
@@ -73323,7 +73399,7 @@ var HostServerApi = class {
       signal?.throwIfAborted();
       const query = new URLSearchParams({ limit: "50" });
       if (cursor3 !== void 0) query.set("cursor", cursor3);
-      const result = this.hasIamSession() ? await this.iamRequest(`/app/v3/api/ai/devices?${query}`, { signal }) : await this.request(`/api/v1/devices?${query}`, { signal });
+      const result = this.usesIamAuthority() ? await this.iamRequest(`/app/v3/api/ai/devices?${query}`, { signal }) : await this.request(`/api/v1/devices?${query}`, { signal });
       if (!Array.isArray(result.items)) throw new ServerApiError("INVALID_MESSAGE", "The Server returned an invalid device list.", false);
       const page = result.items.map(parseHostDevice);
       const next = result.nextCursor;
@@ -73381,7 +73457,7 @@ var HostServerApi = class {
     return grants.data.items.filter((grant) => grant.expiresAt > Date.now() && (received ? grant.clientDeviceId : grant.hostDeviceId) === deviceId);
   }
   async deviceFor(peerDeviceId, signal) {
-    const result = this.hasIamSession() ? await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(peerDeviceId)}`, { signal }) : await this.request(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal });
+    const result = this.usesIamAuthority() ? await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(peerDeviceId)}`, { signal }) : await this.request(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal });
     return parseAuthorizedPeer(result);
   }
   async discoverHostGateway(identity3) {
@@ -73406,7 +73482,7 @@ var HostServerApi = class {
       const headers = path === "/api/v1/routing/host" ? { "X-DSH-Shared-Gateway": "1" } : void 0;
       route = await this.request(path, { redirect: "error", cache: "no-store", signal, headers });
     } catch (error62) {
-      if (error62 instanceof ServerApiError && error62.status === 404 && (["METHOD_NOT_FOUND", "NOT_FOUND", "REQUEST_FAILED"].includes(error62.code) || error62.reason === "invalid_json" || error62.reason === "invalid_error_envelope")) return void 0;
+      if (error62 instanceof ServerApiError && error62.status === 404 && (["METHOD_NOT_FOUND", "NOT_FOUND", "REQUEST_FAILED"].includes(error62.code) || /^\d+$/.test(error62.code) || error62.reason === "invalid_json" || error62.reason === "invalid_error_envelope")) return void 0;
       if (error62 instanceof ServerApiError && error62.phase === void 0) {
         throw new ServerApiError(error62.code, error62.message, error62.retryable, error62.status, "gateway_discovery", error62.reason);
       }
@@ -73430,7 +73506,7 @@ var HostServerApi = class {
     return result.iceServers.map(parseIceServer);
   }
   async presenceFor(deviceId, signal) {
-    const result = this.hasIamSession() ? await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(deviceId)}`, { signal }) : await this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal });
+    const result = this.usesIamAuthority() ? await this.iamRequest(`/app/v3/api/ai/devices/${encodeURIComponent(deviceId)}`, { signal }) : await this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal });
     if (typeof result.online !== "boolean" || result.lastSeenAt !== null && result.lastSeenAt !== void 0 && !Number.isSafeInteger(result.lastSeenAt)) {
       throw new ServerApiError("INVALID_MESSAGE", "The Server returned invalid device presence.", false);
     }
@@ -73458,7 +73534,7 @@ var HostServerApi = class {
       let credentials = stored;
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 3e4) {
         if (stored.refreshTokenExpiresAt <= now) {
-          if (this.hasIamSession()) {
+          if (this.usesIamAuthority() && this.hasIamSession()) {
             try {
               credentials = await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
               this.assertCredentialsEpoch(epoch);
@@ -73538,7 +73614,7 @@ var HostServerApi = class {
       });
       await this.saveTokens(identity3, epoch, generation, validated, {
         authorizationMethod: "iam_session"
-      });
+      }, void 0, session2.scope);
     } catch (error62) {
       const code = error62 instanceof ServerApiError ? error62.code : "INTERNAL_ERROR";
       const status2 = error62 instanceof ServerApiError ? error62.status : void 0;
@@ -73586,6 +73662,8 @@ var HostServerApi = class {
         deviceId: identity3.deviceId,
         ...validated
       });
+      const scope3 = session2.scope ?? await this.store.loadIamScope(this.baseUrl, identity3.deviceId);
+      await this.store.saveIamScope(this.baseUrl, identity3.deviceId, scope3);
       this.logger?.info("device credentials renewed from the SDKWork IAM session", {
         deviceId: shortId(identity3.deviceId),
         role: this.role,
@@ -73636,7 +73714,7 @@ var HostServerApi = class {
       ...this.role === "host" && this.harnessVersion !== void 0 ? { harnessVersion: this.harnessVersion } : {}
     };
   }
-  async saveTokens(identity3, epoch, generation, tokens, authorization, source) {
+  async saveTokens(identity3, epoch, generation, tokens, authorization, source, iamScope) {
     await this.withRefreshLock(async () => {
       await this.store.requireGeneration(generation);
       await this.store.requireIdentity(identity3.deviceId);
@@ -73648,6 +73726,9 @@ var HostServerApi = class {
         ...authorization,
         ...tokens
       });
+      if (authorization.authorizationMethod === "iam_session") {
+        await this.store.saveIamScope(this.baseUrl, identity3.deviceId, iamScope);
+      }
       this.logger?.debug("device enrollment saved", {
         deviceId: shortId(identity3.deviceId),
         method: authorization.authorizationMethod,
@@ -104462,6 +104543,11 @@ var ClientModeRuntime = class {
       return;
     }
     const identity3 = await this.ensureIdentity();
+    try {
+      await this.server.loadStoredPolicy?.();
+    } catch (error62) {
+      this.logger.warn("client stored authorization policy unavailable", { code: safeErrorCode(error62) });
+    }
     this.gatewaySwitch.install();
     this.logger.info("client remote-mode identity ready", {
       deviceId: shortId2(identity3.deviceId),
@@ -104489,7 +104575,7 @@ var ClientModeRuntime = class {
    */
   async adoptSdkworkTokens(tokens) {
     this.server.setIamSession?.(tokens);
-    if (tokens === void 0 || this.closed || !this.started) {
+    if (tokens === void 0 || this.closed) {
       this.logger.debug("IAM session not adopted by client runtime", {
         role: "client",
         authenticated: tokens !== void 0,
@@ -104498,7 +104584,17 @@ var ClientModeRuntime = class {
       });
       return;
     }
-    if (await this.server.hasStoredAuthorization()) {
+    if (!this.started) {
+      this.logger.debug("IAM session not adopted by client runtime", {
+        role: "client",
+        authenticated: true,
+        started: this.started,
+        closed: this.closed
+      });
+      throw new ClientModeError("RUNTIME_NOT_READY", "The Remote Client runtime is still starting.", true);
+    }
+    const registrationRequired = this.server.iamRegistrationRequired !== void 0 ? await this.server.iamRegistrationRequired(tokens) : !await this.server.hasStoredAuthorization();
+    if (!registrationRequired) {
       this.logger.debug("client device registration skipped: already authorized", {
         role: "client",
         deviceId: this.identity === void 0 ? void 0 : shortId2(this.identity.deviceId)
@@ -128562,7 +128658,7 @@ var PluginControlRuntime = class {
       }
     }
     const dispatch = () => this.dispatch(endpoint, payload, signal);
-    if (endpoint.startsWith("host.pairing.") || endpoint === "host.authorization.set" || endpoint === "host.reconnect" || endpoint === "host.account.login" || endpoint === "host.registration-code.submit" || endpoint === "client.account.login" || endpoint === "client.account.qr.poll") {
+    if (endpoint === "account.tokens.set" || endpoint.startsWith("host.pairing.") || endpoint === "host.authorization.set" || endpoint === "host.reconnect" || endpoint === "host.account.login" || endpoint === "host.registration-code.submit" || endpoint === "client.account.login" || endpoint === "client.account.qr.poll") {
       return this.changeAuthorization(dispatch);
     }
     return dispatch();
@@ -128718,24 +128814,39 @@ var PluginControlRuntime = class {
       }
       if (endpoint === "account.tokens.set") {
         const value = record12(payload);
-        if (Object.keys(value).some((key) => key !== "authToken" && key !== "accessToken" && key !== "clear")) {
+        if (Object.keys(value).some((key) => key !== "authToken" && key !== "accessToken" && key !== "clear" && key !== "scope")) {
           throw new ClientModeError("INVALID_MESSAGE", "Invalid SDKWork IAM session payload.");
         }
         let tokens;
         if (value.clear === true) {
           tokens = void 0;
         } else {
-          if (typeof value.authToken !== "string" || typeof value.accessToken !== "string" || value.authToken.trim().length === 0 || value.accessToken.trim().length === 0 || value.authToken.length > 8192 || value.accessToken.length > 8192) {
+          if (typeof value.authToken !== "string" || typeof value.accessToken !== "string" || value.authToken.trim().length === 0 || value.accessToken.trim().length === 0 || value.authToken.length > 8192 || value.accessToken.length > 8192 || /[\r\n\0]/u.test(value.authToken) || /[\r\n\0]/u.test(value.accessToken)) {
             throw new ClientModeError("INVALID_MESSAGE", "Both SDKWork IAM tokens are required.");
           }
-          tokens = { authToken: value.authToken.trim(), accessToken: value.accessToken.trim() };
+          const scope3 = value.scope;
+          if (scope3 !== void 0 && (typeof scope3 !== "string" || scope3.length > 1024 || /[\r\n\0]/u.test(scope3))) {
+            throw new ClientModeError("INVALID_MESSAGE", "Invalid SDKWork IAM login scope.");
+          }
+          const trimmedScope = typeof scope3 === "string" ? scope3.trim() : "";
+          tokens = {
+            authToken: value.authToken.trim(),
+            accessToken: value.accessToken.trim(),
+            ...trimmedScope.length > 0 ? { scope: trimmedScope } : {}
+          };
         }
-        await this.host?.adoptSdkworkTokens?.(tokens);
-        await this.client?.adoptSdkworkTokens?.(tokens);
+        const hostAdopt = this.host?.adoptSdkworkTokens?.bind(this.host);
+        const clientAdopt = this.client?.adoptSdkworkTokens?.bind(this.client);
+        if (hostAdopt === void 0 && clientAdopt === void 0) {
+          if (!this.config.enabled) return ok3({ authenticated: false });
+          throw new ClientModeError("RUNTIME_NOT_READY", "The Remote runtime is still starting.", true);
+        }
+        if (hostAdopt !== void 0) await hostAdopt(tokens);
+        if (clientAdopt !== void 0) await clientAdopt(tokens);
         this.logger?.info("IAM session control applied", {
           authenticated: tokens !== void 0,
-          host: this.host !== void 0,
-          client: this.client !== void 0
+          host: hostAdopt !== void 0,
+          client: clientAdopt !== void 0
         });
         return ok3({ authenticated: tokens !== void 0 });
       }
@@ -134869,6 +134980,231 @@ function closeCode(code) {
   return "CONNECTION_FAILED";
 }
 
+// packages/plugin/src/device-presence.ts
+var DEVICE_REALTIME_WS_PATH = "/app/v3/api/ai/devices/realtime/ws";
+var MIN_HEARTBEAT_MS = 5e3;
+var DEFAULT_HEARTBEAT_MS = 15e3;
+var MAX_HEARTBEAT_MS = 6e4;
+var HANDSHAKE_TIMEOUT_MS = 15e3;
+var DEFAULT_RECONNECT_MIN_MS = 1e3;
+var DEFAULT_RECONNECT_MAX_MS = 3e4;
+var AUTH_RETRY_CODES = /* @__PURE__ */ new Set(["AUTH_INVALID", "TOKEN_EXPIRED", "DEVICE_REVOKED", "PEER_IDENTITY_MISMATCH"]);
+function deviceRealtimeUrl(serverUrl) {
+  const url2 = new URL(serverUrl);
+  url2.protocol = url2.protocol === "https:" ? "wss:" : "ws:";
+  url2.pathname = `${url2.pathname.replace(/\/$/, "")}${DEVICE_REALTIME_WS_PATH}`;
+  return url2.toString();
+}
+function safeCloseSocket(socket, code = 1e3) {
+  if (socket === void 0) return;
+  try {
+    if (socket.readyState === 0 || socket.readyState === 1) socket.close(code);
+  } catch {
+  }
+}
+var DevicePresenceConnection = class {
+  constructor(options) {
+    this.options = options;
+    this.createWebSocket = options.createWebSocket ?? ((url2) => createNodeWebSocket(url2));
+    this.reconnectMinMs = options.reconnectMinMs ?? DEFAULT_RECONNECT_MIN_MS;
+    this.reconnectMaxMs = Math.max(this.reconnectMinMs, options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS);
+  }
+  createWebSocket;
+  reconnectMinMs;
+  reconnectMaxMs;
+  instanceId = uuidV7();
+  stopped = true;
+  socket;
+  generation = 0;
+  heartbeat;
+  handshakeTimer;
+  reconnectTimer;
+  retryAttempt = 0;
+  authRetry = false;
+  connecting = false;
+  authenticated = false;
+  /** Start or reconcile with the current credential authority. */
+  apply() {
+    if (!this.options.enabled()) {
+      this.stop();
+      return;
+    }
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.retryAttempt = 0;
+    this.authRetry = false;
+    void this.connect(false);
+  }
+  /** Drop the current socket and immediately reconnect with the current identity. */
+  restart() {
+    this.stop();
+    this.apply();
+  }
+  stop() {
+    this.stopped = true;
+    this.generation += 1;
+    this.connecting = false;
+    this.authenticated = false;
+    this.clearTimers();
+    const socket = this.socket;
+    this.socket = void 0;
+    safeCloseSocket(socket);
+  }
+  clearTimers() {
+    if (this.heartbeat !== void 0) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = void 0;
+    }
+    if (this.handshakeTimer !== void 0) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = void 0;
+    }
+    if (this.reconnectTimer !== void 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = void 0;
+    }
+  }
+  async connect(forceRefresh) {
+    if (this.stopped || this.connecting) return;
+    if (!this.options.enabled()) {
+      this.stop();
+      return;
+    }
+    const deviceId = this.options.deviceId();
+    if (deviceId === void 0 || deviceId.length === 0) return;
+    this.connecting = true;
+    let accessToken;
+    try {
+      accessToken = await this.options.accessToken(forceRefresh);
+    } catch (error62) {
+      this.connecting = false;
+      if (this.stopped) return;
+      this.options.logger?.debug("device presence authentication unavailable", {
+        code: error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "UNKNOWN"
+      });
+      this.scheduleReconnect();
+      return;
+    }
+    this.connecting = false;
+    if (this.stopped || !this.options.enabled()) return;
+    if (this.options.deviceId() !== deviceId) {
+      this.scheduleReconnect();
+      return;
+    }
+    const generation = ++this.generation;
+    let socket;
+    try {
+      socket = this.createWebSocket(deviceRealtimeUrl(this.options.serverUrl));
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.socket = socket;
+    this.handshakeTimer = setTimeout(() => {
+      if (this.generation !== generation || this.socket !== socket) return;
+      safeCloseSocket(socket, 1e3);
+    }, HANDSHAKE_TIMEOUT_MS);
+    socket.onopen = () => {
+      if (this.generation !== generation || this.socket !== socket || this.stopped) return;
+      try {
+        socket.send(JSON.stringify({
+          v: 1,
+          type: "auth.init",
+          deviceId,
+          accessToken,
+          protocolVersion: 1,
+          instanceId: this.instanceId,
+          surface: this.options.role
+        }));
+      } catch {
+        safeCloseSocket(socket, 1e3);
+      }
+    };
+    socket.onmessage = (event2) => {
+      if (this.generation !== generation || this.socket !== socket) return;
+      const frame = parseFrame(event2.data);
+      if (frame === void 0) return;
+      if (frame.type === "auth.ok") {
+        this.authenticated = true;
+        this.authRetry = false;
+        this.retryAttempt = 0;
+        this.startHeartbeat(socket, generation, frame.payload.heartbeatIntervalMs);
+      } else if (frame.type === "error") {
+        if (typeof frame.payload.code === "string" && AUTH_RETRY_CODES.has(frame.payload.code)) {
+          this.pendingAuthRetry = true;
+        }
+      }
+    };
+    socket.onerror = () => {
+    };
+    socket.onclose = () => {
+      if (this.generation !== generation || this.socket !== socket) return;
+      this.socket = void 0;
+      this.authenticated = false;
+      if (this.heartbeat !== void 0) {
+        clearInterval(this.heartbeat);
+        this.heartbeat = void 0;
+      }
+      if (this.handshakeTimer !== void 0) {
+        clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = void 0;
+      }
+      if (this.stopped) return;
+      const retryAuth = this.pendingAuthRetry && !this.authRetry;
+      this.pendingAuthRetry = false;
+      if (retryAuth) {
+        this.authRetry = true;
+        void this.connect(true);
+      } else {
+        this.scheduleReconnect();
+      }
+    };
+  }
+  pendingAuthRetry = false;
+  startHeartbeat(socket, generation, intervalMs) {
+    if (this.heartbeat !== void 0) clearInterval(this.heartbeat);
+    if (this.handshakeTimer !== void 0) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = void 0;
+    }
+    const interval = typeof intervalMs === "number" && Number.isFinite(intervalMs) ? Math.min(MAX_HEARTBEAT_MS, Math.max(MIN_HEARTBEAT_MS, Math.floor(intervalMs))) : DEFAULT_HEARTBEAT_MS;
+    const ping = () => {
+      if (this.generation !== generation || this.socket !== socket || this.stopped || !this.authenticated) return;
+      if (socket.readyState !== 1) return;
+      try {
+        socket.send(JSON.stringify({ v: 1, type: "ping" }));
+      } catch {
+      }
+    };
+    ping();
+    this.heartbeat = setInterval(ping, interval);
+  }
+  scheduleReconnect() {
+    if (this.stopped || this.reconnectTimer !== void 0) return;
+    const exponent = Math.min(this.retryAttempt, 5);
+    const delay2 = Math.min(this.reconnectMaxMs, this.reconnectMinMs * 2 ** exponent);
+    this.retryAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = void 0;
+      void this.connect(false);
+    }, delay2);
+  }
+};
+function parseFrame(data2) {
+  if (typeof data2 !== "string") return void 0;
+  let value;
+  try {
+    value = JSON.parse(data2);
+  } catch {
+    return void 0;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return void 0;
+  const record15 = value;
+  if (typeof record15.type !== "string") return void 0;
+  const payload = typeof record15.payload === "object" && record15.payload !== null && !Array.isArray(record15.payload) ? record15.payload : record15;
+  return { type: record15.type, payload };
+}
+
 // packages/plugin/src/harness-remote-bridge.ts
 import { randomUUID as randomUUID25 } from "node:crypto";
 import { homedir as homedir11 } from "node:os";
@@ -135700,6 +136036,13 @@ var SESSION_LIST_INVALIDATING_EVENTS = /* @__PURE__ */ new Set([
 var unaryOnlyCalls = [
   "session/search",
   "actionCards/act",
+  "connectorAccounts/cancel",
+  "connectorAccounts/start",
+  "connectors/importServers",
+  "connectors/removeServer",
+  "connectors/saveServer",
+  "connectors/scanImports",
+  "connectors/setServerEnabled",
   "cuaAccess/animationsAvailable",
   "cuaAccess/previewAvailable",
   "cuaAccess/sessionAppIcon",
@@ -135716,6 +136059,8 @@ var unaryOnlyCalls = [
 ];
 var streamOnlyCalls = [
   "session/searchStream",
+  "connectorAccounts/watch",
+  "connectors/watchServers",
   "cuaAccess/sessionApps",
   "mcpManager/watch",
   "sessionAutoResume/watch",
@@ -140436,6 +140781,7 @@ var HostPluginRuntime = class {
   identity;
   serverApi;
   serverConnection;
+  devicePresence;
   harnessVersion;
   pairing;
   closed = false;
@@ -140547,9 +140893,11 @@ var HostPluginRuntime = class {
       this.serverConnection = this.createServerConnection(this.identity);
       if (this.config.hostControl?.enabled !== false) {
         this.serverConnection.start();
+        this.applyDevicePresence();
       } else if (this.serverApi.pairingHostOnly()) {
         this.logger.info("pairing host-only policy overrides disabled hostControl; starting server control connection");
         this.serverConnection.start();
+        this.applyDevicePresence();
       } else {
         this.logger.info("host control disabled; skipping server control connection");
       }
@@ -140705,18 +141053,22 @@ var HostPluginRuntime = class {
       });
       return;
     }
+    if (this.identity === void 0) {
+      throw new ServerApiError("RUNTIME_NOT_READY", "The Remote Host runtime is still starting.", true);
+    }
     this.serverApi.setIamSession(tokens);
     this.logger.debug("IAM session received", {
       role: "host",
       deviceId: this.identity === void 0 ? void 0 : shortId5(this.identity.deviceId),
       authenticated: true
     });
-    if (await this.serverApi.hasStoredAuthorization()) {
+    if (!await this.serverApi.iamRegistrationRequired(tokens)) {
       this.logger.debug("device registration skipped: already authorized", {
         role: "host",
         deviceId: this.identity === void 0 ? void 0 : shortId5(this.identity.deviceId)
       });
       this.serverConnection?.reconnect();
+      this.applyDevicePresence({ restart: true });
       return;
     }
     try {
@@ -140725,6 +141077,7 @@ var HostPluginRuntime = class {
         (reset) => this.recoverHostIdentity(reset)
       );
       this.serverConnection?.reconnect();
+      this.applyDevicePresence({ restart: true });
       this.logger.info("Host authorized with the SDKWork IAM session", {
         role: "host",
         method: authorization.method,
@@ -140747,10 +141100,12 @@ var HostPluginRuntime = class {
     this.serverConnection = this.createServerConnection(identity3);
     this.initializePairing();
     await oldConnection?.stop();
+    this.devicePresence?.restart();
     this.logger.info("Rotated revoked Host identity before account authorization");
     return identity3;
   }
   async clearHostAuthorization() {
+    this.devicePresence?.stop();
     await this.pairing?.discard();
     this.pairing = void 0;
     await this.serverConnection?.stop();
@@ -140848,6 +141203,8 @@ var HostPluginRuntime = class {
       clearImmediate(this.acpStartImmediate);
       this.acpStartImmediate = void 0;
     }
+    this.devicePresence?.stop();
+    this.devicePresence = void 0;
     this.pairing?.close();
     this.turnDiff.close();
     await this.attention.close();
@@ -140888,6 +141245,39 @@ var HostPluginRuntime = class {
       acp: this.acp.status(),
       acpDiagnostics: this.acp.diagnostics()
     };
+  }
+  /**
+   * Keep the app-api device presence socket alive for IAM-authorized Hosts.
+   *
+   * The device directory derives `online` from the realtime client instance
+   * store, so without this socket clients see the Host as offline and refuse
+   * to connect even while the Control WebSocket is up.
+   */
+  applyDevicePresence({ restart = false } = {}) {
+    if (this.closed || this.identity === void 0 || this.serverApi === void 0) {
+      this.devicePresence?.stop();
+      return;
+    }
+    const hostControlEnabled = this.config.hostControl?.enabled !== false || this.serverApi.pairingHostOnly();
+    const iamAuthority = this.serverApi.usesIamAuthority();
+    if (!hostControlEnabled || !iamAuthority || this.config.serverUrl === void 0) {
+      this.devicePresence?.stop();
+      return;
+    }
+    this.devicePresence ??= new DevicePresenceConnection({
+      serverUrl: this.config.serverUrl,
+      role: "host",
+      deviceId: () => this.identity?.deviceId,
+      accessToken: async (forceRefresh) => {
+        const current = await this.serverApi.authenticate(this.currentIdentity());
+        if (!forceRefresh) return current.accessToken;
+        return (await this.serverApi.refreshCredentials(current.accessToken)).accessToken;
+      },
+      enabled: () => !this.closed && (this.config.hostControl?.enabled !== false || this.serverApi?.pairingHostOnly() === true) && this.identity !== void 0 && this.serverApi?.usesIamAuthority() === true,
+      logger: this.logger
+    });
+    if (restart) this.devicePresence.restart();
+    else this.devicePresence.apply();
   }
   createServerConnection(identity3) {
     return new HostServerConnection(

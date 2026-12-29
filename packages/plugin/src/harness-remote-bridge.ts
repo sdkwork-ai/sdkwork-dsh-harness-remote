@@ -165,6 +165,13 @@ const SESSION_LIST_INVALIDATING_EVENTS = new Set([
 const unaryOnlyCalls = [
   'session/search',
   'actionCards/act',
+  'connectorAccounts/cancel',
+  'connectorAccounts/start',
+  'connectors/importServers',
+  'connectors/removeServer',
+  'connectors/saveServer',
+  'connectors/scanImports',
+  'connectors/setServerEnabled',
   'cuaAccess/animationsAvailable',
   'cuaAccess/previewAvailable',
   'cuaAccess/sessionAppIcon',
@@ -181,6 +188,8 @@ const unaryOnlyCalls = [
 ]
 const streamOnlyCalls = [
   'session/searchStream',
+  'connectorAccounts/watch',
+  'connectors/watchServers',
   'cuaAccess/sessionApps',
   'mcpManager/watch',
   'sessionAutoResume/watch',

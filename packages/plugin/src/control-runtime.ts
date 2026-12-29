@@ -266,7 +266,8 @@ export class PluginControlRuntime {
     // Keep credential changes (including automatic Host enrollment from a Client
     // login), live policy and sign-out ordered on the same Server runtime.
     const dispatch = () => this.dispatch(endpoint, payload, signal)
-    if (endpoint.startsWith('host.pairing.') || endpoint === 'host.authorization.set' || endpoint === 'host.reconnect'
+    if (endpoint === 'account.tokens.set' || endpoint.startsWith('host.pairing.')
+      || endpoint === 'host.authorization.set' || endpoint === 'host.reconnect'
       || endpoint === 'host.account.login' || endpoint === 'host.registration-code.submit'
       || endpoint === 'client.account.login' || endpoint === 'client.account.qr.poll') {
       return this.changeAuthorization(dispatch)
@@ -435,7 +436,7 @@ export class PluginControlRuntime {
       // token pair. Nothing in this handler persists the IAM tokens.
       if (endpoint === 'account.tokens.set') {
         const value = record(payload)
-        if (Object.keys(value).some(key => key !== 'authToken' && key !== 'accessToken' && key !== 'clear')) {
+        if (Object.keys(value).some(key => key !== 'authToken' && key !== 'accessToken' && key !== 'clear' && key !== 'scope')) {
           throw new ClientModeError('INVALID_MESSAGE', 'Invalid SDKWork IAM session payload.')
         }
         let tokens: IamSessionTokens | undefined
@@ -444,17 +445,35 @@ export class PluginControlRuntime {
         } else {
           if (typeof value.authToken !== 'string' || typeof value.accessToken !== 'string'
             || value.authToken.trim().length === 0 || value.accessToken.trim().length === 0
-            || value.authToken.length > 8192 || value.accessToken.length > 8192) {
+            || value.authToken.length > 8192 || value.accessToken.length > 8192
+            || /[\r\n\0]/u.test(value.authToken) || /[\r\n\0]/u.test(value.accessToken)) {
             throw new ClientModeError('INVALID_MESSAGE', 'Both SDKWork IAM tokens are required.')
           }
-          tokens = { authToken: value.authToken.trim(), accessToken: value.accessToken.trim() }
+          const scope = value.scope
+          if (scope !== undefined && (typeof scope !== 'string' || scope.length > 1024 || /[\r\n\0]/u.test(scope))) {
+            throw new ClientModeError('INVALID_MESSAGE', 'Invalid SDKWork IAM login scope.')
+          }
+          const trimmedScope = typeof scope === 'string' ? scope.trim() : ''
+          tokens = {
+            authToken: value.authToken.trim(),
+            accessToken: value.accessToken.trim(),
+            ...(trimmedScope.length > 0 ? { scope: trimmedScope } : {}),
+          }
         }
-        await this.host?.adoptSdkworkTokens?.(tokens)
-        await this.client?.adoptSdkworkTokens?.(tokens)
+        const hostAdopt = this.host?.adoptSdkworkTokens?.bind(this.host)
+        const clientAdopt = this.client?.adoptSdkworkTokens?.bind(this.client)
+        if (hostAdopt === undefined && clientAdopt === undefined) {
+          if (!this.config.enabled) return ok({ authenticated: false })
+          // A pending/startup control route must not acknowledge a hand-off
+          // it could not deliver: the browser only replays a failed snapshot.
+          throw new ClientModeError('RUNTIME_NOT_READY', 'The Remote runtime is still starting.', true)
+        }
+        if (hostAdopt !== undefined) await hostAdopt(tokens)
+        if (clientAdopt !== undefined) await clientAdopt(tokens)
         this.logger?.info('IAM session control applied', {
           authenticated: tokens !== undefined,
-          host: this.host !== undefined,
-          client: this.client !== undefined,
+          host: hostAdopt !== undefined,
+          client: clientAdopt !== undefined,
         })
         return ok({ authenticated: tokens !== undefined })
       }

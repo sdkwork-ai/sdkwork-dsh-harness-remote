@@ -64,6 +64,34 @@ export class ServerCredentialStore {
 
   private get gatewayCachePath(): string { return join(dirname(this.generationPath), 'host-gateway.json') }
 
+  // Kept outside the strict v1 credential record so older plugins can still
+  // read it after a downgrade. It names the SDKWork IAM scope (tenant,
+  // organization, user) that issued the current device credentials.
+  private get iamScopePath(): string { return join(dirname(this.path), 'iam-session-scope.json') }
+
+  async loadIamScope(serverUrl: string, deviceId: string): Promise<string | undefined> {
+    const raw = await readPrivateJson(this.iamScopePath).catch(() => undefined)
+    if (raw === undefined) return undefined
+    try {
+      const parsed = z.object({
+        serverUrl: z.string(),
+        deviceId: z.string(),
+        scope: z.string().min(1).max(1024),
+      }).strict().parse(raw)
+      return parsed.serverUrl === serverUrl && parsed.deviceId === deviceId ? parsed.scope : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  async saveIamScope(serverUrl: string, deviceId: string, scope: string | undefined): Promise<void> {
+    if (scope === undefined || scope.length === 0) {
+      await rm(this.iamScopePath, { force: true })
+      return
+    }
+    await atomicWritePrivate(this.iamScopePath, JSON.stringify({ serverUrl, deviceId, scope }))
+  }
+
   async cachedGateway(serverUrl: string, deviceId: string) {
     const cache = z.object({ serverUrl: z.string(), deviceId: z.string(), lane: z.enum(['standard', 'pro']),
       origin: z.string().optional(), savedAt: z.number() })
@@ -132,6 +160,7 @@ export class ServerCredentialStore {
     const record = credentialSchema.parse({ schemaVersion: 1, ...credentials })
     // Enrollment, pairing and rotation hold the role lock across both writes.
     if (!keepPairing) await rm(join(dirname(this.path), 'host-pairing.json'), { force: true })
+    if (record.authorizationMethod !== 'iam_session') await rm(this.iamScopePath, { force: true })
     const revision = await this.advanceGeneration()
     revisions.set(record, revision)
     await atomicWritePrivate(this.path, `${JSON.stringify(record, null, 2)}\n`)
@@ -190,6 +219,7 @@ export class ServerCredentialStore {
     await this.forgetGateway()
     await this.advanceGeneration(revision)
     await rm(this.path, { force: true })
+    await rm(this.iamScopePath, { force: true })
   }
 
   async clearPairingArtifacts(): Promise<void> {

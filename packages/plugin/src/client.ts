@@ -49,6 +49,20 @@ interface AuthTokenManagerLike {
   getAuthToken(): string | undefined
 }
 
+/** Optional event source published by the embedding SDKWork IAM runtime. */
+interface IamAuthTokenSourceLike {
+  onAuthToken?(listener: () => void): () => void
+}
+
+/** Optional server-projected login scope (tenant, organization, account). */
+interface IamProfileSourceLike {
+  profileSnapshot?(): {
+    tenantId?: unknown
+    organizationId?: unknown
+    accountId?: unknown
+  }
+}
+
 // Install before ModuleLoader activation: other plugins may fetch their roster
 // as soon as their own apply() runs.
 const isHostcTunnel = (() => {
@@ -191,6 +205,7 @@ window.__ModuleLoader__.load({
       ctx.effect(() => diagnostics.start(), 'ds-harness-remote: console diagnostics')
       ctx.effect(() => statusFeed.subscribe(status => diagnostics.observeStatus(status)), 'ds-harness-remote: console status diagnostics')
 
+      let syncTokens: (() => void) | undefined
       // The ONE credential source: the embedding application's global SDKWork
       // TokenManager. `inject` is scoped, so a standalone install without IAM
       // still activates and simply never registers a device.
@@ -203,51 +218,86 @@ window.__ModuleLoader__.load({
         log.info('sdkworkTokenManager available')
         let lastKey = '\u0000'
         let pushing = false
+        let pendingSync = false
+        const readScope = (): string => {
+          try {
+            const profile = ctx.get<IamProfileSourceLike>('iam')?.profileSnapshot?.()
+            if (profile === undefined) return ''
+            const tenant = typeof profile.tenantId === 'string' ? profile.tenantId.trim() : ''
+            const organization = typeof profile.organizationId === 'string' ? profile.organizationId.trim() : ''
+            const account = typeof profile.accountId === 'string' ? profile.accountId.trim() : ''
+            if (tenant.length === 0 && organization.length === 0 && account.length === 0) return ''
+            return `${tenant}|${organization.length > 0 ? organization : '0'}|${account}`
+          } catch {
+            return ''
+          }
+        }
         const sync = async (): Promise<void> => {
-          if (pushing) return
-          const authToken = manager.getAuthToken?.()?.trim() ?? ''
-          const accessToken = manager.getAccessToken?.()?.trim() ?? ''
-          const key = `${authToken}\n${accessToken}`
-          if (key === lastKey) return
-          lastKey = key
+          if (pushing) { pendingSync = true; return }
           pushing = true
           try {
-            const tokens = authToken.length > 0 && accessToken.length > 0
-              ? { authToken, accessToken }
-              : undefined
-            log.info('IAM session forwarding', {
-              authenticated: tokens !== undefined,
-              hasAuth: authToken.length > 0,
-              hasAccess: accessToken.length > 0,
-            })
-            await control('account.tokens.set', tokens ?? { clear: true })
-            log.info('IAM session forwarded', { authenticated: tokens !== undefined })
-          } catch (reason) {
-            const policy = classifyIamForwardFailure(reason)
-            if (policy.replaySnapshot) {
-              // The control route is not up yet (or a transient failure). Keep
-              // the sentinel so the next tick retries the same snapshot.
-              lastKey = '\u0000'
-              log.warn('IAM session forward failed; retrying', {
-                code: policy.code,
-                retryable: true,
-                retryInMs: tokenSyncIntervalMs,
-              })
-            } else {
-              // A definitive rejection from the Host (e.g. `AUTH_INVALID` from
-              // the device authority, `details.retryable === false`) cannot
-              // become valid by replaying the same IAM token pair. Keep `lastKey`
-              // so this snapshot is not replayed until the embedding app's
-              // TokenManager actually rotates the session.
-              log.warn('IAM session forward rejected', { code: policy.code, retryable: false })
-            }
+            do {
+              pendingSync = false
+              const authToken = manager.getAuthToken?.()?.trim() ?? ''
+              const accessToken = manager.getAccessToken?.()?.trim() ?? ''
+              const scope = authToken.length > 0 && accessToken.length > 0 ? readScope() : ''
+              const key = `${authToken}\n${accessToken}\n${scope}`
+              if (key === lastKey) continue
+              lastKey = key
+              try {
+                const tokens = authToken.length > 0 && accessToken.length > 0
+                  ? { authToken, accessToken, ...(scope.length > 0 ? { scope } : {}) }
+                  : undefined
+                log.info('IAM session forwarding', {
+                  authenticated: tokens !== undefined,
+                  hasAuth: authToken.length > 0,
+                  hasAccess: accessToken.length > 0,
+                  hasScope: scope.length > 0,
+                })
+                await control('account.tokens.set', tokens ?? { clear: true })
+                log.info('IAM session forwarded', { authenticated: tokens !== undefined })
+              } catch (reason) {
+                const policy = classifyIamForwardFailure(reason)
+                if (policy.replaySnapshot) {
+                  // The control route is not up yet (or a transient failure). Keep
+                  // the sentinel so the next tick retries the same snapshot.
+                  lastKey = '\u0000'
+                  log.warn('IAM session forward failed; retrying', {
+                    code: policy.code,
+                    retryable: true,
+                    retryInMs: tokenSyncIntervalMs,
+                  })
+                } else {
+                  // A definitive rejection from the Host (e.g. `AUTH_INVALID` from
+                  // the device authority, `details.retryable === false`) cannot
+                  // become valid by replaying the same IAM token pair. Keep `lastKey`
+                  // so this snapshot is not replayed until the embedding app's
+                  // TokenManager actually rotates the session.
+                  log.warn('IAM session forward rejected', { code: policy.code, retryable: false })
+                }
+              }
+            } while (pendingSync)
           } finally {
             pushing = false
           }
         }
+        const requestSync = (): void => { void sync() }
+        syncTokens = requestSync
         void sync()
-        const timer = setInterval(() => { void sync() }, tokenSyncIntervalMs)
-        tokenCtx.effect(() => () => clearInterval(timer), 'ds-harness-remote: SDKWork IAM session sync')
+        const timer = setInterval(requestSync, tokenSyncIntervalMs)
+        tokenCtx.effect(() => () => {
+          if (syncTokens === requestSync) syncTokens = undefined
+          clearInterval(timer)
+        }, 'ds-harness-remote: SDKWork IAM session sync')
+      })
+      // IAM publishes credential-change events without exposing them on the
+      // generic AuthTokenManager, so follow them when present and keep the
+      // polling fallback for hosts that publish only TokenManager.
+      ctx.inject(['iam'], iamCtx => {
+        const iam = iamCtx.get<IamAuthTokenSourceLike>('iam')
+        const onAuthToken = iam?.onAuthToken?.bind(iam)
+        if (onAuthToken === undefined) return
+        iamCtx.effect(() => onAuthToken(() => { syncTokens?.() }), 'ds-harness-remote: IAM session events')
       })
     }
 

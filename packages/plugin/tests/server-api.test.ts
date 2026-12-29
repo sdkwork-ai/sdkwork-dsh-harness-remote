@@ -92,6 +92,24 @@ describe('HostServerApi', () => {
     expect(fetcher.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true)
   })
 
+  it('treats an SDKWork ProblemDetail numeric 404 on discovery as a missing legacy route', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-host-problem-404-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const store = new ServerCredentialStore(directory)
+    const primary = 'https://api.birdcoder.example'
+    await store.save({ serverUrl: primary, deviceId: identity.deviceId, authorizationMethod: 'account', ...tokens() })
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 40401, title: 'Not Found', detail: 'route not found', status: 404 }), {
+        status: 404, headers: { 'content-type': 'application/problem+json' },
+      }),
+    )
+    const api = new HostServerApi(primary, store, fetcher)
+    try {
+      expect(await api.discoverHostGateway(identity)).toBeUndefined()
+    } finally { api.close() }
+  })
+
   it('tags gateway discovery transport failures with phase gateway_discovery while preserving credential_refresh phase', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dsh-gateway-phase-'))
     directories.push(directory)
@@ -1826,6 +1844,49 @@ it('keeps the Host grant boundary while refreshing the authorizing Client', apiC
   }
   expect(refreshSource).toHaveBeenCalledOnce()
 }))
+
+it('rotates a conflicting IAM identity and tracks the login scope outside the v1 credential record', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-iam-scope-recovery-'))
+  directories.push(directory)
+  const identities = new IdentityStore({ directory })
+  const initial = await identities.loadOrCreate('Host')
+  const store = new ServerCredentialStore(directory)
+  const url = 'https://api.example'
+  const issued = tokens()
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(errorJson('PEER_IDENTITY_MISMATCH', 'device moved', 409))
+    .mockResolvedValueOnce(json(issued))
+  const api = new HostServerApi(url, store, fetcher)
+  const scoped = { authToken: 'iam-auth-token', accessToken: 'iam-access-token', scope: 'tenant|0|user' }
+  api.setIamSession(scoped)
+  try {
+    await expect(api.authorizeWithIamSession(initial, reset => identities.reset('Host', { authorizationReset: reset })))
+      .resolves.toMatchObject({ method: 'iam_session' })
+    const replacement = await new IdentityStore({ directory }).loadExisting()
+    expect(replacement?.deviceId).not.toBe(initial.deviceId)
+    expect(fetcher.mock.calls.map(([input]) => String(input))).toEqual([
+      url + '/app/v3/api/ai/devices/register',
+      url + '/app/v3/api/ai/devices/register',
+    ])
+    expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body)).device.deviceId).toBe(replacement?.deviceId)
+    await expect(store.load(url, replacement!.deviceId)).resolves.toMatchObject({ authorizationMethod: 'iam_session' })
+    await expect(store.loadIamScope(url, replacement!.deviceId)).resolves.toBe(scoped.scope)
+    await expect(store.loadIamScope(url, initial.deviceId)).resolves.toBeUndefined()
+
+    expect(await api.iamRegistrationRequired(scoped)).toBe(false)
+    expect(await api.iamRegistrationRequired({ ...scoped, scope: 'tenant|org-2|user' })).toBe(true)
+    expect(await api.iamRegistrationRequired({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })).toBe(false)
+
+    await store.save({ serverUrl: url, deviceId: replacement!.deviceId, authorizationMethod: 'iam_session',
+      ...tokens({ refreshTokenExpiresAt: Date.now() - 1 }) })
+    expect(await api.iamRegistrationRequired(scoped)).toBe(true)
+
+    await store.save({ serverUrl: url, deviceId: replacement!.deviceId, authorizationMethod: 'account', account: 'legacy', ...tokens() })
+    expect(await api.iamRegistrationRequired(scoped)).toBe(false)
+  } finally {
+    api.close()
+  }
+})
 
 it('discards an account recovery when the runtime switches identity during the reset callback', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-recovery-identity-switch-'))

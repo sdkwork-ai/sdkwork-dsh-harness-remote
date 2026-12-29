@@ -42,6 +42,7 @@ export const RESERVED_REMOTE_RPC_NAMESPACES: ReadonlySet<string> = new Set([
   'computeruse',
   'configeditor',
   'connectoraccounts',
+  'connectors',
   'cordis',
   'cottranslation',
   'credentials',

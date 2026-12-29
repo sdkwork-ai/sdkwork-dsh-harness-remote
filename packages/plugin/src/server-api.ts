@@ -76,6 +76,12 @@ export interface DeviceAuthorization {
 export interface IamSessionTokens {
   authToken: string
   accessToken: string
+  /**
+   * Stable SDKWork login scope (`tenant|organization|user`) projected by the
+   * embedding application, used only to decide whether stored device
+   * credentials still belong to this IAM context. Never sent to the Server.
+   */
+  scope?: string
 }
 
 export type FetchImplementation = typeof fetch
@@ -171,13 +177,35 @@ export class HostServerApi {
    * user session does not revoke the machine, it only stops new registrations.
    */
   setIamSession(tokens: IamSessionTokens | undefined): void {
-    this.iamSession = tokens === undefined
-      ? undefined
-      : { authToken: tokens.authToken.trim(), accessToken: tokens.accessToken.trim() }
+    if (tokens === undefined) {
+      this.iamSession = undefined
+      return
+    }
+    const scope = tokens.scope?.trim()
+    this.iamSession = {
+      authToken: tokens.authToken.trim(),
+      accessToken: tokens.accessToken.trim(),
+      ...(scope !== undefined && scope.length > 0 && scope.length <= 1024 && !/[\r\n\0]/u.test(scope)
+        ? { scope }
+        : {}),
+    }
   }
 
   hasIamSession(): boolean {
     return this.iamSession !== undefined && this.iamSession.authToken.length > 0 && this.iamSession.accessToken.length > 0
+  }
+
+  /**
+   * Whether this device's credentials came from the SDKWork app-api authority.
+   *
+   * The stored authorization method decides the authority so a legacy
+   * self-hosted credential never gets routed to the app-api surface just
+   * because the embedding page also holds an IAM session. Before a stored
+   * method is known, an in-memory IAM session selects the app-api surface.
+   */
+  usesIamAuthority(): boolean {
+    const method = this.currentAuthorization()?.method
+    return method === undefined ? this.hasIamSession() : method === 'iam_session'
   }
 
   resetCachedCredentials(): void {
@@ -264,6 +292,32 @@ export class HostServerApi {
     return await this.store.load(this.baseUrl, identity.deviceId) !== undefined
   }
 
+  /**
+   * Whether a fresh IAM snapshot must register again instead of keeping the
+   * stored device credentials.
+   *
+   * Legacy authorization methods always keep their own credentials. An
+   * IAM-issued device keeps its pair while it is usable and belongs to the
+   * same login scope; an expired pair or a changed scope re-registers (and the
+   * caller's recovery callback rotates the local identity on a principal
+   * conflict caused by a different account/org).
+   */
+  async iamRegistrationRequired(tokens: IamSessionTokens): Promise<boolean> {
+    const identity = this.requireIdentity()
+    let stored: ServerCredentials | undefined
+    try {
+      stored = await this.store.load(this.baseUrl, identity.deviceId)
+    } catch {
+      return true
+    }
+    if (stored === undefined) return true
+    if (stored.authorizationMethod !== 'iam_session') return false
+    if (stored.refreshTokenExpiresAt <= Date.now()) return true
+    const scope = tokens.scope?.trim()
+    if (scope === undefined || scope.length === 0) return false
+    return await this.store.loadIamScope(this.baseUrl, identity.deviceId) !== scope
+  }
+
   async hasUsableStoredAuthorization(): Promise<boolean> {
     const stored = await this.store.load(this.baseUrl, this.requireIdentity().deviceId)
     return stored !== undefined && stored.refreshTokenExpiresAt > Date.now()
@@ -313,7 +367,7 @@ export class HostServerApi {
       return
     }
     try {
-      if (this.hasIamSession()) {
+      if (this.usesIamAuthority()) {
         await this.iamRequest<unknown>(`/app/v3/api/ai/devices/${encodeURIComponent(identity.deviceId)}`, { method: 'DELETE' })
       } else {
         await this.request<unknown>('/api/v1/devices/self', { method: 'DELETE' })
@@ -356,10 +410,14 @@ export class HostServerApi {
     try {
       await this.register(identity, epoch, generation)
     } catch (error) {
-      // A Server-side device removal revokes the old identity permanently.
-      // An explicit IAM sign-in is the re-authorization boundary, so callers
-      // may rotate the local identity and retry.
-      if (!(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED' || recoverIdentity === undefined) throw error
+      // A Server-side device removal revokes the old identity permanently, and
+      // a device id bound to another IAM principal (account/org/session change)
+      // refuses reuse with PEER_IDENTITY_MISMATCH. An explicit IAM sign-in is
+      // the re-authorization boundary, so callers may rotate the local
+      // identity and retry.
+      if (!(error instanceof ServerApiError)
+        || (error.code !== 'DEVICE_REVOKED' && error.code !== 'PEER_IDENTITY_MISMATCH')
+        || recoverIdentity === undefined) throw error
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation)
       await this.register(replacement.identity, replacement.epoch, replacement.generation)
     }
@@ -580,7 +638,9 @@ export class HostServerApi {
     try {
       await this.registerWithAuthorization(identity, authorization, epoch, generation)
     } catch (error) {
-      if (!(error instanceof ServerApiError) || error.code !== 'DEVICE_REVOKED' || recoverIdentity === undefined) throw error
+      if (!(error instanceof ServerApiError)
+        || (error.code !== 'DEVICE_REVOKED' && error.code !== 'PEER_IDENTITY_MISMATCH')
+        || recoverIdentity === undefined) throw error
       const replacement = await this.recoverRevokedIdentity(recoverIdentity, epoch, generation)
       await this.registerWithAuthorization(replacement.identity, authorization, replacement.epoch, replacement.generation)
     }
@@ -777,7 +837,7 @@ export class HostServerApi {
           // verified IAM session is the re-authorization boundary: register
           // this exact device identity with it again to retire the rejected
           // pair and obtain a fresh one, instead of stranding the Host.
-          if (this.hasIamSession()) {
+          if (this.usesIamAuthority() && this.hasIamSession()) {
             try {
               return await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
             } catch (renewalError) {
@@ -847,7 +907,7 @@ export class HostServerApi {
       signal?.throwIfAborted()
       const query = new URLSearchParams({ limit: '50' })
       if (cursor !== undefined) query.set('cursor', cursor)
-      const result = this.hasIamSession()
+      const result = this.usesIamAuthority()
         ? await this.iamRequest<{ items?: unknown; nextCursor?: unknown }>(`/app/v3/api/ai/devices?${query}`, { signal })
         : await this.request<{ items?: unknown; nextCursor?: unknown }>(`/api/v1/devices?${query}`, { signal })
       if (!Array.isArray(result.items)) throw new ServerApiError('INVALID_MESSAGE', 'The Server returned an invalid device list.', false)
@@ -906,7 +966,7 @@ export class HostServerApi {
   }
 
   async deviceFor(peerDeviceId: string, signal?: AbortSignal): Promise<AuthorizedPeerDevice> {
-    const result = this.hasIamSession()
+    const result = this.usesIamAuthority()
       ? await this.iamRequest<unknown>(`/app/v3/api/ai/devices/${encodeURIComponent(peerDeviceId)}`, { signal })
       : await this.request<unknown>(`/api/v1/devices/${encodeURIComponent(peerDeviceId)}`, { signal })
     return parseAuthorizedPeer(result)
@@ -935,8 +995,11 @@ export class HostServerApi {
       const headers = path === '/api/v1/routing/host' ? { 'X-DSH-Shared-Gateway': '1' } : undefined
       route = await this.request(path, { redirect: 'error', cache: 'no-store', signal, headers })
     } catch (error) {
+      // A route-less SDKWork app-api answers RFC 9457 ProblemDetail with a
+      // numeric code (40401); the discovery route is absent, not the device.
       if (error instanceof ServerApiError && error.status === 404 &&
           (['METHOD_NOT_FOUND', 'NOT_FOUND', 'REQUEST_FAILED'].includes(error.code) ||
+           /^\d+$/.test(error.code) ||
            error.reason === 'invalid_json' || error.reason === 'invalid_error_envelope')) return undefined
       if (error instanceof ServerApiError && error.phase === undefined) {
         throw new ServerApiError(error.code, error.message, error.retryable, error.status, 'gateway_discovery', error.reason)
@@ -962,7 +1025,7 @@ export class HostServerApi {
   }
 
   async presenceFor(deviceId: string, signal?: AbortSignal): Promise<{ online: boolean; lastSeenAt?: number }> {
-    const result = this.hasIamSession()
+    const result = this.usesIamAuthority()
       ? await this.iamRequest<Record<string, unknown>>(`/app/v3/api/ai/devices/${encodeURIComponent(deviceId)}`, { signal })
       : await this.request<Record<string, unknown>>(`/api/v1/devices/${encodeURIComponent(deviceId)}/presence`, { signal })
     if (typeof result.online !== 'boolean'
@@ -1000,7 +1063,7 @@ export class HostServerApi {
       let credentials = stored
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 30_000) {
         if (stored.refreshTokenExpiresAt <= now) {
-          if (this.hasIamSession()) {
+          if (this.usesIamAuthority() && this.hasIamSession()) {
             try {
               credentials = await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
               this.assertCredentialsEpoch(epoch)
@@ -1085,7 +1148,7 @@ export class HostServerApi {
       })
       await this.saveTokens(identity, epoch, generation, validated, {
         authorizationMethod: 'iam_session',
-      })
+      }, undefined, session.scope)
     } catch (error) {
       const code = error instanceof ServerApiError ? error.code : 'INTERNAL_ERROR'
       const status = error instanceof ServerApiError ? error.status : undefined
@@ -1138,6 +1201,8 @@ export class HostServerApi {
         deviceId: identity.deviceId,
         ...validated,
       })
+      const scope = session.scope ?? await this.store.loadIamScope(this.baseUrl, identity.deviceId)
+      await this.store.saveIamScope(this.baseUrl, identity.deviceId, scope)
       this.logger?.info('device credentials renewed from the SDKWork IAM session', {
         deviceId: shortId(identity.deviceId),
         role: this.role,
@@ -1205,6 +1270,7 @@ export class HostServerApi {
     tokens: TokenPair,
     authorization: Pick<ServerCredentials, 'authorizationMethod' | 'account'>,
     source?: OwnedRoleSource,
+    iamScope?: string,
   ): Promise<void> {
     await this.withRefreshLock(async () => {
       await this.store.requireGeneration(generation)
@@ -1219,6 +1285,9 @@ export class HostServerApi {
         ...authorization,
         ...tokens,
       })
+      if (authorization.authorizationMethod === 'iam_session') {
+        await this.store.saveIamScope(this.baseUrl, identity.deviceId, iamScope)
+      }
       this.logger?.debug('device enrollment saved', {
         deviceId: shortId(identity.deviceId),
         method: authorization.authorizationMethod,

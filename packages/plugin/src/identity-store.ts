@@ -77,13 +77,14 @@ const STORAGE_CONFLICT_MESSAGE = 'Remote storage ownership could not be verified
 const STORAGE_CONFLICT_FOREIGN_MESSAGE = 'Remote storage ownership could not be verified; nothing was moved. Legacy directory contains no Remote identity records and may belong to another plugin. Skip legacy migration in Remote settings, or inspect it manually.'
 const STORAGE_CONFLICT_TUNNEL_PLUGIN_MESSAGE = 'Remote storage ownership could not be verified; nothing was moved. Legacy directory contains no Remote identity records and matches another Remote/tunnel plugin layout. Skip legacy migration in Remote settings to start with fresh ds-harness-remote storage.'
 const MAX_REPORTED_CONFLICT_ENTRIES = 8
-const STORAGE_CONFLICT_ENTRY_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)(?:\.bak(?:-[0-9]+)?|\.old|\.orig|~|\.swp)$/
+const STORAGE_CONFLICT_ENTRY_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|iam-session-scope\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)(?:\.bak(?:-[0-9]+)?|\.old|\.orig|~|\.swp)$/
 /** Every record this plugin writes directly into a storage root or role directory. */
 const LEGACY_IDENTITY_RECORD_NAMES: ReadonlySet<string> = new Set([
   'device.json',
   'device.key',
   'trusted-peers.json',
   'server-credentials.json',
+  'iam-session-scope.json',
   'authorization-generation.json',
   'server-credentials.json.refresh-lock',
   'host-pairing.json',
@@ -748,6 +749,14 @@ export async function assertOwnedRemoteStorage(
         throw rejected('STORAGE_CONFLICT')
       }
     }
+    if (names.has('iam-session-scope.json')) {
+      await assertPrivateMode(join(directory, 'iam-session-scope.json'))
+      z.object({
+        serverUrl: z.string(),
+        deviceId: z.string().min(1),
+        scope: z.string().min(1).max(1024),
+      }).strict().parse(JSON.parse(await readFile(join(directory, 'iam-session-scope.json'), 'utf8')))
+    }
     if (names.has('pairing-host-only.json')) {
       await assertPrivateMode(join(directory, 'pairing-host-only.json'))
       z.object({ hostOnly: z.literal(true) }).strict().parse(JSON.parse(await readFile(join(directory, 'pairing-host-only.json'), 'utf8')))
@@ -884,9 +893,11 @@ async function isRepairableLegacyClientDirectory(directory: string, names: Reado
   for (const name of names) {
     if (
       name === 'server-credentials.json'
+      || name === 'iam-session-scope.json'
       || name === 'host-pairing.json'
       || name === 'pairing-host-only.json'
       || name.startsWith('server-credentials.json.')
+      || name.startsWith('iam-session-scope.json.')
       || name.startsWith('host-pairing.json.')
       || name.startsWith('pairing-host-only.json.')
     ) {
@@ -1336,7 +1347,7 @@ function isPeerTempArtifact(name: string): boolean {
   return /^trusted-peers\.json\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.test(name)
 }
 
-const OWNED_TEMP_ARTIFACT_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/
+const OWNED_TEMP_ARTIFACT_PATTERN = /^(?:device\.json|device\.key|trusted-peers\.json|server-credentials\.json|iam-session-scope\.json|authorization-generation\.json|host-pairing\.json|pairing-host-only\.json)\.([1-9]\d*)\.[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/
 
 // Only the exact atomic writer format for our owned storage files is accepted.
 function isOwnedTempArtifact(name: string): boolean {

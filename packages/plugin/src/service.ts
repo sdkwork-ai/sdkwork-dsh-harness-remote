@@ -40,6 +40,7 @@ import {
   type OwnedRoleSource,
 } from './server-api.js'
 import { HostServerConnection } from './server-connection.js'
+import { DevicePresenceConnection } from './device-presence.js'
 import { ServerCredentialStore, type AuthorizationReset } from './server-credentials.js'
 import type { MessageFileAttachment } from './message-file-attachment.js'
 import { dispatchCommandForHost, HarnessRemoteBridge, type ScheduleCreateService } from './harness-remote-bridge.js'
@@ -117,6 +118,7 @@ export class HostPluginRuntime {
   private identity?: HostIdentity
   private readonly serverApi?: HostServerApi
   private serverConnection?: HostServerConnection
+  private devicePresence?: DevicePresenceConnection
   private harnessVersion?: string
   private pairing?: HostPairing
   private closed = false
@@ -530,9 +532,11 @@ export class HostPluginRuntime {
       this.serverConnection = this.createServerConnection(this.identity)
       if (this.config.hostControl?.enabled !== false) {
         this.serverConnection.start()
+        this.applyDevicePresence()
       } else if (this.serverApi.pairingHostOnly()) {
         this.logger.info('pairing host-only policy overrides disabled hostControl; starting server control connection')
         this.serverConnection.start()
+        this.applyDevicePresence()
       } else {
         this.logger.info('host control disabled; skipping server control connection')
       }
@@ -698,18 +702,24 @@ export class HostPluginRuntime {
       })
       return
     }
+    if (this.identity === undefined) {
+      // The browser must replay the snapshot once startup has loaded the
+      // identity; accepting it here would drop the IAM session silently.
+      throw new ServerApiError('RUNTIME_NOT_READY', 'The Remote Host runtime is still starting.', true)
+    }
     this.serverApi.setIamSession(tokens)
     this.logger.debug('IAM session received', {
       role: 'host',
       deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
       authenticated: true,
     })
-    if (await this.serverApi.hasStoredAuthorization()) {
+    if (!(await this.serverApi.iamRegistrationRequired(tokens))) {
       this.logger.debug('device registration skipped: already authorized', {
         role: 'host',
         deviceId: this.identity === undefined ? undefined : shortId(this.identity.deviceId),
       })
       this.serverConnection?.reconnect()
+      this.applyDevicePresence({ restart: true })
       return
     }
     try {
@@ -718,6 +728,7 @@ export class HostPluginRuntime {
         reset => this.recoverHostIdentity(reset),
       )
       this.serverConnection?.reconnect()
+      this.applyDevicePresence({ restart: true })
       this.logger.info('Host authorized with the SDKWork IAM session', {
         role: 'host',
         method: authorization.method,
@@ -741,11 +752,13 @@ export class HostPluginRuntime {
     this.serverConnection = this.createServerConnection(identity)
     this.initializePairing()
     await oldConnection?.stop()
+    this.devicePresence?.restart()
     this.logger.info('Rotated revoked Host identity before account authorization')
     return identity
   }
 
   async clearHostAuthorization(): Promise<void> {
+    this.devicePresence?.stop()
     await this.pairing?.discard()
     this.pairing = undefined
     await this.serverConnection?.stop()
@@ -860,6 +873,8 @@ export class HostPluginRuntime {
       clearImmediate(this.acpStartImmediate)
       this.acpStartImmediate = undefined
     }
+    this.devicePresence?.stop()
+    this.devicePresence = undefined
     this.pairing?.close()
     this.turnDiff.close()
     await this.attention.close()
@@ -901,6 +916,41 @@ export class HostPluginRuntime {
       acp: this.acp.status(),
       acpDiagnostics: this.acp.diagnostics(),
     }
+  }
+
+  /**
+   * Keep the app-api device presence socket alive for IAM-authorized Hosts.
+   *
+   * The device directory derives `online` from the realtime client instance
+   * store, so without this socket clients see the Host as offline and refuse
+   * to connect even while the Control WebSocket is up.
+   */
+  private applyDevicePresence({ restart = false } = {}): void {
+    if (this.closed || this.identity === undefined || this.serverApi === undefined) {
+      this.devicePresence?.stop()
+      return
+    }
+    const hostControlEnabled = this.config.hostControl?.enabled !== false || this.serverApi.pairingHostOnly()
+    const iamAuthority = this.serverApi.usesIamAuthority()
+    if (!hostControlEnabled || !iamAuthority || this.config.serverUrl === undefined) {
+      this.devicePresence?.stop()
+      return
+    }
+    this.devicePresence ??= new DevicePresenceConnection({
+      serverUrl: this.config.serverUrl,
+      role: 'host',
+      deviceId: () => this.identity?.deviceId,
+      accessToken: async forceRefresh => {
+        const current = await this.serverApi!.authenticate(this.currentIdentity())
+        if (!forceRefresh) return current.accessToken
+        return (await this.serverApi!.refreshCredentials(current.accessToken)).accessToken
+      },
+      enabled: () => !this.closed && (this.config.hostControl?.enabled !== false || this.serverApi?.pairingHostOnly() === true)
+        && this.identity !== undefined && this.serverApi?.usesIamAuthority() === true,
+      logger: this.logger,
+    })
+    if (restart) this.devicePresence.restart()
+    else this.devicePresence.apply()
   }
 
   private createServerConnection(identity: HostIdentity): HostServerConnection {
