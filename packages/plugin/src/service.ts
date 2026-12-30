@@ -788,6 +788,23 @@ export class HostPluginRuntime {
     if (this.serverApi === undefined) {
       throw new ServerApiError('SERVER_NOT_CONFIGURED', 'Configure serverUrl before enabling Host access.', false)
     }
+    if (this.serverApi.usesIamAuthority()) {
+      // The app-api device authority has no owned-role endpoint: every role in
+      // this installation is an independent IAM device. Re-register the Host
+      // identity with the in-memory IAM session (for example after Host control
+      // was turned off and its credentials were revoked).
+      if (!this.serverApi.hasIamSession()) {
+        throw new ServerApiError('IAM_SESSION_REQUIRED', 'Sign in through the application before authorizing this device.', false)
+      }
+      const result = await this.serverApi.authorizeWithIamSession(
+        this.currentIdentity(),
+        reset => this.recoverHostIdentity(reset),
+      )
+      this.serverConnection?.resume()
+      this.applyDevicePresence({ restart: true })
+      this.logger.info('Host authorized with the SDKWork IAM session')
+      return result
+    }
     // DEVICE_REVOKED can refer to the authorizing Client. Only explicit
     // account reauthorization can replace a revoked Host identity.
     const result = await this.serverApi.authorizeOwnedRole(this.currentIdentity(), accessToken, account, source)

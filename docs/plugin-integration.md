@@ -373,7 +373,7 @@ CLI 只读取已有身份（`IdentityStore.loadExisting()`）；身份文件不�
 使用主机匹配码接入时，`authorizationMethod` 为 `host_registration_code`，响应不返回
 账号名，因此本地 `account` 可以省略。该字段只用于展示接入状态，不参与 Server 鉴权。
 
-刷新设备 token：
+刷新设备 token。SDKWork IAM 设备（`authorizationMethod: "iam_session"`）使用 app-api 设备权威：
 
 ```http
 POST /app/v3/api/ai/devices/refresh
@@ -384,6 +384,10 @@ Content-Type: application/json
   "refreshToken": "current-refresh-token"
 }
 ```
+
+普通账号、主机匹配码、配对设备（`device_pairing`）和 `owned_device` 凭据仍属于自部署
+`/api/v1/*` 权威，刷新继续使用 `POST /api/v1/auth/refresh`（请求体相同），避免旧版自部署
+Server 在访问令牌过期后无法恢复。
 
 Server 每次首次刷新都会轮换 refresh token。插件必须将整组新凭证原子落盘后再废弃旧值。按 [协议 §8.2](protocol.md#82-refresh)，刷新响应丢失可恢复尚未再次轮换、撤销或过期的直接后继；若恢复 pair 的 access 已过期，保存后用其 refresh token 继续正常轮换。过时 token 被拒绝但不会撤销当前有效凭据；旧版 Server 可能仍采用重用即撤销策略。不要并发刷新，同一设备应使用 single-flight/互斥锁。
 

@@ -52,6 +52,58 @@ describe('HostPluginRuntime multi-Client routing', () => {
     }
   })
 
+  it('reauthorizes an IAM Host with the in-memory IAM session instead of the legacy owned-role endpoint', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'remote-iam-host-reauth-'))
+    const store = new IdentityStore({ directory })
+    const calls: Array<{ url: string; headers: Headers; body: unknown }> = []
+    const issued = () => ({
+      accessToken: 'device-access-token-value',
+      accessTokenExpiresAt: Date.now() + 600_000,
+      refreshToken: 'device-refresh-token-value',
+      refreshTokenExpiresAt: Date.now() + 86_400_000,
+    })
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      const body = init?.body === undefined ? undefined : JSON.parse(String(init.body))
+      calls.push({ url, headers, body })
+      if (url.endsWith('/app/v3/api/ai/devices/register')) return Response.json(issued())
+      if (url.includes('/app/v3/api/ai/devices/')) return Response.json({ status: 'revoked' })
+      throw new Error(`unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const resume = vi.spyOn(HostServerConnection.prototype, 'resume').mockImplementation(() => undefined)
+    const reconnect = vi.spyOn(HostServerConnection.prototype, 'reconnect').mockImplementation(() => undefined)
+    const runtime = new HostPluginRuntime(
+      { ...config(), serverUrl: 'https://api.birdcoder.com', hostControl: { enabled: false } },
+      store,
+      logger(),
+    )
+    try {
+      await runtime.start()
+      await runtime.adoptSdkworkTokens({ authToken: 'iam-auth-token', accessToken: 'iam-access-token' })
+      const registered = runtime.currentIdentity()
+      await runtime.clearHostAuthorization()
+
+      await expect(runtime.authorizeHostAsOwned('unused-client-device-token')).resolves.toEqual({ method: 'iam_session' })
+      expect(runtime.currentIdentity().deviceId).not.toBe(registered.deviceId)
+      expect(calls.some(call => call.url.includes('/api/v1/devices/register-owned-role'))).toBe(false)
+      const registers = calls.filter(call => call.url.endsWith('/app/v3/api/ai/devices/register'))
+      expect(registers).toHaveLength(2)
+      expect(registers[1]!.headers.get('Authorization')).toBe('Bearer iam-auth-token')
+      expect(registers[1]!.headers.get('Access-Token')).toBe('iam-access-token')
+      expect(registers[1]!.body).toMatchObject({ device: { role: 'host', deviceId: runtime.currentIdentity().deviceId } })
+      expect(await new ServerCredentialStore(directory).load('https://api.birdcoder.com', runtime.currentIdentity().deviceId))
+        .toMatchObject({ authorizationMethod: 'iam_session' })
+    } finally {
+      resume.mockRestore()
+      reconnect.mockRestore()
+      await runtime.close()
+      vi.unstubAllGlobals()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it('controls inbound Host server connection startup according to hostControl and pairingHostOnly policy', async () => {
     const start = vi.spyOn(HostServerConnection.prototype, 'start').mockImplementation(() => undefined)
     try {

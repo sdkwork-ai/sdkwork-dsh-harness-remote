@@ -73328,7 +73328,8 @@ var HostServerApi = class {
     });
     let tokens;
     try {
-      const body = await this.publicRequest(`${IAM_DEVICE_AUTHORITY_PATH}/refresh`, {
+      const refreshPath = stored.authorizationMethod === "iam_session" ? `${IAM_DEVICE_AUTHORITY_PATH}/refresh` : "/api/v1/auth/refresh";
+      const body = await this.publicRequest(refreshPath, {
         method: "POST",
         body: JSON.stringify({ deviceId: identity3.deviceId, refreshToken: stored.refreshToken })
       });
@@ -73341,7 +73342,7 @@ var HostServerApi = class {
             if (latest.accessTokenExpiresAt > Date.now() + 3e4) return latest;
             if (allowRecoveredRotation) return this.rotateCredentials(identity3, latest, epoch, false);
           }
-          if (this.usesIamAuthority() && this.hasIamSession()) {
+          if (stored.authorizationMethod === "iam_session" && this.hasIamSession()) {
             try {
               return await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
             } catch (renewalError) {
@@ -73534,7 +73535,7 @@ var HostServerApi = class {
       let credentials = stored;
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 3e4) {
         if (stored.refreshTokenExpiresAt <= now) {
-          if (this.usesIamAuthority() && this.hasIamSession()) {
+          if (stored.authorizationMethod === "iam_session" && this.hasIamSession()) {
             try {
               credentials = await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
               this.assertCredentialsEpoch(epoch);
@@ -141142,6 +141143,19 @@ var HostPluginRuntime = class {
   async authorizeHostAsOwned(accessToken, account, source) {
     if (this.serverApi === void 0) {
       throw new ServerApiError("SERVER_NOT_CONFIGURED", "Configure serverUrl before enabling Host access.", false);
+    }
+    if (this.serverApi.usesIamAuthority()) {
+      if (!this.serverApi.hasIamSession()) {
+        throw new ServerApiError("IAM_SESSION_REQUIRED", "Sign in through the application before authorizing this device.", false);
+      }
+      const result2 = await this.serverApi.authorizeWithIamSession(
+        this.currentIdentity(),
+        (reset) => this.recoverHostIdentity(reset)
+      );
+      this.serverConnection?.resume();
+      this.applyDevicePresence({ restart: true });
+      this.logger.info("Host authorized with the SDKWork IAM session");
+      return result2;
     }
     const result = await this.serverApi.authorizeOwnedRole(this.currentIdentity(), accessToken, account, source);
     this.serverConnection?.resume();

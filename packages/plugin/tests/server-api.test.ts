@@ -1108,7 +1108,7 @@ describe('HostServerApi', () => {
     api.bindIdentity(identity)
     await expect(api.listDevices()).resolves.toEqual([])
     expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
-      '/api/v1/devices', '/app/v3/api/ai/devices/refresh', '/api/v1/devices',
+      '/api/v1/devices', '/api/v1/auth/refresh', '/api/v1/devices',
     ])
     expect(new Headers(fetchMock.mock.calls[2]?.[1]?.headers).get('Authorization')).toBe('Bearer replacement-access-token')
     fetchMock.mockClear()
@@ -1634,7 +1634,7 @@ describe('Host background authorization', () => {
       ...tokens({ accessTokenExpiresAt: Date.now() - 1, refreshTokenExpiresAt: Date.now() + 10_000 }) })
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(json(tokens()))
     await new HostServerApi(serverUrl, store, fetchMock).authenticate(identity)
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([serverUrl + '/app/v3/api/ai/devices/refresh'])
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([serverUrl + '/api/v1/auth/refresh'])
   })
 })
 

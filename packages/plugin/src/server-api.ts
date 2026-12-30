@@ -816,7 +816,14 @@ export class HostServerApi {
     })
     let tokens: TokenPair
     try {
-      const body = await this.publicRequest<unknown>(`${IAM_DEVICE_AUTHORITY_PATH}/refresh`, {
+      // Legacy credentials (account, registration code, pairing, owned role)
+      // rotate on the legacy relay surface; SDKWork IAM devices rotate on the
+      // app-api device authority. Dispatching by the credential's own method
+      // keeps both deployments compatible even while an IAM session is present.
+      const refreshPath = stored.authorizationMethod === 'iam_session'
+        ? `${IAM_DEVICE_AUTHORITY_PATH}/refresh`
+        : '/api/v1/auth/refresh'
+      const body = await this.publicRequest<unknown>(refreshPath, {
         method: 'POST',
         body: JSON.stringify({ deviceId: identity.deviceId, refreshToken: stored.refreshToken }),
       })
@@ -837,7 +844,7 @@ export class HostServerApi {
           // verified IAM session is the re-authorization boundary: register
           // this exact device identity with it again to retire the rejected
           // pair and obtain a fresh one, instead of stranding the Host.
-          if (this.usesIamAuthority() && this.hasIamSession()) {
+          if (stored.authorizationMethod === 'iam_session' && this.hasIamSession()) {
             try {
               return await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
             } catch (renewalError) {
@@ -1063,7 +1070,7 @@ export class HostServerApi {
       let credentials = stored
       if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 30_000) {
         if (stored.refreshTokenExpiresAt <= now) {
-          if (this.usesIamAuthority() && this.hasIamSession()) {
+          if (stored.authorizationMethod === 'iam_session' && this.hasIamSession()) {
             try {
               credentials = await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
               this.assertCredentialsEpoch(epoch)
