@@ -938,6 +938,11 @@ export class HostPluginRuntime {
     }
   }
 
+  /** Reconcile the device presence after `hostControl` is toggled on/off. */
+  syncDevicePresence(): void {
+    this.applyDevicePresence({ restart: true })
+  }
+
   /**
    * Keep the app-api device presence socket alive for IAM-authorized Hosts.
    *

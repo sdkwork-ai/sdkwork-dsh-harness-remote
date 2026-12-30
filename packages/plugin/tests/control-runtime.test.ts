@@ -1831,17 +1831,21 @@ describe('PluginControlRuntime local log endpoints', () => {
           return
         }
 
+        const syncDevicePresence = vi.fn()
         const client = {
           setHostAuthorization,
           setHostControlEnabled,
         } as unknown as ClientModeRuntime
-        const handler = register(new PluginControlRuntime(resolveConfig(settings.get()), directory, settings, client, undefined))
+        const host = { syncDevicePresence } as unknown as HostAuthorizationControl
+        const handler = register(new PluginControlRuntime(resolveConfig(settings.get()), directory, settings, client, host))
         await expect(handler('host.authorization.set', { enabled: false }, signal())).resolves.toMatchObject({ ok: true })
         expect(settings.get().hostControl).toEqual({ enabled: false })
         expect(setHostControlEnabled).toHaveBeenLastCalledWith(false)
+        expect(syncDevicePresence).toHaveBeenCalledTimes(1)
         await expect(handler('host.authorization.set', { enabled: true }, signal())).resolves.toMatchObject({ ok: true })
         expect(settings.get().hostControl).toEqual({ enabled: true })
         expect(setHostControlEnabled).toHaveBeenLastCalledWith(true)
+        expect(syncDevicePresence).toHaveBeenCalledTimes(2)
       },
     })))
   })

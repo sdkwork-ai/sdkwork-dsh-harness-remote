@@ -129741,6 +129741,10 @@ var PluginControlRuntime = class {
     this.config.hostControl = { enabled };
     this.client?.setHostControlEnabled?.(enabled);
     try {
+      this.host?.syncDevicePresence?.();
+    } catch {
+    }
+    try {
       this.modelShare?.()?.onHostControlChanged?.(enabled);
     } catch {
     }
@@ -141553,6 +141557,10 @@ var HostPluginRuntime = class {
       acp: this.acp.status(),
       acpDiagnostics: this.acp.diagnostics()
     };
+  }
+  /** Reconcile the device presence after `hostControl` is toggled on/off. */
+  syncDevicePresence() {
+    this.applyDevicePresence({ restart: true });
   }
   /**
    * Keep the app-api device presence socket alive for IAM-authorized Hosts.

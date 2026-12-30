@@ -206,6 +206,8 @@ export interface HostAuthorizationControl {
   hasStoredAuthorization?(): Promise<boolean>
   hasUsableStoredAuthorization?(): Promise<boolean>
   reconnectHost(): void
+  /** Reconcile the Host presence socket after `hostControl` changed. */
+  syncDevicePresence?(): void
   clearHostAuthorization(): Promise<void>
   localHarnessVersion?(): string | undefined
   authorizeHostAsOwned(accessToken: string, account?: string, source?: OwnedRoleSource): Promise<unknown>

@@ -1134,6 +1134,7 @@ export class PluginControlRuntime {
   private async persistHostControlEnabled(enabled: boolean, options?: { onlyIfChanged?: boolean }): Promise<void> {
     this.config.hostControl = { enabled }
     this.client?.setHostControlEnabled?.(enabled)
+    try { this.host?.syncDevicePresence?.() } catch { /* best-effort */ }
     try { this.modelShare?.()?.onHostControlChanged?.(enabled) } catch { /* best-effort */ }
     if (this.settings === undefined) return
     const current = resolveConfig(this.settings.get())
