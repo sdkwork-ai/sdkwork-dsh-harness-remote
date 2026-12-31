@@ -22,6 +22,16 @@ const HANDSHAKE_TIMEOUT_MS = 15_000
 const DEFAULT_RECONNECT_MIN_MS = 1_000
 const DEFAULT_RECONNECT_MAX_MS = 30_000
 const AUTH_RETRY_CODES = new Set(['AUTH_INVALID', 'TOKEN_EXPIRED', 'DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH'])
+const TERMINAL_AUTH_CODES = new Set([
+  'ACCOUNT_AUTH_REQUIRED',
+  'AUTH_INVALID',
+  'CONNECTION_REPLACED',
+  'DEVICE_OWNERSHIP_REQUIRED',
+  'DEVICE_REVOKED',
+  'IAM_SESSION_REQUIRED',
+  'PEER_IDENTITY_MISMATCH',
+  'TOKEN_EXPIRED',
+])
 
 export interface PresenceSocketLike {
   readonly readyState: number
@@ -78,6 +88,8 @@ export class DevicePresenceConnection {
   private reconnectTimer?: ReturnType<typeof setTimeout>
   private retryAttempt = 0
   private authRetry = false
+  private refreshRequired = false
+  private pendingAuthRetry = false
   private connecting = false
   private authenticated = false
 
@@ -97,6 +109,8 @@ export class DevicePresenceConnection {
     this.stopped = false
     this.retryAttempt = 0
     this.authRetry = false
+    this.refreshRequired = false
+    this.pendingAuthRetry = false
     void this.connect(false)
   }
 
@@ -111,6 +125,8 @@ export class DevicePresenceConnection {
     this.generation += 1
     this.connecting = false
     this.authenticated = false
+    this.pendingAuthRetry = false
+    this.refreshRequired = false
     this.clearTimers()
     const socket = this.socket
     this.socket = undefined
@@ -142,19 +158,30 @@ export class DevicePresenceConnection {
     if (deviceId === undefined || deviceId.length === 0) return
     this.connecting = true
     let accessToken: string
+    const shouldRefresh = forceRefresh || this.refreshRequired
     try {
-      accessToken = await this.options.accessToken(forceRefresh)
+      accessToken = await this.options.accessToken(shouldRefresh)
+      this.refreshRequired = false
     } catch (error) {
       this.connecting = false
       if (this.stopped) return
       this.options.logger?.debug('device presence authentication unavailable', {
         code: error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'UNKNOWN',
       })
+      if (isDefinitiveAuthRejection(error)) {
+        this.stop()
+        return
+      }
+      this.refreshRequired = shouldRefresh
       this.scheduleReconnect()
       return
     }
     this.connecting = false
-    if (this.stopped || !this.options.enabled()) return
+    if (this.stopped) return
+    if (!this.options.enabled()) {
+      this.stop()
+      return
+    }
     if (this.options.deviceId() !== deviceId) {
       this.scheduleReconnect()
       return
@@ -195,6 +222,8 @@ export class DevicePresenceConnection {
       if (frame.type === 'auth.ok') {
         this.authenticated = true
         this.authRetry = false
+        this.refreshRequired = false
+        this.pendingAuthRetry = false
         this.retryAttempt = 0
         this.startHeartbeat(socket, generation, frame.payload.heartbeatIntervalMs)
       } else if (frame.type === 'error') {
@@ -219,18 +248,19 @@ export class DevicePresenceConnection {
         this.handshakeTimer = undefined
       }
       if (this.stopped) return
-      const retryAuth = this.pendingAuthRetry && !this.authRetry
+      const authRejected = this.pendingAuthRetry
       this.pendingAuthRetry = false
-      if (retryAuth) {
-        this.authRetry = true
-        void this.connect(true)
-      } else {
+      if (!authRejected) {
         this.scheduleReconnect()
+      } else if (this.authRetry) {
+        this.stop()
+      } else {
+        this.authRetry = true
+        this.refreshRequired = true
+        void this.connect(true)
       }
     }
   }
-
-  private pendingAuthRetry = false
 
   private startHeartbeat(socket: PresenceSocketLike, generation: number, intervalMs: unknown): void {
     if (this.heartbeat !== undefined) clearInterval(this.heartbeat)
@@ -264,6 +294,12 @@ export class DevicePresenceConnection {
       void this.connect(false)
     }, delay)
   }
+}
+
+function isDefinitiveAuthRejection(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error) || typeof error.code !== 'string') return false
+  if (!TERMINAL_AUTH_CODES.has(error.code)) return false
+  return !('retryable' in error) || error.retryable !== true
 }
 
 function parseFrame(data: unknown): { type: string; payload: Record<string, unknown> } | undefined {

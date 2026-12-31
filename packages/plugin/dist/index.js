@@ -72985,6 +72985,9 @@ var HostServerApi = class {
   identity;
   storedPolicyAuthorization;
   iamSession;
+  // A definitive refresh rejection remains authoritative while the rejected
+  // pair is still on disk. Only a fresh IAM re-enrollment may replace it.
+  rejectedIamCredential;
   credentials;
   credentialsPromise;
   credentialsEpoch = 0;
@@ -73133,6 +73136,7 @@ var HostServerApi = class {
     }
     if (stored === void 0) return true;
     if (stored.authorizationMethod !== "iam_session") return false;
+    if (this.matchesRejectedIamCredential(stored)) return true;
     if (stored.refreshTokenExpiresAt <= Date.now()) return true;
     const scope3 = tokens.scope?.trim();
     if (scope3 === void 0 || scope3.length === 0) return false;
@@ -73140,7 +73144,19 @@ var HostServerApi = class {
   }
   async hasUsableStoredAuthorization() {
     const stored = await this.store.load(this.baseUrl, this.requireIdentity().deviceId);
-    return stored !== void 0 && stored.refreshTokenExpiresAt > Date.now();
+    return stored !== void 0 && !this.matchesRejectedIamCredential(stored) && stored.refreshTokenExpiresAt > Date.now();
+  }
+  matchesRejectedIamCredential(credentials) {
+    const rejected = this.rejectedIamCredential;
+    return credentials !== void 0 && credentials.authorizationMethod === "iam_session" && rejected !== void 0 && rejected.deviceId === credentials.deviceId && rejected.accessToken === credentials.accessToken && rejected.refreshToken === credentials.refreshToken;
+  }
+  rememberRejectedIamCredential(credentials) {
+    if (credentials.authorizationMethod !== "iam_session") return;
+    this.rejectedIamCredential = {
+      deviceId: credentials.deviceId,
+      accessToken: credentials.accessToken,
+      refreshToken: credentials.refreshToken
+    };
   }
   /** Revision of the local credential slot; changes when another process saves credentials. */
   async storedAuthorizationRevision() {
@@ -73497,7 +73513,7 @@ var HostServerApi = class {
   }
   async authenticate(identity3 = this.requireIdentity()) {
     this.bindIdentity(identity3);
-    if (this.credentials !== void 0 && this.credentials.accessTokenExpiresAt > Date.now() + 3e4) {
+    if (this.credentials !== void 0 && !this.matchesRejectedIamCredential(this.credentials) && this.credentials.accessTokenExpiresAt > Date.now() + 3e4) {
       return this.credentials;
     }
     const epoch = this.credentialsEpoch;
@@ -73563,11 +73579,16 @@ var HostServerApi = class {
             if (latest.accessTokenExpiresAt > Date.now() + 3e4) return latest;
             if (allowRecoveredRotation) return this.rotateCredentials(identity3, latest, epoch, false);
           }
-          if (stored.authorizationMethod === "iam_session" && this.hasIamSession()) {
-            try {
-              return await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
-            } catch (renewalError) {
-              if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError;
+          if (stored.authorizationMethod === "iam_session") {
+            if (!error62.retryable) {
+              this.rememberRejectedIamCredential(stored);
+            }
+            if (this.hasIamSession()) {
+              try {
+                return await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
+              } catch (renewalError) {
+                if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError;
+              }
             }
           }
         }
@@ -73588,6 +73609,7 @@ var HostServerApi = class {
       ...stored,
       ...validateTokens(tokens)
     });
+    this.rejectedIamCredential = void 0;
     this.logger?.debug("device token refresh succeeded", {
       deviceId: shortId(identity3.deviceId),
       rotated: saved.refreshToken !== stored.refreshToken,
@@ -73754,8 +73776,9 @@ var HostServerApi = class {
       if (!stored) throw new ServerApiError("ACCOUNT_AUTH_REQUIRED", "Device authorization is required.", false, void 0, phase, reason);
       const now = Date.now();
       let credentials = stored;
-      if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 3e4) {
-        if (stored.refreshTokenExpiresAt <= now) {
+      const rejectedIamCredential = this.matchesRejectedIamCredential(stored);
+      if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 3e4 || rejectedIamCredential) {
+        if (stored.refreshTokenExpiresAt <= now || rejectedIamCredential) {
           if (stored.authorizationMethod === "iam_session" && this.hasIamSession()) {
             try {
               credentials = await this.reenrollFromIamSessionWhileLocked(identity3, stored, epoch);
@@ -73765,6 +73788,15 @@ var HostServerApi = class {
             } catch (renewalError) {
               if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError;
             }
+          }
+          if (rejectedIamCredential) {
+            throw new ServerApiError(
+              "ACCOUNT_AUTH_REQUIRED",
+              "Device authorization was rejected. Sign in again to authorize this device.",
+              false,
+              void 0,
+              phase
+            );
           }
           this.logger?.warn("device token expired; re-authorization required", {
             deviceId: shortId(identity3.deviceId),
@@ -73965,6 +73997,7 @@ var HostServerApi = class {
       this.assertCredentialsEpoch(epoch);
     }
     this.credentials = saved;
+    this.rejectedIamCredential = void 0;
     return saved;
   }
   async request(path, init = {}, baseUrl = this.baseUrl) {
@@ -135285,6 +135318,16 @@ var HANDSHAKE_TIMEOUT_MS = 15e3;
 var DEFAULT_RECONNECT_MIN_MS = 1e3;
 var DEFAULT_RECONNECT_MAX_MS = 3e4;
 var AUTH_RETRY_CODES = /* @__PURE__ */ new Set(["AUTH_INVALID", "TOKEN_EXPIRED", "DEVICE_REVOKED", "PEER_IDENTITY_MISMATCH"]);
+var TERMINAL_AUTH_CODES = /* @__PURE__ */ new Set([
+  "ACCOUNT_AUTH_REQUIRED",
+  "AUTH_INVALID",
+  "CONNECTION_REPLACED",
+  "DEVICE_OWNERSHIP_REQUIRED",
+  "DEVICE_REVOKED",
+  "IAM_SESSION_REQUIRED",
+  "PEER_IDENTITY_MISMATCH",
+  "TOKEN_EXPIRED"
+]);
 function deviceRealtimeUrl(serverUrl) {
   const url2 = new URL(serverUrl);
   url2.protocol = url2.protocol === "https:" ? "wss:" : "ws:";
@@ -135317,6 +135360,8 @@ var DevicePresenceConnection = class {
   reconnectTimer;
   retryAttempt = 0;
   authRetry = false;
+  refreshRequired = false;
+  pendingAuthRetry = false;
   connecting = false;
   authenticated = false;
   /** Start or reconcile with the current credential authority. */
@@ -135329,6 +135374,8 @@ var DevicePresenceConnection = class {
     this.stopped = false;
     this.retryAttempt = 0;
     this.authRetry = false;
+    this.refreshRequired = false;
+    this.pendingAuthRetry = false;
     void this.connect(false);
   }
   /** Drop the current socket and immediately reconnect with the current identity. */
@@ -135341,6 +135388,8 @@ var DevicePresenceConnection = class {
     this.generation += 1;
     this.connecting = false;
     this.authenticated = false;
+    this.pendingAuthRetry = false;
+    this.refreshRequired = false;
     this.clearTimers();
     const socket = this.socket;
     this.socket = void 0;
@@ -135370,19 +135419,30 @@ var DevicePresenceConnection = class {
     if (deviceId === void 0 || deviceId.length === 0) return;
     this.connecting = true;
     let accessToken;
+    const shouldRefresh = forceRefresh || this.refreshRequired;
     try {
-      accessToken = await this.options.accessToken(forceRefresh);
+      accessToken = await this.options.accessToken(shouldRefresh);
+      this.refreshRequired = false;
     } catch (error62) {
       this.connecting = false;
       if (this.stopped) return;
       this.options.logger?.debug("device presence authentication unavailable", {
         code: error62 instanceof Error && "code" in error62 && typeof error62.code === "string" ? error62.code : "UNKNOWN"
       });
+      if (isDefinitiveAuthRejection(error62)) {
+        this.stop();
+        return;
+      }
+      this.refreshRequired = shouldRefresh;
       this.scheduleReconnect();
       return;
     }
     this.connecting = false;
-    if (this.stopped || !this.options.enabled()) return;
+    if (this.stopped) return;
+    if (!this.options.enabled()) {
+      this.stop();
+      return;
+    }
     if (this.options.deviceId() !== deviceId) {
       this.scheduleReconnect();
       return;
@@ -135423,6 +135483,8 @@ var DevicePresenceConnection = class {
       if (frame.type === "auth.ok") {
         this.authenticated = true;
         this.authRetry = false;
+        this.refreshRequired = false;
+        this.pendingAuthRetry = false;
         this.retryAttempt = 0;
         this.startHeartbeat(socket, generation, frame.payload.heartbeatIntervalMs);
       } else if (frame.type === "error") {
@@ -135446,17 +135508,19 @@ var DevicePresenceConnection = class {
         this.handshakeTimer = void 0;
       }
       if (this.stopped) return;
-      const retryAuth = this.pendingAuthRetry && !this.authRetry;
+      const authRejected = this.pendingAuthRetry;
       this.pendingAuthRetry = false;
-      if (retryAuth) {
-        this.authRetry = true;
-        void this.connect(true);
-      } else {
+      if (!authRejected) {
         this.scheduleReconnect();
+      } else if (this.authRetry) {
+        this.stop();
+      } else {
+        this.authRetry = true;
+        this.refreshRequired = true;
+        void this.connect(true);
       }
     };
   }
-  pendingAuthRetry = false;
   startHeartbeat(socket, generation, intervalMs) {
     if (this.heartbeat !== void 0) clearInterval(this.heartbeat);
     if (this.handshakeTimer !== void 0) {
@@ -135486,6 +135550,11 @@ var DevicePresenceConnection = class {
     }, delay2);
   }
 };
+function isDefinitiveAuthRejection(error62) {
+  if (typeof error62 !== "object" || error62 === null || !("code" in error62) || typeof error62.code !== "string") return false;
+  if (!TERMINAL_AUTH_CODES.has(error62.code)) return false;
+  return !("retryable" in error62) || error62.retryable !== true;
+}
 function parseFrame(data2) {
   if (typeof data2 !== "string") return void 0;
   let value;

@@ -143,6 +143,9 @@ export class HostServerApi {
   private identity?: HostIdentity
   private storedPolicyAuthorization?: DeviceAuthorization
   private iamSession?: IamSessionTokens
+  // A definitive refresh rejection remains authoritative while the rejected
+  // pair is still on disk. Only a fresh IAM re-enrollment may replace it.
+  private rejectedIamCredential?: { deviceId: string; accessToken: string; refreshToken: string }
   private credentials?: ServerCredentials
   private credentialsPromise?: Promise<ServerCredentials>
   private credentialsEpoch = 0
@@ -312,6 +315,7 @@ export class HostServerApi {
     }
     if (stored === undefined) return true
     if (stored.authorizationMethod !== 'iam_session') return false
+    if (this.matchesRejectedIamCredential(stored)) return true
     if (stored.refreshTokenExpiresAt <= Date.now()) return true
     const scope = tokens.scope?.trim()
     if (scope === undefined || scope.length === 0) return false
@@ -320,7 +324,27 @@ export class HostServerApi {
 
   async hasUsableStoredAuthorization(): Promise<boolean> {
     const stored = await this.store.load(this.baseUrl, this.requireIdentity().deviceId)
-    return stored !== undefined && stored.refreshTokenExpiresAt > Date.now()
+    return stored !== undefined && !this.matchesRejectedIamCredential(stored)
+      && stored.refreshTokenExpiresAt > Date.now()
+  }
+
+  private matchesRejectedIamCredential(credentials: ServerCredentials | undefined): boolean {
+    const rejected = this.rejectedIamCredential
+    return credentials !== undefined
+      && credentials.authorizationMethod === 'iam_session'
+      && rejected !== undefined
+      && rejected.deviceId === credentials.deviceId
+      && rejected.accessToken === credentials.accessToken
+      && rejected.refreshToken === credentials.refreshToken
+  }
+
+  private rememberRejectedIamCredential(credentials: ServerCredentials): void {
+    if (credentials.authorizationMethod !== 'iam_session') return
+    this.rejectedIamCredential = {
+      deviceId: credentials.deviceId,
+      accessToken: credentials.accessToken,
+      refreshToken: credentials.refreshToken,
+    }
   }
 
   /** Revision of the local credential slot; changes when another process saves credentials. */
@@ -755,7 +779,8 @@ export class HostServerApi {
 
   async authenticate(identity = this.requireIdentity()): Promise<ServerCredentials> {
     this.bindIdentity(identity)
-    if (this.credentials !== undefined && this.credentials.accessTokenExpiresAt > Date.now() + 30_000) {
+    if (this.credentials !== undefined && !this.matchesRejectedIamCredential(this.credentials)
+      && this.credentials.accessTokenExpiresAt > Date.now() + 30_000) {
       return this.credentials
     }
     const epoch = this.credentialsEpoch
@@ -844,16 +869,24 @@ export class HostServerApi {
           // verified IAM session is the re-authorization boundary: register
           // this exact device identity with it again to retire the rejected
           // pair and obtain a fresh one, instead of stranding the Host.
-          if (stored.authorizationMethod === 'iam_session' && this.hasIamSession()) {
-            try {
-              return await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
-            } catch (renewalError) {
-              // A definitive refusal of the renewal (for example the IAM
-              // session itself is no longer accepted) keeps the refresh
-              // rejection as the reported failure. A transient or local
-              // failure must surface as-is so the reconnect loop retries
-              // instead of treating it as a terminal authorization failure.
-              if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError
+          if (stored.authorizationMethod === 'iam_session') {
+            if (!error.retryable) {
+              // The refresh token is dead on the authority even though its
+              // local expiry is still in the future. Do not replay it on the
+              // next reconnect; wait for a fresh IAM session instead.
+              this.rememberRejectedIamCredential(stored)
+            }
+            if (this.hasIamSession()) {
+              try {
+                return await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
+              } catch (renewalError) {
+                // A definitive refusal of the renewal (for example the IAM
+                // session itself is no longer accepted) keeps the refresh
+                // rejection as the reported failure. A transient or local
+                // failure must surface as-is so the reconnect loop retries
+                // instead of treating it as a terminal authorization failure.
+                if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError
+              }
             }
           }
         }
@@ -874,6 +907,7 @@ export class HostServerApi {
       ...stored,
       ...validateTokens(tokens),
     })
+    this.rejectedIamCredential = undefined
     this.logger?.debug('device token refresh succeeded', {
       deviceId: shortId(identity.deviceId),
       rotated: saved.refreshToken !== stored.refreshToken,
@@ -1068,8 +1102,9 @@ export class HostServerApi {
       if (!stored) throw new ServerApiError('ACCOUNT_AUTH_REQUIRED', 'Device authorization is required.', false, undefined, phase, reason)
       const now = Date.now()
       let credentials = stored
-      if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 30_000) {
-        if (stored.refreshTokenExpiresAt <= now) {
+      const rejectedIamCredential = this.matchesRejectedIamCredential(stored)
+      if (stored.accessToken === rejectedAccessToken || stored.accessTokenExpiresAt <= now + 30_000 || rejectedIamCredential) {
+        if (stored.refreshTokenExpiresAt <= now || rejectedIamCredential) {
           if (stored.authorizationMethod === 'iam_session' && this.hasIamSession()) {
             try {
               credentials = await this.reenrollFromIamSessionWhileLocked(identity, stored, epoch)
@@ -1077,10 +1112,14 @@ export class HostServerApi {
               this.credentials = credentials
               return credentials
             } catch (renewalError) {
-              // Fall through to the expired-refresh-token report only for a
-              // definitive refusal; transient failures stay retryable.
+              // Fall through to the terminal re-authorization report only for
+              // a definitive refusal; transient failures stay retryable.
               if (!isDefinitiveIamRenewalRejection(renewalError)) throw renewalError
             }
+          }
+          if (rejectedIamCredential) {
+            throw new ServerApiError('ACCOUNT_AUTH_REQUIRED', 'Device authorization was rejected. Sign in again to authorize this device.',
+              false, undefined, phase)
           }
           this.logger?.warn('device token expired; re-authorization required', {
             deviceId: shortId(identity.deviceId),
@@ -1310,6 +1349,7 @@ export class HostServerApi {
       this.assertCredentialsEpoch(epoch)
     }
     this.credentials = saved
+    this.rejectedIamCredential = undefined
     return saved
   }
 

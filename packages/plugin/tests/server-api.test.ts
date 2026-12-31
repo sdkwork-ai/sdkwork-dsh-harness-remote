@@ -463,6 +463,70 @@ describe('HostServerApi', () => {
         accessToken: 'access-token-value',
         refreshToken: 'refresh-token-value',
       })
+      expect(await api.hasUsableStoredAuthorization()).toBe(false)
+      expect(await api.iamRegistrationRequired({
+        authToken: 'fresh-iam-auth',
+        accessToken: 'fresh-iam-access',
+      })).toBe(true)
+    } finally { api.close() }
+  })
+
+  it('does not replay a definitively rejected IAM refresh token and re-enrolls on a fresh session', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-rejected-reenroll-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    const stored = await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
+    })
+    const scope = 'tenant|0|user'
+    await store.saveIamScope(serverUrl, identity.deviceId, scope)
+    const renewed = tokens({ accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token' })
+    const freshIam = { authToken: 'fresh-iam-auth', accessToken: 'fresh-iam-access', scope }
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
+      .mockResolvedValueOnce(json(renewed))
+    const api = new HostServerApi(serverUrl, store, fetchMock)
+    api.bindIdentity(identity)
+    try {
+      await expect(api.authenticate(identity)).rejects.toMatchObject({
+        code: 'AUTH_INVALID', phase: 'credential_refresh', retryable: false, status: 401,
+      })
+      expect(await store.load(serverUrl, identity.deviceId)).toEqual(stored)
+      expect(await api.hasUsableStoredAuthorization()).toBe(false)
+      expect(await api.iamRegistrationRequired(freshIam)).toBe(true)
+
+      // A reconnect before the next IAM snapshot must not replay the dead token.
+      await expect(api.authenticate(identity)).rejects.toMatchObject({
+        code: 'ACCOUNT_AUTH_REQUIRED', retryable: false,
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      api.setIamSession(freshIam)
+      await expect(api.authorizeWithIamSession(identity)).resolves.toMatchObject({ method: 'iam_session' })
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/register',
+      ])
+      const registerInit = fetchMock.mock.calls[1]?.[1]
+      expect(registerInit?.headers).toMatchObject({
+        Authorization: 'Bearer fresh-iam-auth',
+        'Access-Token': 'fresh-iam-access',
+      })
+      expect(JSON.parse(String(registerInit?.body))).toMatchObject({
+        v: 1,
+        device: { deviceId: identity.deviceId, identityKey: identity.publicKey, role: 'host' },
+      })
+      await expect(store.load(serverUrl, identity.deviceId)).resolves.toMatchObject({
+        authorizationMethod: 'iam_session',
+        ...renewed,
+      })
+      expect(await api.hasUsableStoredAuthorization()).toBe(true)
+      expect(await api.iamRegistrationRequired(freshIam)).toBe(false)
     } finally { api.close() }
   })
 
@@ -510,7 +574,6 @@ describe('HostServerApi', () => {
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'unknown refresh token', 401))
       .mockResolvedValueOnce(json(renewed))
     const api = new HostServerApi(serverUrl, store, fetchMock)
     api.bindIdentity(identity)
@@ -526,7 +589,6 @@ describe('HostServerApi', () => {
       expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
         serverUrl + '/app/v3/api/ai/devices/refresh',
         serverUrl + '/app/v3/api/ai/devices/register',
-        serverUrl + '/app/v3/api/ai/devices/refresh',
         serverUrl + '/app/v3/api/ai/devices/register',
       ])
     } finally { api.close() }
@@ -558,6 +620,41 @@ describe('HostServerApi', () => {
       expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
         serverUrl + '/app/v3/api/ai/devices/register',
         serverUrl + '/app/v3/api/ai/devices/register',
+      ])
+    } finally { api.close() }
+  })
+
+  it('keeps a retryable 5xx refresh rejection from requiring IAM re-enrollment', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'dsh-server-iam-retryable-rejection-'))
+    directories.push(directory)
+    const identity = hostIdentity()
+    const serverUrl = 'https://api.birdcoder.com'
+    const store = new ServerCredentialStore(directory)
+    await store.save({
+      serverUrl,
+      deviceId: identity.deviceId,
+      authorizationMethod: 'iam_session',
+      ...tokens({ accessTokenExpiresAt: Date.now() - 1 }),
+    })
+    const renewed = tokens({ accessToken: 'renewed-access-token', refreshToken: 'renewed-refresh-token' })
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(errorJson('AUTH_INVALID', 'gateway unavailable', 503))
+      .mockResolvedValueOnce(json(renewed))
+    const api = new HostServerApi(serverUrl, store, fetchMock)
+    api.bindIdentity(identity)
+    try {
+      await expect(api.authenticate(identity)).rejects.toMatchObject({
+        code: 'CONNECTION_FAILED', phase: 'credential_refresh', retryable: true, status: 503,
+      })
+      expect(await api.hasUsableStoredAuthorization()).toBe(true)
+      expect(await api.iamRegistrationRequired({
+        authToken: 'iam-auth-token',
+        accessToken: 'iam-access-token',
+      })).toBe(false)
+      await expect(api.authenticate(identity)).resolves.toMatchObject({ accessToken: 'renewed-access-token' })
+      expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+        serverUrl + '/app/v3/api/ai/devices/refresh',
+        serverUrl + '/app/v3/api/ai/devices/refresh',
       ])
     } finally { api.close() }
   })

@@ -406,7 +406,7 @@ Android / Termux 上，若 SELinux 拒绝创建硬链接（`EACCES` 或 `EPERM`�
 默认凭据根目录为 `$DSH_HOME/ds-harness-remote`（日志前缀统一为 `ds-harness-remote`；自定义 `IdentityStore.directory` 保持原路径）。默认目录迁移与刷新共用凭据树外的 `.ds-harness-remote-migration/` 闸门串行执行：迁移等待活跃刷新并清理死亡 Holder，识别队列写入留下的 `.tmp` 文件（这些文件不授予队列所有权）。迁移前只读全验旧 `remote` 目录白名单、设备公私钥配对、信任指纹与 Server scope 哈希；容忍 `trusted-peers.json.<pid>.<UUIDv7>.tmp` 及普通 `.DS_Store`/`desktop.ini`/`Thumbs.db`，拒绝 `._*`、符号链接、硬链接与未知文件。若目录 `rename` 失败（如权限、占用或跨文件系统），在凭据树外写入 `legacy-root.json` 固定原目录的 `dev/inode` 沿用，禁止合并覆盖或另建替代身份。
 刷新失败日志只标记 `phase: credential_refresh` 与错误码，不记录响应正文或 token。
 
-如果刷新被服务端以 `AUTH_INVALID` / `TOKEN_EXPIRED` 拒绝，或本地 refresh token 已过期，而 Host/Client 内存中仍有通过 `account.tokens.set` 下发的已验证 SDKWork IAM 会话，插件会调用 `POST /app/v3/api/ai/devices/register` 重新注册同一 `deviceId`、`identityKey` 与角色，并在已持有的刷新锁内原子保存新的设备令牌对后继续连接；重新注册也被拒绝时仍报告原来的刷新错误。没有 IAM 会话时不尝试恢复，行为与之前一致。
+如果刷新被服务端以 `AUTH_INVALID` / `TOKEN_EXPIRED` 拒绝，或本地 refresh token 已过期，而 Host/Client 内存中仍有通过 `account.tokens.set` 下发的已验证 SDKWork IAM 会话，插件会调用 `POST /app/v3/api/ai/devices/register` 重新注册同一 `deviceId`、`identityKey` 与角色，并在已持有的刷新锁内原子保存新的设备令牌对后继续连接；重新注册也被拒绝时仍报告原来的刷新错误。服务端对旧设备令牌对作出不可重试的明确拒绝后，即使本地 `refreshTokenExpiresAt` 仍在未来，插件也不再把它视为可用凭据、不重复提交旧 refresh token，并停止 Control 与设备 Presence 的自动恢复；直到新的 SDKWork IAM 会话到达并重新登记同一设备后才恢复连接。没有 IAM 会话时不尝试恢复，行为与之前一致。
 
 设置 `DSH_REMOTE_STORAGE_HOME` 时，使用工作区外、持久的本地目录绝对路径。目录须提前创建，归当前用户所有，POSIX 模式为 `0700`。所在文件系统须支持硬链接、原子重命名和 `0600` 文件权限。Harness 自己的数据仍使用 `DSH_HOME`。
 设置 `DSH_REMOTE_STORAGE_HOME` 时，使用工作区外、持久的本地目录绝对路径。目录须提前创建，归当前用户所有，POSIX 模式为 `0700`。所在文件系统须支持硬链接（Android 上述场景可用排他创建）、原子重命名和 `0600` 文件权限。Harness 自己的数据仍使用 `DSH_HOME`。
@@ -432,7 +432,7 @@ Windows Harness Host 的锁恢复仍待目标平台验证。Windows 上不明 PI
 收到 `4002` 时，Plugin 使用被拒绝的 access token 对照锁内最新凭据，必要时刷新，
 随后重试握手一次；新凭据仍被拒绝时停止恢复，成功完成握手才重置恢复预算。
 
-建议在 access token 到期前 60 秒刷新。收到 `TOKEN_EXPIRED` 可刷新后重试一次；收到 `AUTH_INVALID` 或 `DEVICE_REVOKED` 应停止自动重试，清理设备凭证并提示用户重新登录/接入。
+建议在 access token 到期前 60 秒刷新。收到 `TOKEN_EXPIRED` 可刷新后重试一次；不可重试的 `AUTH_INVALID` / `TOKEN_EXPIRED` 或 `DEVICE_REVOKED` 应停止自动重试。SDKWork IAM 设备在收到新的已验证 IAM 会话时按上述流程重新登记同一设备；否则提示用户重新登录/接入。
 
 用户随后在 Remote 登录界面使用账号密码重新授权时，Plugin 会把这次显式登录视为新的授权边界：若原
 `deviceId` 已被 Server 移除，则先轮换本机 identity、重建 Host 控制连接，再用刚取得的账号 token
