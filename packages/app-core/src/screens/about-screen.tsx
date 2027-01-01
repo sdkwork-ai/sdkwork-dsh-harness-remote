@@ -3,6 +3,7 @@ import { ActivityIndicator, Image, StyleSheet, Text, View } from 'react-native'
 import { Download, ExternalLink, Globe, Info, Terminal, UserRound } from 'lucide-react-native'
 import { SOURCE_CODE_URL } from '../lib/links'
 import { updateUrl, useUpdateCheck } from '../services/app-update'
+import { PROVIDER_BASE_URLS } from '../providerBaseUrls.generated'
 import { openSettingsUrl } from '../services/membership'
 import { BlurHeaderFrame, GroupCard, GroupRow, Screen, TopBar } from '../ui/components'
 import { radius, spacing, type } from '../ui/theme'
@@ -12,7 +13,7 @@ import { useThemedStyles } from '../ui/use-themed-styles'
 import { strings as zhCN } from '../locales/i18n'
 
 const developerUrl = 'https://www.zhihu.com/people/codelover'
-const twitterUrl = 'https://x.com/liguobao2077'
+const twitterUrl = `${PROVIDER_BASE_URLS.X_PROFILE_BASE}/liguobao2077`
 
 export function AboutScreen({ onBack, embedded = false }: { onBack: () => void; embedded?: boolean }) {
   const { colors } = useTheme()

@@ -19,14 +19,15 @@ import { useTheme, type ThemeColors } from '../ui/theme-context'
 import { useResponsiveLayout } from '../ui/responsive'
 import { useThemedStyles } from '../ui/use-themed-styles'
 import { strings as zhCN } from '../locales/i18n'
+import { PROVIDER_BASE_URLS } from '../providerBaseUrls.generated'
 
 /** Default DSH Remote Server; a build can override it via EXPO_PUBLIC_DSH_REMOTE_SERVER. */
 const defaultServerUrl = 'https://api.birdcoder.com'
-const updateUrl = 'https://github.com/liguobao/ds-harness-remote/releases/latest'
+const updateUrl = `${PROVIDER_BASE_URLS.GITHUB_WEB_BASE}/liguobao/ds-harness-remote/releases/latest`
 const testFlightUrl = 'https://testflight.apple.com/join/aSkJfmUJ'
-const releaseApiUrl = 'https://api.github.com/repos/liguobao/ds-harness-remote/releases/latest'
+const releaseApiUrl = `${PROVIDER_BASE_URLS.GITHUB_API_BASE}/repos/liguobao/ds-harness-remote/releases/latest`
 const developerUrl = 'https://www.zhihu.com/people/codelover'
-const twitterUrl = 'https://x.com/liguobao2077'
+const twitterUrl = `${PROVIDER_BASE_URLS.X_PROFILE_BASE}/liguobao2077`
 
 export { HomeActionsMenu, type HomeActionsMenuAnchor } from './home-actions-menu'
 export { openMembershipPlan } from '../services/membership'

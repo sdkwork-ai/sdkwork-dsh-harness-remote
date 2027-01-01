@@ -6,10 +6,11 @@ import * as IntentLauncher from 'expo-intent-launcher'
 import { Linking, Platform } from 'react-native'
 import { Alert } from '../ui/alert'
 import { strings as zhCN } from '../locales/i18n'
+import { PROVIDER_BASE_URLS } from '../providerBaseUrls.generated'
 
-export const updateUrl = 'https://github.com/liguobao/ds-harness-remote/releases/latest'
+export const updateUrl = `${PROVIDER_BASE_URLS.GITHUB_WEB_BASE}/liguobao/ds-harness-remote/releases/latest`
 const testFlightUrl = 'https://testflight.apple.com/join/aSkJfmUJ'
-const releaseApiUrl = 'https://api.github.com/repos/liguobao/ds-harness-remote/releases/latest'
+const releaseApiUrl = `${PROVIDER_BASE_URLS.GITHUB_API_BASE}/repos/liguobao/ds-harness-remote/releases/latest`
 
 type UpdatePhase = 'idle' | 'checking' | 'downloading'
 
