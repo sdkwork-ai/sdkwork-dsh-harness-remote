@@ -18,4 +18,6 @@ export const PROVIDER_BASE_URLS = {
   X_PROFILE_BASE: "https://x.com",
   FACEBOOK_PROFILE_BASE: "https://www.facebook.com",
   QWEN_CODE_ASSETS_BASE: "https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com",
+  DASHSCOPE_API_ORIGIN: "https://dashscope.aliyuncs.com",
+  VOLCENGINE_ARK_ORIGIN: "https://ark.cn-beijing.volces.com",
 } as const;
